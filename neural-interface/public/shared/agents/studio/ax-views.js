@@ -2,13 +2,13 @@
 // SynaBun Neural Interface — Agents Studio: the view machine
 // ═══════════════════════════════════════════
 //
-// Where the window is: one of four places of the rail (Library · Create · Review · Teams), or one agent opened from
+// Where the window is: Work, an Agents view (Library, Create or Definition reviews), or a detail opened from
 // a place, with its tabs (Edit · Revisions · Runs · Test run). A view is a small plain object; `navigate` is the one
 // function that moves it, so every way in (a rail button, a card, the menu's "Review queue", a link from the
 // Assistant) lands the same way, and what is saved when the window closes is the view itself.
 // No DOM and no imports.
 
-export const PLACES = Object.freeze(['library', 'create', 'review', 'teams']);
+export const PLACES = Object.freeze(['work', 'agents']);
 export const AGENT_TABS = Object.freeze(['edit', 'revisions', 'runs', 'test']);
 /** The ways into Create (the creator's first step). */
 export const CREATE_MODES = Object.freeze(['blank', 'template', 'copy', 'import', 'describe']);
@@ -37,111 +37,109 @@ export function keyOf(agent) {
   return { id, scope: cleanScope(agent?.scope) || { kind: 'global' } };
 }
 
-export const DEFAULT_VIEW = Object.freeze({ place: 'library', agent: null, tab: 'edit', create: null, teamId: null, from: 'library' });
+export const DEFAULT_VIEW = Object.freeze({ place: 'work', agent: null, tab: 'edit', create: null, teamId: null, from: 'work' });
+const agentPlaces = ['library', 'review', 'create'];
+const validTeam = id => typeof id === 'string' && TEAM_ID_RE.test(id) ? id : null;
 
-/**
- * A link into the Studio (`agents:open` with a detail), normalised: an unknown place falls back to the Library, an
- * id is kept only when it has its shape.
- * @param {object} detail `{ view | place, id, scope, tab, create, teamId }`
- */
+// Menu links and saved windows from before Work use the four original place names.
+function destination(place, teamId) {
+  if (place === 'agents') return 'library';
+  if (place === 'teams') return teamId ? 'teams' : 'work';
+  if (place === 'work' || agentPlaces.includes(place)) return place;
+  return null;
+}
+
 export function parseOpen(detail) {
-  const d = detail && typeof detail === 'object' ? detail : {};
-  const named = typeof d.view === 'string' ? d.view : d.place;
+  const d = detail || {};
+  const named = d.view || d.place;
   const id = typeof d.id === 'string' && ID_RE.test(d.id) ? d.id : null;
   const tab = AGENT_TABS.includes(d.tab) ? d.tab : null;
   const create = CREATE_MODES.includes(d.create) ? d.create : null;
-  const teamId = typeof d.teamId === 'string' && TEAM_ID_RE.test(d.teamId) ? d.teamId : null;
-  let place = PLACES.includes(named) ? named : null;
-  // The menu's words for the places: "new" is Create, "queue" is Review.
+  const teamId = validTeam(d.teamId);
+  let place = destination(named, teamId);
   if (named === 'new') place = 'create';
   if (named === 'queue') place = 'review';
-  if (!place) place = id ? 'agent' : create ? 'create' : teamId ? 'teams' : null;
-  if (id && (place === null || place === 'library' || place === 'agent')) place = 'agent';
+  if (id && (!place || place === 'library')) place = 'agent';
+  if (!place) place = create ? 'create' : teamId ? 'teams' : null;
   return { place, id: place === 'agent' ? id : null, scope: place === 'agent' ? (cleanScope(d.scope) || { kind: 'global' }) : null, tab, create, teamId, explicit: !!place };
 }
 
-/** The view a window starts in: what was saved the last time it closed, when it still reads as a view. */
 export function initialView(saved) {
-  const s = saved && typeof saved === 'object' ? saved : {};
-  const place = PLACES.includes(s.place) || s.place === 'agent' ? s.place : 'library';
-  const agent = place === 'agent' && typeof s.agent?.id === 'string' && ID_RE.test(s.agent.id) ? { id: s.agent.id, scope: cleanScope(s.agent.scope) || { kind: 'global' } } : null;
-  return {
-    place: place === 'agent' && !agent ? 'library' : place,
-    agent,
-    tab: AGENT_TABS.includes(s.tab) ? s.tab : 'edit',
-    create: null,
-    teamId: typeof s.teamId === 'string' && TEAM_ID_RE.test(s.teamId) ? s.teamId : null,
-    from: PLACES.includes(s.from) ? s.from : 'library',
-  };
+  const s = typeof saved === 'string' ? { place: saved } : saved || {};
+  const teamId = validTeam(s.teamId);
+  if (s.place === 'agent') {
+    const agent = typeof s.agent?.id === 'string' ? keyOf(s.agent) : null;
+    if (!agent) return navigate(DEFAULT_VIEW, { type: 'place', place: 'library' });
+    const from = destination(s.from, null) || 'library';
+    return { ...DEFAULT_VIEW, place: 'agent', agent, tab: AGENT_TABS.includes(s.tab) ? s.tab : 'edit', from };
+  }
+  return navigate(DEFAULT_VIEW, { type: 'place', place: destination(s.place, teamId) || 'work', teamId });
 }
 
-/** What is kept of a view (never the creator's step: a half-made agent is not restored as a place). */
 export function viewToSave(view) {
-  return { place: view.place, agent: view.place === 'agent' ? view.agent : null, tab: view.tab, teamId: view.teamId || null, from: view.from };
+  return { place: view.place, agent: view.agent, tab: view.tab, teamId: view.teamId, from: view.from };
 }
 
-/**
- * Move the view. Actions:
- *   { type: 'place', place, create?, teamId? }   a place of the rail
- *   { type: 'agent', key, tab? }                 open an agent (from the place the view is in)
- *   { type: 'tab', tab }                         another tab of the open agent
- *   { type: 'back' }                             from an agent to the place it was opened from; from a team to the list
- *   { type: 'team', teamId }                     one team, or the list (null)
- *   { type: 'open', want }                       a parsed link (parseOpen)
- * An action that makes no sense where the view is leaves it as it was (the same object: nothing to draw).
- */
-export function navigate(view, action) {
-  const a = action && typeof action === 'object' ? action : {};
+/** Resolve the actual run's pin against the library. Deleted or unpinned agents still have an Assistant run. */
+export function runDestination(open, agents, caps) {
+  const key = keyOf(open.agent);
+  if (key && caps.has('runs') && (!agents || agents.some(a => agentKeyText(a) === agentKeyText(key)))) {
+    return { type: 'agent', key, tab: 'runs', from: 'work' };
+  }
+  return { type: 'focus-run', runId: open.runId };
+}
+
+export function navigate(view, a) {
+  if (!a) return view;
   if (a.type === 'place') {
-    if (!PLACES.includes(a.place)) return view;
-    return { ...view, place: a.place, agent: null, create: a.place === 'create' && CREATE_MODES.includes(a.create) ? a.create : null, teamId: a.place === 'teams' ? (a.teamId && TEAM_ID_RE.test(a.teamId) ? a.teamId : null) : view.teamId, from: a.place };
+    const teamId = validTeam(a.teamId);
+    const place = destination(a.place, teamId);
+    if (!place) return view;
+    return { ...DEFAULT_VIEW, place, from: place === 'teams' ? 'work' : place,
+      create: place === 'create' && CREATE_MODES.includes(a.create) ? a.create : null, teamId: place === 'teams' ? teamId : null };
   }
   if (a.type === 'agent') {
     const key = keyOf(a.key);
     if (!key) return view;
-    return { ...view, place: 'agent', agent: key, tab: AGENT_TABS.includes(a.tab) ? a.tab : (view.place === 'agent' && agentKeyText(view.agent) === agentKeyText(key) ? view.tab : 'edit'), create: null, from: view.place === 'agent' ? view.from : (PLACES.includes(view.place) ? view.place : 'library') };
+    const sameAgent = view.place === 'agent' && agentKeyText(view.agent) === agentKeyText(key);
+    const previous = view.place === 'agent' ? view.from : view.place;
+    const from = a.from === 'work' || (view.place === 'agent' && previous === 'work') ? 'work'
+      : agentPlaces.includes(previous) ? previous : 'library';
+    const tab = AGENT_TABS.includes(a.tab) ? a.tab : (sameAgent ? view.tab : 'edit');
+    return { ...DEFAULT_VIEW, place: 'agent', agent: key, from, tab };
   }
   if (a.type === 'tab') {
     if (view.place !== 'agent' || !AGENT_TABS.includes(a.tab) || a.tab === view.tab) return view;
     return { ...view, tab: a.tab };
   }
+  if (a.type === 'manage-teams') return { ...DEFAULT_VIEW, place: 'teams' };
   if (a.type === 'team') {
-    const teamId = typeof a.teamId === 'string' && TEAM_ID_RE.test(a.teamId) ? a.teamId : null;
-    if (view.place === 'teams' && view.teamId === teamId) return view;
-    return { ...view, place: 'teams', agent: null, create: null, teamId, from: 'teams' };
+    const teamId = validTeam(a.teamId);
+    if (!teamId || (view.place === 'teams' && view.teamId === teamId)) return view;
+    return { ...DEFAULT_VIEW, place: 'teams', teamId, from: view.place === 'teams' && !view.teamId ? 'manage-teams' : 'work' };
   }
   if (a.type === 'back') {
-    if (view.place === 'agent') return { ...view, place: PLACES.includes(view.from) ? view.from : 'library', agent: null };
-    if (view.place === 'teams' && view.teamId) return { ...view, teamId: null };
-    if (view.place === 'create' && view.create) return { ...view, create: null };
+    if (view.place === 'teams' && view.from === 'manage-teams') return navigate(view, { type: 'manage-teams' });
+    if (view.place === 'teams') return { ...DEFAULT_VIEW };
+    if (view.place === 'agent') return navigate(view, { type: 'place', place: view.from });
+    if (view.place === 'create') return navigate(view, { type: 'place', place: view.create ? 'create' : 'library' });
     return view;
   }
   if (a.type === 'open') {
     const want = a.want || {};
-    if (want.place === 'agent' && want.id) return navigate(view, { type: 'agent', key: { id: want.id, scope: want.scope }, tab: want.tab || undefined });
-    if (PLACES.includes(want.place)) return navigate(view, { type: 'place', place: want.place, create: want.create, teamId: want.teamId });
-    return view;
+    if (want.place === 'agent' && want.id) return navigate(view, { type: 'agent', key: { id: want.id, scope: want.scope }, tab: want.tab });
+    return navigate(view, { ...want, type: 'place' });
   }
   return view;
 }
 
-/**
- * The rail: one item per place, the current one marked, a count where a place has one. An open agent keeps the
- * place it was opened from marked. `caps` (the server's capabilities, a Set) hides what the server cannot serve;
- * while it is unknown (null) nothing is hidden.
- * @param {object} view
- * @param {{ total?: number, review?: number, teams?: number|null }} [counts]
- * @param {Set<string>|null} [caps]
- */
+/** Both places are available on older servers. Badges count outstanding decisions only. */
 export function railModel(view, counts = {}, caps = null) {
-  const current = view.place === 'agent' ? (PLACES.includes(view.from) ? view.from : 'library') : view.place;
-  const has = (cap) => !caps || caps.has(cap);
-  return PLACES.map((place) => ({
-    place,
-    current: place === current,
-    count: place === 'library' ? (counts.total ?? null) : place === 'review' ? (counts.review || null) : place === 'teams' ? (counts.teams || null) : null,
-    hidden: (place === 'review' && !has('reviews')) || (place === 'create' && !has('drafts')),
-  })).filter((item) => !item.hidden);
+  const work = view.place === 'work' || view.place === 'teams' || (view.place === 'agent' && view.from === 'work');
+  return [
+    { place: 'work', current: work, count: counts.needsYou || null },
+    { place: 'agents', current: !work, count: (!caps || caps.has('reviews')) && counts.review || null },
+  ];
 }
 
 /** The tabs of an agent the server can serve (`revisions`, `runs`, `test-run` are capabilities of their own). */

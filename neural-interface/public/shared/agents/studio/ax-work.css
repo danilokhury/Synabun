@@ -1,0 +1,74 @@
+.ax .ax-work-scroll {
+  container-type: inline-size;
+  padding: 12px 16px 24px;
+  overflow-wrap: anywhere;
+}
+.ax .ax-work-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.25fr) minmax(0, .65fr) minmax(0, .8fr);
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+}
+.ax .ax-work-cols, .ax .ax-work-group small, .ax .ax-work-option small {
+  color: var(--t-secondary);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+.ax .ax-work-group { margin-block: 12px; }
+.ax .ax-work-group h4 { margin-block-end: 6px; }
+.ax .ax-work-group h4::before {
+  display: inline-block;
+  content: '';
+  inline-size: 6px;
+  block-size: 6px;
+  margin-inline-end: 8px;
+  border-radius: 50%;
+  vertical-align: middle;
+  background: var(--sx-info);
+}
+.ax #ax-work-needs-you h4::before { background: var(--sx-warn); }
+.ax #ax-work-active h4::before { background: var(--sx-focus); }
+.ax #ax-work-finished h4::before { background: var(--sx-ok); }
+.ax #ax-work-needs-you li:first-child { border-inline-start: 2px solid var(--sx-warn); }
+.ax .ax-work-group ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  background: var(--s-subtle);
+  border: 1px solid var(--b-light);
+  border-radius: var(--r-md);
+}
+.ax .ax-work-item + .ax-work-item { border-block-start: 1px solid var(--b-light); }
+.ax .ax-work-item:focus-within { background: var(--s-light); }
+.ax .ax-work-title {
+  color: var(--t-bright);
+  text-align: start;
+  font-weight: 600;
+  justify-self: start;
+}
+.ax .ax-work-grid button { white-space: normal; overflow-wrap: anywhere; height: auto; min-height: 28px; }
+.ax .ax-work-grid > .sx-btn { justify-self: end; }
+.ax .ax-work-who small, .ax .ax-work-option small { display: block; }
+.ax .ax-work-answer {
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+  border-block-start: 1px solid var(--b-light);
+}
+.ax .ax-work-answer legend, .ax .ax-work-answer p { margin: 0 0 4px; }
+.ax .ax-work-option { display: flex; align-items: baseline; gap: 8px; }
+.ax .ax-work-custom { display: grid; gap: 4px; color: var(--t-secondary); }
+.ax .ax-work-answer .sx-btn { justify-self: start; }
+.ax .ax-work-scroll :is(button, input):focus-visible, .ax .ax-work-scroll:focus-visible {
+  outline: 2px solid var(--sx-focus);
+  outline-offset: -2px;
+}
+@container (max-width: 620px) {
+  .ax .ax-work-cols { display: none; }
+  .ax .ax-work-item .ax-work-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+}
+@container (max-width: 360px) {
+  .ax .ax-work-item .ax-work-grid { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .ax .ax-work-grid > .sx-btn { justify-self: start; }
+}

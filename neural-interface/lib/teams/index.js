@@ -104,6 +104,8 @@ export function createTeams({ store, git = createGitRunner(), runTests = createT
     resolveInSlice: integration.resolveInSlice,
     acceptIntegrationHead: integration.acceptIntegrationHead,
     land: landing.land,
+    /** What a landing sent now would be told, without moving anything: the checks of `land` itself. Read only. */
+    landingPreview: landing.preview,
     remove,
     prune: worktrees.prune,
     recover: recovery.recover,

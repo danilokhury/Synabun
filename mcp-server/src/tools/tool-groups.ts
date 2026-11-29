@@ -1,8 +1,8 @@
 import { z } from 'zod/v3';
 import { text } from './response.js';
 import { isBrowserV2Enabled, reportRuntimeTools, type RuntimeToolsReport } from '../services/neural-interface.js';
-import { ALWAYS_ON_TOOLS, GATED_GROUP_IDS, TOOL_GROUPS, sortGroups, toolsOfGroup } from '../services/tool-catalog.js';
-import { resolveToolList, type AddedGroup } from '../services/tool-list.js';
+import { ALWAYS_ON_TOOLS, GATED_GROUP_IDS, TOOL_GROUPS, groupOfTool, sortGroups, toolGroup, toolsOfGroup } from '../services/tool-catalog.js';
+import { describeToolListProblems, resolveToolList, type AddedGroup, type ToolListProblem } from '../services/tool-list.js';
 import { legacyProfileValue, persistRuntimeTools, runtimeToolsWithExternalRefs, type ToolApplyResult, type ToolRuntime } from '../services/tool-runtime.js';
 
 export const toolGroupsSchema = {
@@ -90,6 +90,20 @@ function changeNote(change: RuntimeToolsChange): string {
   return 'Loaded; continue after the refresh.';
 }
 
+/**
+ * agents-p4: a `team` item (the group or its tool) asked of this runtime, said as what is true here: the team tool
+ * comes with a team slice and never with a list, so a runtime without team context is told it is for team workers
+ * only (not that it should have it), and one that has it is told it is there already.
+ */
+function runtimeTeamProblem(problem: ToolListProblem, runtime: ToolRuntime): ToolListProblem {
+  const group = toolGroup(problem.item)?.gate ? problem.item : groupOfTool(problem.item);
+  if (problem.reason !== 'gated' || !group || toolGroup(group)?.gate !== 'context:team') return problem;
+  const hint = runtime.getActiveGroups().has(group)
+    ? `${group} is already in this runtime: this run works a team slice, so call the ${group} tool; no list adds or removes it`
+    : `the ${group} tool is for workers of a team slice only, and this runtime has no team context: SynaBun gives it to a team's worker by itself from its first turn, and no tool list or tool_groups call adds it`;
+  return { ...problem, hint };
+}
+
 /** Keep what the runtime added before for the groups it still has, then what this change added. */
 function mergeAdded(previous: readonly AddedGroup[], next: readonly AddedGroup[], groups: readonly string[]): AddedGroup[] {
   const merged = new Map<string, AddedGroup>();
@@ -139,11 +153,12 @@ export async function handleToolGroups(runtime: ToolRuntime, args: { action: str
     if (args.groups.some(item => item.startsWith('mcp:'))) return text(JSON.stringify({ ok: false, code: 'TOOLS_INVALID', message: 'External MCP servers are fixed for this run; dispatch again with those refs in tools.' }));
     const resolved = resolveToolList(args.groups, { source: 'runtime' });
     if (!resolved.ok) {
+      const problems = resolved.problems.map((problem) => runtimeTeamProblem(problem, runtime));
       return text(JSON.stringify({
         ok: false,
         code: resolved.code,
-        problems: resolved.problems,
-        message: `${resolved.message}. Call tool_groups action="get" for the catalog.`,
+        problems,
+        message: `${describeToolListProblems(resolved.code, problems)}. Call tool_groups action="get" for the catalog.`,
       }, null, 2));
     }
     const groups = args.action === 'add' ? sortGroups([...runtime.getGroups(), ...resolved.groups]) : resolved.groups;

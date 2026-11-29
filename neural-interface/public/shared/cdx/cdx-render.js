@@ -15,6 +15,7 @@ import { buildCodexPlanRevisionPrompt, codexGenericCardHead, codexReadableValue,
 import { getPlanMarkdown, approvePlan, extractProposedPlan, syncPlanMirrors, isRecordedPlanTurn, isPlanMessageCandidate, selectPlanAdoptionMessage } from './cdx-plan.js';
 import { bindExpandableCard, setCardExpanded } from './cdx-cards.js';
 import { mountMcpAppCard } from './cdx-mcp-app-host.js';
+import { deferredField, imageGenerationBodyText, loadDeferredItem } from './cdx-deferred.js';
 import { OUTPUT_LIMITS, boundedText, jsonAnswer, prettyJsonFences, readableStructuredValue, fileChangeDiffs, parseUnifiedDiff, deduplicateTurnDiff } from './cdx-output-model.js';
 import { renderReadableOutput, renderReadableBlock, cleanOutputBlocks, hydrateOutputControls, observeOutputBlocks, renderDiffView, restoreDiffViews } from './cdx-output.js';
 import { fileLinkTitle, fillFileLinkCopy, isInsideRoots, parseFileLinkTarget, readFileLink } from '../file-links.js';
@@ -1933,6 +1934,8 @@ export function bindCardHead(card) {
   bindExpandableCard(card, (node, expanded) => {
     node.dataset.userCollapsed = expanded ? '0' : '1';
     const state = expanded && node.dataset.itemId ? _ctx.items.get(node.dataset.itemId) : null;
+    // Opening a card whose left-out data could not be fetched tries once more (cdx-deferred.js).
+    if (state?._deferredError) { state._deferredError = ''; state._bodyDirty = true; }
     if (state) flushCardBody(state);
     _ctx.scheduleThreadSnapshotSave(_ctx.boundTab);
     _ctx.saveTabs();
@@ -3206,13 +3209,21 @@ export function updateItemFromData(item) {
       }
       if (state.pillEl) state.pillEl.textContent = item.status || 'complete';
       if (state.preEl) {
-        state.preEl.textContent = [
-          item.revisedPrompt ? `Prompt\n${item.revisedPrompt}` : '',
-          item.savedPath ? `Saved path\n${item.savedPath}` : '',
-          item.result ? `Result\n${item.result}` : '',
-          item.failure ? `Failure\n${codexReadableValue(item.failure)}` : '',
-          item.transparentBackground != null ? `Transparent background: ${item.transparentBackground ? 'yes' : 'no'}` : '',
-        ].filter(Boolean).join('\n\n');
+        // A history leaves the image's data out of the item (cdx-deferred.js): it is asked for here, which is only
+        // reached once the card is open, and the card is drawn again when the answer is in.
+        if (deferredField(item, 'result') && !state._deferredPayload && !state._deferredError) {
+          const tab = _ctx.boundTab;
+          loadDeferredItem(state, item, {
+            threadId: tab?.threadId || null,
+            request: (type, payload) => _ctx.requestForTab(tab, type, payload),
+            done: () => _ctx.withTab(tab, () => { if (state.el?.isConnected && state._lastItem) updateItemFromData(state._lastItem); }),
+          });
+        }
+        state.preEl.textContent = imageGenerationBodyText(item, {
+          loaded: state._deferredPayload?.result || null,
+          error: state._deferredError || '',
+          failureText: codexReadableValue,
+        });
       }
       break;
     case 'hookPrompt':

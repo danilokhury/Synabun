@@ -5,6 +5,7 @@ import { storedToolList, toolListRecord, readStoredToolListRecord } from './tool
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { redactTerminalSecrets, scrubTokenText } from './terminal-token-redaction.js';
+import { timeBlockingWork } from './loop-stall.js';
 
 export const NATIVE_LOOP_PROFILES = new Set(['claude-code', 'codex', 'opencode', 'antigravity']);
 
@@ -233,9 +234,12 @@ export class NativeLoopRuntime {
     // Every provider's events (Claude Code, Codex, OpenCode, Antigravity) pass here before anything keeps or shows
     // them: a run's terminal token or a brain credential an agent printed (its `env`, `ps -E`) never reaches the run's
     // records, its transcript or a panel (lib/terminal-token-redaction.js).
-    const message = { type: 'sidepanel:provider-event', run: cleanDescriptor(record), event: redactTerminalSecrets(event) };
-    try { this.onEvent(message); } catch {}
-    this._notifyListeners(message);
+    // Scrubbed and handed on here, on the server's own thread: timed by name, so a stall of the event loop names it.
+    timeBlockingWork('native-run:provider-event', () => {
+      const message = { type: 'sidepanel:provider-event', run: cleanDescriptor(record), event: redactTerminalSecrets(event) };
+      try { this.onEvent(message); } catch {}
+      this._notifyListeners(message);
+    });
   }
 
   /**

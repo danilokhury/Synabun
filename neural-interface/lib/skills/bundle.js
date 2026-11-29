@@ -19,7 +19,7 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { PathConfineError, isInside, isPlainName, realPathOf } from '../path-confine.js';
 import { canonicalInside, makeConfinedDir, readConfinedFile, writeConfinedFile } from '../confined-fs.js';
-import { SYSTEM_NAMES, fileEntry, manifestDigest, readManifest, sha256 } from './digest.js';
+import { SYSTEM_NAMES, fileEntry, manifestDigest, readManifest, sha256, withExecutables } from './digest.js';
 import { findHiddenChars } from '../../public/shared/skills/ss-unicode.js';
 import { isEditableText } from '../../public/shared/skills/ss-doc.js';
 
@@ -373,7 +373,7 @@ export function createImportStaging({ dir, liveRoots = () => [], now = () => Dat
     const digest = manifestDigest(entries);
     // What is in staging now must be what was staged (and nothing more).
     const onDisk = readManifest(filesDir);
-    const stagedNow = onDisk.entries.map((e) => (e.type === 'file' ? { ...e, executable: !!(record.manifest.find((m) => m.path === e.path) || {}).executable } : e));
+    const stagedNow = withExecutables(onDisk.entries, record.manifest);
     if (digest !== record.digest || manifestDigest(stagedNow) !== record.digest) {
       throw new BundleError(409, 'The staged files changed since they were checked: import the bundle again.', { code: 'staging_changed' });
     }

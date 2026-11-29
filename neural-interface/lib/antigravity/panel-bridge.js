@@ -59,6 +59,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { timeBlockingWork } from '../loop-stall.js';
 import { createAcpClientHost } from './acp-client-host.js';
 import { acpErrorInfo, createAcpConnection, isAuthRequired } from './acp-connection.js';
 import { allowOnceOption, bypassRail, rejectOnceOption } from './bypass.js';
@@ -627,9 +628,12 @@ export function createAntigravityPanelBridge({
           onLog: (line) => log(`[antigravity] ${line}`),
           onUpdate: (params) => {
             if (!params || typeof params.sessionId !== 'string') return;
-            const session = sessions.get(params.sessionId);
-            noteSubagent(params.sessionId, params.update);
-            send({ type: 'session:update', sessionId: params.sessionId, update: params.update, replay: !!session?.replaying });
+            // One ACP update handed on to the page, on the server's own thread: timed by name (lib/loop-stall.js).
+            timeBlockingWork('antigravity:acp-update', () => {
+              const session = sessions.get(params.sessionId);
+              noteSubagent(params.sessionId, params.update);
+              send({ type: 'session:update', sessionId: params.sessionId, update: params.update, replay: !!session?.replaying });
+            });
           },
           onPermission: (params) => new Promise((resolve) => {
             const requestId = randomBytes(8).toString('hex');

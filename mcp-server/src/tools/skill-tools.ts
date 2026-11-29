@@ -11,7 +11,8 @@ import { text } from './response.js';
 // the catalog of every runtime's skill folders, the managed library (complete folders as immutable revisions), drafts,
 // the checks (lint per runtime profile, the local scan), AI drafting from sources (`create`: one confined Claude Code
 // worker writes the package, the server checks it), the skill-forge guide, install plans, the Review queue, and what
-// the owner installed (`installations`, read-only). Every call carries the brain's launch credential (skillsV2): the
+// the owner installed (`installations`, read-only; `verify` runs an installation's static check again, which writes
+// only its stored check, never a file or an install). Every call carries the brain's launch credential (skillsV2): the
 // server knows the Assistant by it, never by the role header alone. It never
 // installs and never
 // approves: what the Assistant makes goes to the owner's Review queue, and the owner installs it from Skills
@@ -27,7 +28,7 @@ export const SKILL_ACTIONS = [
   'draft_create', 'draft_patch', 'snapshot', 'lint', 'scan',
   'create', 'create_status', 'create_cancel',
   'eval_start', 'eval_status', 'eval_cancel', 'eval_report',
-  'install_plan', 'review_submit', 'review_list', 'review_comment', 'withdraw', 'installations',
+  'install_plan', 'review_submit', 'review_list', 'review_comment', 'withdraw', 'installations', 'verify',
 ] as const;
 const EVAL_PROVIDERS = ['claude-code', 'codex', 'opencode'] as const;
 const SOURCE_KINDS = ['conversation', 'url', 'repo', 'memory', 'import'] as const;
@@ -60,7 +61,8 @@ export const skillSchema = {
     + 'Evaluate (its evals/evals.json): "eval_start" (revisionId, or skillId for its latest version [+ purpose evals|final|optimise, kinds, runtimes, baseline, repetitions, caseIds, budgetUsd, maxMinutes]): task cases with the skill and without it, trigger cases (does the runtime pick the skill?), every run confined to its own folder with a copy of the skill (nothing is installed), graded by code and an independent grader, within a spend ceiling (default $3); Codex runs (or grades) a version only after the owner allows Codex for it in the Test tab (its shell can read files on the computer): ask the owner, never pick Codex by default; "final" runs only the held-out cases, once; "optimise" proposes a better description as a candidate version (never applied). The results are the owner\'s too, in Skills Studio\'s Test tab. "eval_status" (evalRunId [, waitSeconds, since]), "eval_cancel" (evalRunId), "eval_report" (evalRunId [, trialId]): the results per runtime and case. '
     + 'Maintenance: usage (minimal local evidence), health (latest checks and proposal-only triage), discover (cached enabled sources only), package_preview / export (revisionId, format; checked local download, never remote publication). External access and maintenance settings are owner-only. '
     + 'Deploy: "install_plan" (revisionId, targets): what an install would write where, with its checks; it installs nothing. Review: "review_submit" (revisionId, targets, releaseNotes, assumptions): the owner reviews and installs it; "review_list", "review_comment" (reviewId, body), "withdraw" (reviewId). '
-    + 'After the owner installed it: "installations" (skillId | installationId): where it went, whether the bytes on disk are the approved ones, whether each runtime can find and use it, and what a running session needs to see it (read-only; the owner re-checks from Skills Studio).'
+    + 'After the owner installed it: "installations" (skillId | installationId): where it went, whether the bytes on disk are the approved ones, whether each runtime can find it (discoverable) and may use it (eligibility per runtime, from its settings), whether a runtime was asked, and what a running session needs to see it (read-only; SynaBun checks every install statically by itself right after writing it). '
+    + '"verify" (installationId | skillId: each active installation of it [+ probe]): runs that static check again now (the bytes, the folder rules, each runtime\'s settings; nothing is started) and answers as "installations" does; it changes no skill folder, setting or install, only the stored check. probe:true also asks Codex and OpenCode whether they list it (a short Codex app-server; OpenCode only while SynaBun\'s serve runs); Claude Code and Antigravity have no listing and can never be probed. Probe only when you must confirm that Codex or OpenCode sees it.'
   ),
   format: z.enum(['bundle', 'skill', 'portable', 'claude-upload', 'claude-plugin', 'claude-api', 'github']).optional().describe('package_preview / export: a checked immutable revision package; default bundle. No remote publication.'),
   q: z.string().max(200).optional().describe('catalog: text to look for in names and descriptions.'),
@@ -129,7 +131,8 @@ export const skillSchema = {
   creationId: z.string().max(40).optional().describe('create_status / create_cancel: the creation (crt_…).'),
   waitSeconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`create_status / eval_status: wait up to this many seconds for a change (0: answer now; at most ${MAX_WAIT_SECONDS}).`),
   since: z.number().int().min(-1).optional().describe('create_status / eval_status: the version you last saw (a wait returns when it changes).'),
-  installationId: z.string().max(40).optional().describe('installations: one installation (ins_…).'),
+  installationId: z.string().max(40).optional().describe('installations / verify: one installation (ins_…).'),
+  probe: z.boolean().optional().describe('verify: also ask Codex and OpenCode whether they list the skill (default false: the static check only, nothing is started). Claude Code and Antigravity have no listing.'),
   evalRunId: z.string().max(40).optional().describe('eval_status / eval_cancel / eval_report: the evaluation (evr_…).'),
   trialId: z.string().max(10).optional().describe('eval_report: one trial of it (t001…): its answer, its grades, its trigger reading.'),
   purpose: z.enum(['evals', 'final', 'optimise']).optional().describe('eval_start: "evals" (default: the train and validation cases), "final" (only the held-out cases, once, before a publish), "optimise" (rewrite the description on the trigger cases; the best becomes a candidate version).'),
@@ -290,30 +293,80 @@ type Installation = {
   target?: { runtime?: string; scope?: string; accountId?: string; projectPath?: string | null } | null;
   destination?: { path?: string; affectedRuntimes?: string[] } | null;
   state?: { written?: boolean; writtenCheck?: string; verifiedDigest?: string | null; discoverable?: boolean | null; eligibility?: string;
-    eligibilityByRuntime?: Record<string, string>; discovered?: Record<string, { discovered?: boolean | null }> | null;
+    eligibilityByRuntime?: Record<string, string>; eligibilityReasons?: Record<string, { kind?: string; file?: string; rule?: string; key?: string; pattern?: string; message?: string } | null>;
+    eligibilityNotChecked?: string[]; discovered?: Record<string, { discovered?: boolean | null; code?: string } | boolean | null> | null;
+    staticCheck?: { state?: string; trigger?: string; error?: string; at?: string } | null; probedAt?: string;
     refresh?: Array<{ runtime?: string; kind?: string; message?: string }>; checks?: Array<{ ok?: boolean; message?: string }>; checkedAt?: string } | null;
 };
 
+/** Runtimes with a listing SynaBun can ask (neural-interface/lib/skills/deploy.js PROBEABLE_RUNTIMES). */
+const PROBEABLE = new Set(['codex', 'opencode']);
+const RUNTIME_NAME: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity' };
+
+/** Why a runtime's settings say what they say, in a few words (runtime-checks.js eligibilityDetail reasons). */
+function reasonWords(runtime: string, r: NonNullable<NonNullable<Installation['state']>['eligibilityReasons']>[string]): string {
+  if (!r?.kind) return '';
+  switch (r.kind) {
+    case 'not-read': return `SynaBun does not read ${RUNTIME_NAME[runtime] || runtime}'s settings`;
+    case 'codex-config': return `turned off in ${r.file} ([[skills.config]] enabled = false)`;
+    case 'claude-override': return `turned off in ${r.file} (skillOverrides "${r.key}": "off")`;
+    case 'claude-deny': return `denied in ${r.file} (permissions.deny "${r.rule}")`;
+    case 'opencode-permission': return `denied in ${r.file} (skill rule "${r.pattern}")`;
+    case 'unreadable': return `${r.file} could not be read`;
+    case 'invalid-json': return `${r.file} is not valid JSON`;
+    case 'error': return `the check failed: ${r.message || 'error'}`;
+    default: return r.kind;
+  }
+}
+
+/** Per runtime: what asking it said, or why it was not asked (deploy.js probeStates, the same rules). */
+function probeWords(runtimes: string[], discovered: NonNullable<Installation['state']>['discovered']): string {
+  const d = discovered && typeof discovered === 'object' ? discovered : {};
+  return runtimes.map((r) => {
+    const v = d[r];
+    const answer = v && typeof v === 'object' ? v.discovered : (typeof v === 'boolean' ? v : undefined);
+    const code = v && typeof v === 'object' ? v.code : undefined;
+    if (answer === true) return `${r} lists it`;
+    if (answer === false) return `${r} does not list it`;
+    if (!PROBEABLE.has(r) || code === 'no-list') return `${r} cannot be probed (no listing; its folder rules were checked)`;
+    if (code === 'terminal-only') return `${r} cannot be probed here (only an OpenCode in a terminal reads this folder)`;
+    if (v && typeof v === 'object') return `${r} was asked but did not answer (${code || 'no-answer'})`;
+    return `${r} not probed yet (verify probe:true asks it)`;
+  }).join('; ');
+}
+
 /**
  * What the owner installed, as skill-forge's check after a publish reads it (the plan's §5.1.7): exact bytes (the
- * digest on disk at the last check against the one approved), whether each runtime can find and use it, and the
- * refresh a running session needs. The re-check itself is the owner's (Skills Studio): this only reads.
+ * digest on disk at the last check against the one approved), whether each runtime can find it and may use it (per
+ * runtime, with the runtimes SynaBun did not check named), whether each runtime was or can be asked, and the
+ * refresh a running session needs. A record from before the per-runtime fields reads as before.
  */
 export function installationsText(list: Installation[]): string {
   if (!list.length) return 'Not installed anywhere yet: the owner installs it from Skills Studio after approving the review.';
   return list.map((i) => {
     const t = i.target || {};
     const st = i.state || {};
+    const runtimes = Array.isArray(i.destination?.affectedRuntimes) && i.destination.affectedRuntimes.length ? i.destination.affectedRuntimes : (t.runtime ? [t.runtime] : []);
     const where = `${t.runtime || '?'} ${t.scope === 'project' ? `project ${t.projectPath}` : `user${t.accountId && t.accountId !== 'default' ? ` (account ${t.accountId})` : ''}`}`;
     const bytes = st.writtenCheck === 'verified' || (st.writtenCheck === undefined && st.written && st.verifiedDigest && st.verifiedDigest === i.export?.artifactDigest)
       ? 'the approved bytes'
       : st.writtenCheck === 'changed' ? 'CHANGED since the install (not the approved bytes)' : st.writtenCheck === 'missing' ? 'MISSING from its folder' : 'not checked yet';
-    const found = st.discovered ? Object.entries(st.discovered).map(([r, d]) => `${r} ${d?.discovered === true ? 'found it' : d?.discovered === false ? 'did not find it' : 'unknown'}`).join(', ') : 'not probed';
+    const byRuntime = st.eligibilityByRuntime && typeof st.eligibilityByRuntime === 'object' ? st.eligibilityByRuntime : null;
+    const notChecked = Array.isArray(st.eligibilityNotChecked) ? st.eligibilityNotChecked : (byRuntime ? Object.keys(byRuntime).filter((r) => byRuntime[r] === 'not-checked') : []);
+    const aggregate = `${st.eligibility || 'unknown'}${notChecked.length && byRuntime && Object.keys(byRuntime).length > notChecked.length ? ` (over the runtimes checked; not checked: ${notChecked.join(', ')})` : ''}`;
+    const settings = byRuntime
+      ? Object.entries(byRuntime).map(([r, v]) => { const why = reasonWords(r, st.eligibilityReasons?.[r] || null); return `${r} ${v === 'not-checked' ? 'not checked' : v}${why ? ` (${why})` : ''}`; }).join('; ')
+      : '';
+    const checked = st.staticCheck?.state === 'ok' || st.discoverable === true || st.discoverable === false;
     const refresh = (st.refresh || []).map((r) => r.message).filter(Boolean).join(' ');
     const problems = (st.checks || []).filter((c) => c.ok === false).map((c) => c.message).filter(Boolean);
     return [
       `- ${i.installationId}${i.active === false ? ' (replaced)' : ''}: ${where} → ${i.destination?.path || '?'}, revision ${i.sourceRevisionId}`,
-      `  bytes: ${bytes}; discoverable: ${st.discoverable === true ? 'yes' : st.discoverable === false ? 'no' : 'unknown'}; eligibility: ${st.eligibility || 'unknown'}; runtimes: ${found}${st.checkedAt ? `; checked ${st.checkedAt}` : ''}`,
+      `  bytes: ${bytes}; discoverable: ${st.discoverable === true ? 'yes' : st.discoverable === false ? 'no' : 'unknown'}; eligibility: ${aggregate}${checked && st.checkedAt ? `; checked ${st.checkedAt}` : ''}`,
+      ...(settings ? [`  settings: ${settings}`] : []),
+      ...(runtimes.length ? [`  runtimes: ${probeWords(runtimes, st.discovered)}${st.probedAt ? `; probed ${st.probedAt}` : ''}`] : []),
+      ...(st.staticCheck?.state === 'error' ? [`  check after install failed: ${st.staticCheck.error || 'error'} (the install itself is in place; skill verify runs the check again)`] : []),
+      ...(!checked && st.staticCheck?.state !== 'error' ? [`  not checked yet: skill verify installationId ${i.installationId} runs the static check`] : []),
       ...(problems.length ? [`  problems: ${problems.slice(0, 4).join(' / ')}`] : []),
       ...(refresh ? [`  refresh: ${refresh}`] : []),
     ].join('\n');
@@ -578,6 +631,26 @@ async function run(args: Args): Promise<Result> {
       if (res.error) return failure(action, res);
       const list = (args.installationId ? [res.installation] : (res.installations as Installation[] | undefined) || []) as Installation[];
       return text(cap(installationsText(list)));
+    }
+    case 'verify': {
+      // The static check (or, with probe, Codex / OpenCode asked too) of one installation, or of every active one of
+      // a skill. Writes only the stored check (POST /installations/:id/check).
+      const body = { probe: args.probe === true };
+      let ids: string[];
+      if (args.installationId) ids = [args.installationId];
+      else if (args.skillId) {
+        res = await ni.skillsV2('GET', `/installations${qs({ skillId: args.skillId, active: 'true' })}`);
+        if (res.error) return failure(action, res);
+        ids = ((res.installations as Installation[] | undefined) || []).map((i) => i.installationId).slice(0, 20);
+        if (!ids.length) return text(installationsText([]));
+      } else return text('skill verify needs skillId or installationId.');
+      const checked: Installation[] = [];
+      for (const id of ids) {
+        res = await ni.skillsV2('POST', `/installations/${encodeURIComponent(id)}/check`, body);
+        if (res.error) return failure(action, res);
+        checked.push(res.installation as Installation);
+      }
+      return text(cap(`Checked ${checked.length === 1 ? '1 installation' : `${checked.length} installations`}${body.probe ? ' (Codex and OpenCode asked where they read the folder)' : ' statically (nothing was started)'}; no file or install was changed.\n${installationsText(checked)}`));
     }
     default:
       return text(`Unknown skill action "${String(action)}".`);

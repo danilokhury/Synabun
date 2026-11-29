@@ -13,7 +13,7 @@ import { wireDropdowns } from '../../cc-dropdown.js';
 import { filterAgents, sortAgents, providersOf, projectsOf, SORTS, STATUS_FILTERS, DEFAULT_FILTERS } from './ax-library.js';
 import { keyOf, agentKeyText } from './ax-views.js';
 import { AX_ICONS } from './ax-icons.js';
-import { agentMark, standingLabels, scopeTag, timeTag, dropdown, loadingHTML, errorHTML, emptyHTML, wordOr, downloadText, errorText } from './ax-ui.js';
+import { agentMark, standingLabels, scopeTag, timeTag, dropdown, loadingHTML, errorHTML, emptyHTML, wordOr, downloadText, errorText, agentSections } from './ax-ui.js';
 
 let life = null;
 let searchTimer = 0;
@@ -100,7 +100,7 @@ export function renderLibrary(main, ctx) {
   const { t, filters: f } = ctx;
   setHTML(main, html`<section class="sx-place ax-place" aria-labelledby="ax-lib-title">
     <header class="sx-place-head">
-      <h3 class="sx-place-title" id="ax-lib-title" tabindex="-1">${t('agentsStudio.rail.library')}</h3>
+      <h3 class="sx-place-title" id="ax-lib-title" tabindex="-1">${t('agentsStudio.rail.agents')}</h3>
       <span class="sx-search">${ICONS.search}<input type="search" id="ax-lib-search" value="${f.q}" placeholder="${t('agentsStudio.library.search')}" aria-label="${t('agentsStudio.library.search')}" autocomplete="off" spellcheck="false" data-autofocus></span>
       <span class="sx-spacer"></span>
       <span class="sx-seg" role="group" aria-label="${t('agentsStudio.library.layout')}">
@@ -110,6 +110,7 @@ export function renderLibrary(main, ctx) {
       ${ctx.caps.has('export') && ctx.agents.length ? html`<button type="button" class="sx-btn" data-act="export-all" title="${t('agentsStudio.library.exportAllHelp')}">${ICONS.download}${t('agentsStudio.library.exportAll')}</button>` : ''}
       ${ctx.canDraft ? html`<button type="button" class="sx-btn sx-btn--primary" data-act="new-agent">${ICONS.plus}${t('agentsStudio.library.newAgent')}</button>` : ''}
     </header>
+    ${agentSections(ctx)}
     <div class="sx-place-head ax-filters" id="ax-lib-filters">${filtersHTML(ctx)}</div>
     <div class="sx-place-scroll" id="ax-lib-list">${listHTML(ctx)}</div>
   </section>`);

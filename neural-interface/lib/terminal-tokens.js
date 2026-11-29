@@ -430,6 +430,24 @@ export function createTerminalTokenRegistry({
     },
     /** For tests and diagnostics: how many runs hold a token, how many ended ones are kept. */
     stats: () => ({ live: live.size, revoked: revoked.size }),
+    /**
+     * For diagnostics: what the live proofs are, by kind and by the family of their id (a Codex panel's app-server, a
+     * Claude panel tab, an automation-window agent, an MCP session, anything else: a run, a loop, a brain's session).
+     * Numbers only: never an id or a value. Each live proof is one secret the scrubbers look for.
+     */
+    breakdown: () => {
+      const kinds = {};
+      const families = {};
+      for (const [id, held] of live) {
+        kinds[held.kind] = (kinds[held.kind] || 0) + 1;
+        const family = held.kind === 'mcp-session' ? 'mcp-session'
+          : id.startsWith('codex-sp-') ? 'codex-panel'
+            : id.startsWith('sidepanel-') ? 'claude-panel'
+              : id.startsWith('agent:') ? 'agent' : 'run';
+        families[family] = (families[family] || 0) + 1;
+      }
+      return { kinds, families };
+    },
     /** For tests and diagnostics: how many closed MCP sessions are kept refused (their own list, never the runs'). */
     sessionStats: () => ({ revokedSessions: revokedSessions.size }),
   };

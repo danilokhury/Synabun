@@ -14,6 +14,7 @@ import { dropdownHTML } from '../../cc-dropdown.js';
 import { agentIcon, toneOf, AX_ICONS } from './ax-icons.js';
 import { standingOf, scopeLabel, authorKind } from './ax-library.js';
 import { diffRows, hunksOf, privilegeChanges, privilegeSummary, diffSize } from './ax-diff.js';
+import { WORK_COPY } from './ax-work.js';
 
 /** The words the pure modules take (ax-diff.js valueText): the page's strings for values. */
 export function wordsOf(t, { projects = [], profiles = [] } = {}) {
@@ -28,6 +29,36 @@ export function wordsOf(t, { projects = [], profiles = [] } = {}) {
     provider: (id) => or(`agentsStudio.provider.${id}`, id),
     projects, profiles,
   };
+}
+
+/** Navigation within Agents. The Library and definition reviews share the same rail entry. */
+export function agentSections(ctx) {
+  const sections = [['library', 'agentsStudio.rail.library', ctx.counts.total]];
+  if (ctx.caps.has('reviews')) sections.push(['review', 'agentsStudio.rail.review', ctx.counts.review]);
+  return html`<nav class="sx-place-head" aria-label="${ctx.t('agentsStudio.rail.agents')}"><span class="sx-seg">
+    ${sections.map(([place, label, count]) => html`<button type="button" id="ax-section-${place}" data-act="agents-section" data-place="${place}" aria-pressed="${String(ctx.view.place === place)}">${ctx.t(label)} · ${count}</button>`)}
+  </span></nav>`;
+}
+
+/**
+ * The shell's own English for the strings it added with the Work view (rail, Manage teams). A page loads its locale
+ * file once, when it opens; the Studio's code loads when the Studio opens. A page opened before an update therefore
+ * runs the new Studio with the old locale file, and these strings must not show their keys there.
+ */
+export const SHELL_COPY = Object.freeze({
+  'agentsStudio.rail.work': 'Work',
+  'agentsStudio.rail.agents': 'Agents',
+  'agentsStudio.rail.taskStatus': 'Task status',
+  'agentsStudio.teams.manage': 'Manage teams',
+});
+
+/** A shell string: the translator's, else the module's own English (SHELL_COPY, then the Work list's), never a key. */
+export function shellText(t, key, params) {
+  const said = t(key, params);
+  if (said !== key) return said;
+  const own = SHELL_COPY[key] ?? WORK_COPY[key];
+  if (typeof own !== 'string') return said;
+  return params ? own.replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? '')) : own;
 }
 
 /** A word of a family, or the value as written when the family has no word for it (a state from a newer server). */

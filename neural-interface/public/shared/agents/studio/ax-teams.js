@@ -14,6 +14,14 @@
 // (lib/teams/api.js `teamDetail`) is read with its parts put back inside the team (ax-api.js `teamDetailOf`): claims
 // by `glob`, the landing's `landed` / `refused` records, a slice's `lastReport`, an event's `event`, a message's
 // `fromSlice`, the team's `attention`.
+//
+// A landing is bound to what the owner was shown. The server says what a landing sent now would move
+// (`landing.preview`: the target branch and its tip, the integration head, whether the tests passed on that head,
+// `canLand`, and the refusal's `code` / `reason` when it cannot); the page offers Land only while `canLand`, sends
+// the three values it displayed with the request, and a LANDING_PREVIEW_STALE answer (the branch or the work changed
+// meanwhile) lands nothing and is asked about again with the fresh preview (`landWithPreview`). Landing work no test
+// verified is a second, separate question, and the only request that carries `allowUntested`. A server without the
+// preview is the page as it was: Land for a ready team, an empty request.
 // No DOM and no imports.
 
 export const TEAM_STATES = Object.freeze(['creating', 'planned', 'running', 'integrating', 'ready', 'landing', 'merged', 'completed', 'failed', 'cancelled']);
@@ -243,6 +251,200 @@ export function integrationOf(team) {
   };
 }
 
+/** The answer of a landing whose bound values no longer hold: nothing moved, and `preview` is what holds now. */
+export const LANDING_PREVIEW_STALE = 'LANDING_PREVIEW_STALE';
+/**
+ * Why Land is not offered, as the page says it (`agentsStudio.teams.landWhy.*`): the refusal codes of a landing
+ * (lib/teams/landing.js), TESTS_NOT_PASSED in two (a team with a test command, and one without: NO_TEST_COMMAND), and
+ * `other` for a refusal that came without a sentence. Any other code is said with the server's own `reason`.
+ */
+export const LAND_WHY = Object.freeze(['TESTS_NOT_PASSED', 'NO_TEST_COMMAND', 'NOT_FAST_FORWARD', 'NOTHING_TO_LAND', 'TEAM_NOT_READY', 'TARGET_NOT_FOUND', 'other']);
+const LAND_WHY_CODES = new Set(['NOT_FAST_FORWARD', 'NOTHING_TO_LAND', 'TEAM_NOT_READY', 'TARGET_NOT_FOUND']);
+
+/**
+ * The English of the landing's strings (`agentsStudio.teams.land*` in i18n/en.json must equal it; the contract test
+ * compares). The page says a string through its translator and falls back to this one, so the question that moves
+ * the owner's branch never shows a key: `public/` reloads at any time, a locale file an older build left does not.
+ */
+export const LAND_COPY = Object.freeze({
+  'agentsStudio.teams.landTip': 'Current tip',
+  'agentsStudio.teams.landTipMissing': 'Branch not found',
+  'agentsStudio.teams.landHead': 'Integration head',
+  'agentsStudio.teams.landTests': 'Tests on this head',
+  'agentsStudio.teams.landTestsNotPassed': 'Not passed',
+  'agentsStudio.teams.landNoTestCommand': 'No test command',
+  'agentsStudio.teams.landStale': 'The branch or the team\'s work changed since this dialog opened. Nothing was landed.',
+  'agentsStudio.teams.landStaleAgain': 'These are the values now. Confirm again to land them, or cancel.',
+  'agentsStudio.teams.landUntested': 'Land without tests',
+  'agentsStudio.teams.landUntestedHelp': 'Your own decision: land work that no test verified',
+  'agentsStudio.teams.landUntestedTitle': 'Land "{name}" without tests?',
+  'agentsStudio.teams.landUntestedAsk': '{branch} will be moved to the team\'s integrated result.',
+  'agentsStudio.teams.landUntestedWarn': 'This work was not verified by tests: no test run passed on this head. Landing it is your own decision.',
+  'agentsStudio.teams.landWhy.TESTS_NOT_PASSED': 'Land is not offered: the tests have not passed on the integration head.',
+  'agentsStudio.teams.landWhy.NO_TEST_COMMAND': 'Land is not offered: this team has no test command, so no test verified its work.',
+  'agentsStudio.teams.landWhy.NOT_FAST_FORWARD': 'Land is not offered: {branch} has commits the team\'s work lacks, so it cannot be moved forward to it.',
+  'agentsStudio.teams.landWhy.NOTHING_TO_LAND': 'Nothing to land: {branch} already has everything the team integrated.',
+  'agentsStudio.teams.landWhy.TEAM_NOT_READY': 'Land is not offered yet: not every slice is joined on the integration branch.',
+  'agentsStudio.teams.landWhy.TARGET_NOT_FOUND': 'Land is not offered: the branch {branch} is not in this project.',
+  'agentsStudio.teams.landWhy.other': 'Land is not offered for this team right now.',
+});
+
+/** A string of LAND_COPY with its values put in ('' for a key it does not have). */
+export function landCopy(key, params = null) {
+  const said = typeof LAND_COPY[key] === 'string' ? LAND_COPY[key] : '';
+  return said.replace(/\{(\w+)\}/g, (whole, name) => (params && params[name] !== undefined && params[name] !== null ? String(params[name]) : whole));
+}
+
+/** A commit id as the page shows it: its first nine characters. */
+export const shortHash = (commit) => String(commit || '').slice(0, 9);
+
+/**
+ * What a landing sent now would move (`landing.preview` of a team's answer, or the `preview` of a stale refusal), or
+ * null when the answer has none (a server from before it). A commit id is kept whole or not at all: it is sent back
+ * as it came. `canLand` holds only with a target branch and both heads, because those are what the request binds.
+ */
+export function landingPreviewOf(raw) {
+  if (!isObject(raw)) return null;
+  const whole = (value, max) => (typeof value === 'string' && value && value.length <= max ? value : null);
+  const targetBranch = whole(raw.targetBranch, 300);
+  const targetHead = whole(raw.targetHead, 80);
+  const integrationHead = whole(raw.integrationHead, 80);
+  return {
+    targetBranch: targetBranch || '',
+    targetHead,
+    integrationHead,
+    testCommand: (Array.isArray(raw.testCommand) ? raw.testCommand.filter((part) => typeof part === 'string').join(' ').slice(0, 600) : text(raw.testCommand, 600)) || null,
+    testsPassedOnHead: raw.testsPassedOnHead === true,
+    canLand: raw.canLand === true && !!targetBranch && !!targetHead && !!integrationHead,
+    code: text(raw.code, 80) || null,
+    reason: text(raw.reason, 600),
+  };
+}
+
+/**
+ * Why a landing with this preview is not offered, or null (no preview, or it can land): the refusal's `code`, the
+ * page's sentence for it (`key` with its `params`) or, for a code the page has no sentence for, the server's own
+ * (`text`).
+ */
+export function landWhyOf(preview) {
+  if (!preview || preview.canLand) return null;
+  const code = preview.code;
+  const word = code === 'TESTS_NOT_PASSED' ? (preview.testCommand ? 'TESTS_NOT_PASSED' : 'NO_TEST_COMMAND')
+    : LAND_WHY_CODES.has(code) ? code
+      : preview.reason ? null : 'other';
+  return {
+    code,
+    key: word ? `agentsStudio.teams.landWhy.${word}` : null,
+    params: { branch: preview.targetBranch },
+    text: word ? '' : preview.reason,
+    // A team still under way, or one with nothing left to land, is the usual course; the rest is in the owner's way.
+    tone: code === 'TEAM_NOT_READY' || code === 'NOTHING_TO_LAND' ? 'info' : 'warn',
+  };
+}
+
+/**
+ * What the owner may confirm with this preview: 'land' (it can land as it is), 'untested' (only when asked for:
+ * the one refusal is TESTS_NOT_PASSED and there is a branch and both heads to bind), or null (nothing).
+ */
+export function landOfferOf(preview, { untested = false } = {}) {
+  if (!preview) return null;
+  if (preview.canLand) return 'land';
+  if (untested && preview.code === 'TESTS_NOT_PASSED' && preview.targetBranch && preview.targetHead && preview.integrationHead) return 'untested';
+  return null;
+}
+
+/**
+ * The body of the land request for a preview: the branch and the two heads the owner was shown, and `allowUntested`
+ * only for the untested offer (never for a preview that can land as it is). null: nothing may be sent.
+ */
+export function landRequest(preview, { untested = false } = {}) {
+  const offer = landOfferOf(preview, { untested });
+  if (!offer) return null;
+  const body = { targetBranch: preview.targetBranch, expectedTargetHead: preview.targetHead, expectedIntegrationHead: preview.integrationHead };
+  if (offer === 'untested') body.allowUntested = true;
+  return body;
+}
+
+/** Was this landing refused because what it was bound to no longer holds? */
+export const isStaleLanding = (error) => error?.code === LANDING_PREVIEW_STALE;
+/** The fresh preview a stale refusal carries (`preview` in the refusal's body), or null. */
+export const stalePreviewOf = (error) => (isStaleLanding(error) ? landingPreviewOf(error?.body?.preview ?? error?.preview) : null);
+
+/**
+ * The question of a landing, as the dialog draws it: its title, the lines before the facts, the facts (the target
+ * branch, its tip, the integration head, the tests on that head) and the lines after, and the button that confirms
+ * (none when nothing may be confirmed). The facts are the preview's own values: the same ones `landRequest` sends.
+ * @param {object} o
+ * @param {object|null} o.preview   landingPreviewOf(...), or null on a server without one
+ * @param {'land'|'untested'|null} o.offer
+ * @param {boolean} [o.stale]       a landing was just refused as stale: this preview is the fresh one
+ * @param {string} [o.name]         the team's title
+ * @param {string} [o.branch]       the branch to name when there is no preview
+ * @param {string} [o.failedOn]     the commit the last test run failed on (the integration's record), if it failed
+ */
+export function landQuestionOf({ preview = null, offer = null, stale = false, name = '', branch = '', failedOn = '' } = {}) {
+  // Every key is written out whole: the contract test reads the keys the Studio says from its modules' text.
+  const untested = offer === 'untested';
+  const line = (id, key, { params = null, text: said = '', tone = null } = {}) => ({ id, key, params, text: said, tone });
+  const before = [];
+  if (stale) before.push(line('stale', 'agentsStudio.teams.landStale', { tone: 'warn' }));
+  if (stale && offer) before.push(line('again', 'agentsStudio.teams.landStaleAgain'));
+  if (offer) before.push(line('ask', untested ? 'agentsStudio.teams.landUntestedAsk' : 'agentsStudio.teams.landAsk', { params: { branch: preview?.targetBranch || branch } }));
+  const fact = (id, label, value, { shown = value, missing = null, chip = null } = {}) => ({ id, label, value, shown, missing, chip });
+  const facts = !preview ? [] : [
+    fact('target', 'agentsStudio.teams.target', preview.targetBranch),
+    fact('tip', 'agentsStudio.teams.landTip', preview.targetHead, { shown: shortHash(preview.targetHead), missing: 'agentsStudio.teams.landTipMissing' }),
+    fact('head', 'agentsStudio.teams.landHead', preview.integrationHead, { shown: shortHash(preview.integrationHead) }),
+    fact('tests', 'agentsStudio.teams.landTests', null, {
+      shown: '',
+      chip: preview.testsPassedOnHead ? { key: 'agentsStudio.teams.testsPassed', tone: 'ok' }
+        : !preview.testCommand ? { key: 'agentsStudio.teams.landNoTestCommand', tone: 'warn' }
+          : failedOn && failedOn === preview.integrationHead ? { key: 'agentsStudio.teams.testsFailed', tone: 'err' } : { key: 'agentsStudio.teams.landTestsNotPassed', tone: 'warn' },
+    }),
+  ];
+  const after = [];
+  if (untested) after.push(line('untested', 'agentsStudio.teams.landUntestedWarn', { tone: 'warn' }));
+  else if (offer) after.push(line('refuses', 'agentsStudio.teams.landRefuses'));
+  else {
+    const why = landWhyOf(preview);
+    if (why) after.push(line('why', why.key, { params: why.params, text: why.text, tone: why.tone === 'warn' ? 'warn' : null }));
+  }
+  return {
+    title: { key: untested ? 'agentsStudio.teams.landUntestedTitle' : 'agentsStudio.teams.landTitle', params: { name } },
+    before, facts, after,
+    confirm: untested ? { key: 'agentsStudio.teams.landUntested', kind: 'danger' } : offer ? { key: 'agentsStudio.teams.land', kind: 'primary' } : null,
+  };
+}
+
+/**
+ * One landing, from its question to its answer. `ask({ preview, offer, stale })` puts the question to the owner and
+ * answers 'go' or anything else; `send(body)` posts the request. The request carries exactly the preview that was
+ * confirmed. A
+ * stale refusal lands nothing and is never sent again by itself: the question is asked again with the fresh preview
+ * (which may offer nothing any more: then it only says why). Any other refusal is thrown.
+ * @returns {Promise<{ outcome: 'landed'|'cancelled'|'blocked', preview: object|null, stale: boolean, body?: object, out?: object }>}
+ */
+export async function landWithPreview({ preview = null, untested = false, ask, send }) {
+  let shown = preview;
+  let stale = false;
+  for (;;) {
+    // A server without the preview: Land as it was (never the untested question, which needs values to bind).
+    const offer = shown ? landOfferOf(shown, { untested }) : (untested ? null : 'land');
+    const answer = await ask({ preview: shown, offer, stale });
+    if (!offer) return { outcome: 'blocked', preview: shown, stale };
+    if (answer !== 'go') return { outcome: 'cancelled', preview: shown, stale };
+    const body = shown ? landRequest(shown, { untested }) : {};
+    try {
+      return { outcome: 'landed', preview: shown, stale, body, out: await send(body) };
+    } catch (error) {
+      const fresh = stalePreviewOf(error);
+      if (!fresh) throw error;
+      shown = fresh;
+      stale = true;
+    }
+  }
+}
+
 /** The landing: whether the team's result reached the owner's branch, and how. */
 export function landingOf(team) {
   const l = isObject(team?.landing) ? team.landing : {};
@@ -258,6 +460,8 @@ export function landingOf(team) {
     commit: text(first(str(l.commit), str(l.head), str(landed.mergeCommit), str(landed.to)), 80),
     at: text(first(str(l.at), str(l.landedAt), str(l.finishedAt), str(landed.at)), 40),
     error: text(first(str(l.error), str(l.reason), str(refused.message)), 600),
+    // What a landing sent now would move (null: a server from before the preview).
+    preview: landingPreviewOf(l.preview),
   };
 }
 
@@ -302,6 +506,10 @@ export function teamView(team) {
   // A finished team: the server's look at git and the disk (null from a server without it: nothing is offered).
   const removal = row.finished ? removalOf(team) : null;
   const leftWith = (next) => !!removal && !removal.removable && removal.next === next && removal.left.length > 0;
+  const landing = landingOf(team);
+  const preview = landing.preview;
+  // A team that can still be landed from here: not read-only, not over, not on its base branch already.
+  const landable = !readOnly && !row.finished && !SETTLED_TEAM.has(row.status) && !row.onTarget;
   return {
     ...row,
     slices,
@@ -316,12 +524,19 @@ export function teamView(team) {
     canRemove: row.finished && removal?.removable === true,
     baseBranch: text(first(team?.baseBranch, team?.plan?.baseBranch), 300),
     baseCommit: text(first(team?.baseCommit, team?.plan?.baseCommit), 80),
-    integration, landing: landingOf(team), claims: claimRows(team), feed: feedItems(team),
+    integration, landing, claims: claimRows(team), feed: feedItems(team),
     // What the scheduler waits on the owner for (status `needs_attention`): its sentence, shown as text.
     attention: text(isObject(team?.attention) ? first(team.attention.message, team.attention.code) : team?.attention, 600),
-    // Landing is offered once the integration branch is ready (the server refuses anything else and says why), and
-    // never for a team whose work is on its base branch already: there is nothing left to land.
-    canLand: team?.plan?.readOnly !== true && row.status === 'ready' && !row.onTarget,
+    // Land follows the server's preview: offered exactly while a landing sent now would be accepted. Without a
+    // preview (an older server) it is offered once the team is ready, as before, and the server says why not. Never
+    // for a team whose work is on its base branch already: there is nothing left to land.
+    canLand: preview ? landable && preview.canLand : !readOnly && row.status === 'ready' && !row.onTarget,
+    // The preview of a team that can still be landed from here (null: none, or the team is over or on its branch).
+    landPreview: preview && landable ? preview : null,
+    // Why Land is not offered, in the page's words (null: it is offered, there is no preview, or the team is over).
+    landWhy: preview && landable ? landWhyOf(preview) : null,
+    // The tests are all that is in the way: landing untested work is offered apart, as the owner's own decision.
+    canLandUntested: !!preview && landable && landOfferOf(preview, { untested: true }) === 'untested',
     // A team that reached the owner's branch, or is on its way there, is not thrown away from here; neither is one
     // whose work is on its base branch already (a discard would record its landed work as given up).
     canDiscard: !!row.id && !SETTLED_TEAM.has(row.status) && team?.removed !== true && !row.onTarget,

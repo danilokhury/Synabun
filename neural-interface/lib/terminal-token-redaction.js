@@ -28,7 +28,6 @@ export const TOKEN_PLACEHOLDER = '[SynaBun token]';
 const BODY_LENGTH = 43;
 const TOKEN_LENGTH = 4 + BODY_LENGTH;
 const SECRET_SHAPE_RE = /^sb[tb]_[A-Za-z0-9_-]{43}$/;
-const MARKER_TEST_RE = /sb[tb]_/;
 const BODY_AT_RE = /[A-Za-z0-9_-]{43}/y;
 // The end of a text that could be the beginning of a token cut in two by a stream: `s`, `sb`, `sbt` / `sbb`, or the
 // marker and up to 42 of its characters.
@@ -77,14 +76,151 @@ export function encodedSecretForms(secret) {
   return [...forms].filter((form) => form.length >= 40);
 }
 
+// ── Finding the known forms in a text, whatever their number ──
+//
+// Before 2026-11-29 every scrub ran `text.indexOf(form)` for every known form: about 13 forms a secret, up to
+// KNOWN_SECRETS_MAX secrets, on every string of 40 characters or more. Opening a Codex thread whose reply held 171 MB
+// of inline images cost about 172 ms per known secret, on the server's own thread: 71 s with some 410 live tokens.
+//
+// A matcher finds every occurrence of every form in a time that depends on the text, not on how many forms there are.
+// Every form is at least `minLength` characters, so any occurrence holds, whole, the GRAM characters that start at
+// some multiple of `stride` (= minLength - GRAM + 1): the text is read at those positions only (about a tenth of its
+// characters), each sample is looked up in a bit set of all the forms' GRAM-character pieces, and a hit is checked
+// against the forms that hold that piece at that offset (`startsWith`, the only thing that decides). An occurrence
+// long enough to hold two samples is found twice; the stretches are merged afterwards, as they always were.
+const GRAM = 4;
+/** Whether a character can be part of a form (the base64, base64url and hex alphabets). */
+const FORM_CHAR = new Uint8Array(128);
+for (const c of 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_') FORM_CHAR[c.charCodeAt(0)] = 1;
+const pow2AtLeast = (n) => { let p = 1; while (p < n) p *= 2; return p; };
+// A sample's key is its four characters' low bytes; these two spread it over the bit set and the table.
+const MIX_A = 0x9E3779B1;
+const MIX_B = 0x85EBCA6B;
+
+/**
+ * A matcher over `formList` (what encodedSecretForms makes: strings of GRAM characters or more in the base64,
+ * base64url and hex alphabets; partialStart relies on that alphabet), or null for none.
+ *   scan(text, found)   pushes [start, end] for every occurrence of every form (some of them more than once);
+ *   partialStart(text)  where the longest end of `text` that is the beginning of a form, but not a whole one, starts
+ *                       (`text.length` when no end is one).
+ */
+function createFormMatcher(formList) {
+  const forms = [...new Set(formList)].filter((form) => typeof form === 'string' && form.length >= GRAM).sort();
+  if (!forms.length) return null;
+  let minLength = Infinity;
+  let maxLength = 0;
+  let grams = 0;
+  for (const form of forms) {
+    if (form.length < minLength) minLength = form.length;
+    if (form.length > maxLength) maxLength = form.length;
+    grams += form.length - GRAM + 1;
+  }
+  const stride = minLength - GRAM + 1;
+  // The bit set: two bits a piece in 64 bits a piece (a sample of a text that holds no form passes both about once
+  // in a thousand), 2 MB at most.
+  const bitCount = Math.min(1 << 24, Math.max(1 << 10, pow2AtLeast(grams * 64)));
+  const bitShift = 32 - Math.log2(bitCount);
+  const bits = new Uint8Array(bitCount >>> 3);
+  // The pieces themselves: an open-addressing table of (key, form, offset in the form), half empty at least.
+  const slots = Math.max(16, pow2AtLeast(grams * 2));
+  const slotShift = 32 - Math.log2(slots);
+  const slotMask = slots - 1;
+  const slotForm = new Int32Array(slots).fill(-1);
+  const slotKey = new Int32Array(slots);
+  const slotOffset = new Int32Array(slots);
+  const firstChar = new Uint8Array(128);
+  for (let f = 0; f < forms.length; f++) {
+    const form = forms[f];
+    const first = form.charCodeAt(0);
+    if (first < 128) firstChar[first] = 1;
+    for (let offset = 0; offset + GRAM <= form.length; offset++) {
+      const key = (form.charCodeAt(offset) & 255) | ((form.charCodeAt(offset + 1) & 255) << 8)
+        | ((form.charCodeAt(offset + 2) & 255) << 16) | ((form.charCodeAt(offset + 3) & 255) << 24);
+      const bitA = Math.imul(key, MIX_A) >>> bitShift;
+      bits[bitA >>> 3] |= 1 << (bitA & 7);
+      const bitB = Math.imul(key, MIX_B) >>> bitShift;
+      bits[bitB >>> 3] |= 1 << (bitB & 7);
+      let slot = Math.imul(key, MIX_B) >>> slotShift;
+      while (slotForm[slot] !== -1) slot = (slot + 1) & slotMask;
+      slotForm[slot] = f;
+      slotKey[slot] = key;
+      slotOffset[slot] = offset;
+    }
+  }
+
+  function scan(text, found) {
+    const length = text.length;
+    if (length < minLength) return;
+    const last = length - GRAM;
+    for (let p = 0; p <= last; p += stride) {
+      const key = (text.charCodeAt(p) & 255) | ((text.charCodeAt(p + 1) & 255) << 8)
+        | ((text.charCodeAt(p + 2) & 255) << 16) | ((text.charCodeAt(p + 3) & 255) << 24);
+      const bitA = Math.imul(key, MIX_A) >>> bitShift;
+      if ((bits[bitA >>> 3] & (1 << (bitA & 7))) === 0) continue;
+      const mixed = Math.imul(key, MIX_B);
+      const bitB = mixed >>> bitShift;
+      if ((bits[bitB >>> 3] & (1 << (bitB & 7))) === 0) continue;
+      for (let slot = mixed >>> slotShift; slotForm[slot] !== -1; slot = (slot + 1) & slotMask) {
+        if (slotKey[slot] !== key) continue;
+        const start = p - slotOffset[slot];
+        if (start < 0) continue;
+        const form = forms[slotForm[slot]];
+        if (text.startsWith(form, start)) found.push([start, start + form.length]);
+      }
+    }
+  }
+
+  /** Whether `piece` is the beginning of a form that is longer than it. The forms are sorted: a binary search. */
+  function beginsForm(piece) {
+    let lo = 0;
+    let hi = forms.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (forms[mid] < piece) lo = mid + 1; else hi = mid;
+    }
+    // Everything that starts with `piece` follows it directly; `piece` itself may be a form (then the next one tells).
+    if (lo < forms.length && forms[lo] === piece) lo++;
+    return lo < forms.length && forms[lo].startsWith(piece);
+  }
+
+  function partialStart(text) {
+    const length = text.length;
+    const from = Math.max(0, length - (maxLength - 1));
+    // Only an end made of the forms' own characters can begin one.
+    let run = length;
+    while (run > from) {
+      const code = text.charCodeAt(run - 1);
+      if (code >= 128 || FORM_CHAR[code] === 0) break;
+      run--;
+    }
+    for (let i = run; i < length; i++) {
+      if (firstChar[text.charCodeAt(i)] === 1 && beginsForm(text.slice(i))) return i;
+    }
+    return length;
+  }
+
+  return { scan, partialStart, maxLength };
+}
+
 // ── The process-wide set of known secrets (the token registry fills it) ──
 const knownSecrets = new Map(); // secret → its encoded forms
-let knownForms = [];
+let knownMatcher = null; // the matcher over every known secret's forms (null: there is none)
+let knownMatcherStale = false;
 
+/** The set changed: the matcher is made again at the next scrub (registering is rare, scrubbing is not). */
 function rebuildKnown() {
-  const all = new Set();
-  for (const forms of knownSecrets.values()) for (const form of forms) all.add(form);
-  knownForms = [...all];
+  knownMatcherStale = true;
+}
+
+/** The matcher over the process-wide known forms, or null when there is none. */
+function knownFormMatcher() {
+  if (knownMatcherStale) {
+    const all = [];
+    for (const forms of knownSecrets.values()) for (const form of forms) all.push(form);
+    knownMatcher = createFormMatcher(all);
+    knownMatcherStale = false;
+  }
+  return knownMatcher;
 }
 
 /** Scrub `secret`'s encoded forms too from now on (a live token or credential). Returns whether it was taken. */
@@ -105,14 +241,9 @@ export function forgetKnownSecret(secret) {
   return true;
 }
 
-/** For tests: how many secrets the process-wide set holds. */
+/** How many secrets the process-wide set holds (tests, and the server's diagnostics: a number, never a value). */
 export function knownSecretCount() {
   return knownSecrets.size;
-}
-
-/** The forms of `extra` secrets plus the process-wide ones. */
-function formsWith(extraForms) {
-  return extraForms.length ? [...new Set([...knownForms, ...extraForms])] : knownForms;
 }
 
 /** Sorted, overlapping or touching stretches joined. */
@@ -130,21 +261,22 @@ function mergeIntervals(found) {
 
 /**
  * The stretches of `text` to mask, merged and in order: every token-shaped value (overlapping ones too: a token whose
- * body holds another marker is masked through the end of both) and every occurrence of a known form.
+ * body holds another marker is masked through the end of both) and every occurrence of a known form (`matcher`, and
+ * `extra` for the forms one stream adds; either may be null).
  */
-function secretIntervals(text, forms) {
+function secretIntervals(text, matcher, extra = null) {
   const found = [];
-  if (MARKER_TEST_RE.test(text)) {
-    const marker = /sb[tb]_/g;
-    for (let m = marker.exec(text); m; m = marker.exec(text)) {
-      BODY_AT_RE.lastIndex = m.index + 4;
-      if (BODY_AT_RE.test(text)) found.push([m.index, m.index + TOKEN_LENGTH]);
-      marker.lastIndex = m.index + 1;
-    }
+  // Every `sbt_` / `sbb_` followed by a body, overlapping ones included. Found from the marker's last character: a
+  // long base64 text (an inline image) holds no `_` at all, and the search for one character is the fastest there is
+  // (a tenth of the time the expression /sb[tb]_/ took on such a text).
+  for (let at = text.indexOf('_', 3); at !== -1; at = text.indexOf('_', at + 1)) {
+    const kind = text.charCodeAt(at - 1);
+    if ((kind !== 116 && kind !== 98) || text.charCodeAt(at - 2) !== 98 || text.charCodeAt(at - 3) !== 115) continue;
+    BODY_AT_RE.lastIndex = at + 1;
+    if (BODY_AT_RE.test(text)) found.push([at - 3, at - 3 + TOKEN_LENGTH]);
   }
-  for (const form of forms) {
-    for (let at = text.indexOf(form); at !== -1; at = text.indexOf(form, at + 1)) found.push([at, at + form.length]);
-  }
+  if (matcher) matcher.scan(text, found);
+  if (extra) extra.scan(text, found);
   return mergeIntervals(found);
 }
 
@@ -170,13 +302,13 @@ function render(text, from, to, intervals, state = { lastMasked: false }) {
 /** `text` with every token-shaped value and every known form replaced (the same string when there is none). */
 export function scrubTokenText(text) {
   if (typeof text !== 'string' || text.length < 40) return text;
-  const intervals = secretIntervals(text, knownForms);
+  const intervals = secretIntervals(text, knownFormMatcher());
   return intervals.length ? render(text, 0, text.length, intervals) : text;
 }
 
 /** Whether a string holds a token-shaped value or a known form. */
 export function containsTokenText(text) {
-  return typeof text === 'string' && text.length >= 40 && secretIntervals(text, knownForms).length > 0;
+  return typeof text === 'string' && text.length >= 40 && secretIntervals(text, knownFormMatcher()).length > 0;
 }
 
 /**
@@ -190,14 +322,8 @@ export function partialSecretTail(text) {
   let start = text.length;
   const tail = PARTIAL_TAIL_RE.exec(text);
   if (tail) start = Math.min(start, tail.index);
-  for (const form of knownForms) {
-    const from = Math.max(0, text.length - (form.length - 1));
-    for (let i = from; i < start; i++) {
-      if (text.charCodeAt(i) !== form.charCodeAt(0) || !form.startsWith(text.slice(i))) continue;
-      start = i;
-      break;
-    }
-  }
+  const matcher = knownFormMatcher();
+  if (matcher) start = Math.min(start, matcher.partialStart(text));
   return text.length - start;
 }
 
@@ -214,7 +340,7 @@ export function scrubPageText(text, { before = '', final = false } = {}) {
   if (typeof text !== 'string' || !text) return '';
   const context = typeof before === 'string' ? before.slice(-PAGE_CONTEXT_CHARS) : '';
   const whole = context + text;
-  const found = secretIntervals(whole, knownForms);
+  const found = secretIntervals(whole, knownFormMatcher());
   if (final) {
     const tail = PARTIAL_TAIL_RE.exec(whole);
     if (tail && MARKED_PARTIAL_RE.test(tail[0])) found.push([tail.index, whole.length]);
@@ -243,7 +369,7 @@ export function scrubOutputWindow(text, { before = '', after = '', final = false
   const start = context.length;
   let end = start + page.length;
   if (!page) return { text: '', consumed: 0, held: false };
-  const found = secretIntervals(whole, knownForms);
+  const found = secretIntervals(whole, knownFormMatcher());
   let held = false;
   if (final) {
     const tail = PARTIAL_TAIL_RE.exec(whole);
@@ -271,16 +397,56 @@ export function redactTerminalSecrets(value) {
   return redactValue(value, new WeakSet(), 0);
 }
 
+/** A string this long is remembered, with the object or array that holds it, once it was scrubbed. */
+export const BIG_STRING_CHARS = 64 * 1024;
+
+/**
+ * What one kind of scrub already did to the long strings of the values it returned, so the next pass over the same
+ * value does not read megabytes again. A message is scrubbed where it is parsed and once more where it is sent (a
+ * Codex app-server's line, then the packet for the page): with an inline image in it, that second pass cost as much
+ * as the first. The memory is the holder (an object or an array) and the key the string is under: `seen(holder,
+ * key, text)` is true only while that very holder still holds that very text there, so a holder somebody changed
+ * afterwards is read again. Entries go with their holders (a WeakMap).
+ */
+export function createScrubMemo() {
+  const scrubbed = new WeakMap(); // holder → Map(key → the scrubbed text it holds there)
+  return {
+    seen(holder, key, text) {
+      const known = scrubbed.get(holder);
+      return known !== undefined && known.get(key) === text;
+    },
+    note(holder, key, text) {
+      let known = scrubbed.get(holder);
+      if (!known) scrubbed.set(holder, known = new Map());
+      known.set(key, text);
+    },
+  };
+}
+
+const terminalScrubMemo = createScrubMemo();
+
+/** `holder[key]` (a string) scrubbed; a long one only when this holder was not seen holding it scrubbed already. */
+function scrubHeld(holder, key, text, long) {
+  if (text.length < BIG_STRING_CHARS) return scrubTokenText(text);
+  if (terminalScrubMemo.seen(holder, key, text)) return text;
+  const next = scrubTokenText(text);
+  long.push(key, next);
+  return next;
+}
+
 function redactValue(value, seen, depth) {
   if (typeof value === 'string') return scrubTokenText(value);
   if (!value || typeof value !== 'object' || depth > 64 || seen.has(value)) return value;
+  const long = []; // key, scrubbed text, … of the long strings read in this pass
   if (Array.isArray(value)) {
     seen.add(value);
     let out = null;
     for (let i = 0; i < value.length; i++) {
-      const next = redactValue(value[i], seen, depth + 1);
-      if (next !== value[i]) { if (!out) out = value.slice(); out[i] = next; }
+      const item = value[i];
+      const next = typeof item === 'string' ? scrubHeld(value, i, item, long) : redactValue(item, seen, depth + 1);
+      if (next !== item) { if (!out) out = value.slice(); out[i] = next; }
     }
+    for (let i = 0; i < long.length; i += 2) terminalScrubMemo.note(out || value, long[i], long[i + 1]);
     return out || value;
   }
   const proto = Object.getPrototypeOf(value);
@@ -289,12 +455,13 @@ function redactValue(value, seen, depth) {
   let out = null;
   for (const key of Object.keys(value)) {
     const item = value[key];
-    const next = redactValue(item, seen, depth + 1);
+    const next = typeof item === 'string' ? scrubHeld(value, key, item, long) : redactValue(item, seen, depth + 1);
     if (next !== item) {
       if (!out) out = { ...value };
       out[key] = next;
     }
   }
+  for (let i = 0; i < long.length; i += 2) terminalScrubMemo.note(out || value, long[i], long[i + 1]);
   return out || value;
 }
 
@@ -313,13 +480,16 @@ function redactValue(value, seen, depth) {
 export function createTokenStreamRedactor({ secrets = [] } = {}) {
   const extraForms = [];
   for (const secret of secrets || []) for (const form of encodedSecretForms(secret)) extraForms.push(form);
+  // This stream's own forms get a matcher of their own, made once; the process-wide one is asked at every push.
+  const extra = createFormMatcher(extraForms);
   let raw = '';      // the last characters seen (passed on and held), unchanged
   let held = 0;      // how many of raw's last characters are held back
   const state = { lastMasked: false };
 
-  const windowFor = (forms) => Math.max(TOKEN_LENGTH, ...forms.map((f) => f.length));
+  /** As long as the longest thing a stretch can be: a token, or the longest form of either set. */
+  const windowFor = (known) => Math.max(TOKEN_LENGTH, known ? known.maxLength : 0, extra ? extra.maxLength : 0);
   /** Where the longest end of `text` that could still become a token or a known form starts, and whether to mask it. */
-  function partial(text, forms) {
+  function partial(text, known) {
     let start = text.length;
     let maskFrom = text.length;
     const tail = PARTIAL_TAIL_RE.exec(text);
@@ -327,48 +497,48 @@ export function createTokenStreamRedactor({ secrets = [] } = {}) {
       start = Math.min(start, tail.index);
       if (MARKED_PARTIAL_RE.test(tail[0])) maskFrom = Math.min(maskFrom, tail.index);
     }
-    for (const form of forms) {
-      const from = Math.max(0, text.length - (form.length - 1));
-      for (let i = from; i < text.length; i++) {
-        if (text.charCodeAt(i) !== form.charCodeAt(0) || !form.startsWith(text.slice(i))) continue;
-        start = Math.min(start, i);
-        if (text.length - i >= KNOWN_PARTIAL_MASK_MIN) maskFrom = Math.min(maskFrom, i);
-        break;
-      }
+    // The longest end that begins a form of either set: held, and masked at a flush when it is long enough (a
+    // shorter end that begins another form is inside it, so the longest one decides both).
+    let begins = text.length;
+    if (known) begins = Math.min(begins, known.partialStart(text));
+    if (extra) begins = Math.min(begins, extra.partialStart(text));
+    if (begins < text.length) {
+      start = Math.min(start, begins);
+      if (text.length - begins >= KNOWN_PARTIAL_MASK_MIN) maskFrom = Math.min(maskFrom, begins);
     }
     return { start, maskFrom };
   }
-  function trim(forms) {
-    const keep = windowFor(forms) + held;
+  function trim(known) {
+    const keep = windowFor(known) + held;
     if (raw.length > keep) raw = raw.slice(raw.length - keep);
   }
 
   return {
     push(chunk) {
       const text = String(chunk ?? '');
-      const forms = formsWith(extraForms);
+      const known = knownFormMatcher();
       const emittedEnd = raw.length - held;
       raw += text;
-      const intervals = secretIntervals(raw, forms);
-      const { start } = partial(raw, forms);
+      const intervals = secretIntervals(raw, known, extra);
+      const { start } = partial(raw, known);
       const holdFrom = Math.max(emittedEnd, start);
       const out = render(raw, emittedEnd, holdFrom, intervals, state);
       held = raw.length - holdFrom;
-      trim(forms);
+      trim(known);
       return out;
     },
     flush() {
       if (!held) return '';
-      const forms = formsWith(extraForms);
+      const known = knownFormMatcher();
       const emittedEnd = raw.length - held;
-      const found = secretIntervals(raw, forms);
-      const { maskFrom } = partial(raw, forms);
+      const found = secretIntervals(raw, known, extra);
+      const { maskFrom } = partial(raw, known);
       // From where the held beginning starts, which may be before what went out: render() clips it and adds no
       // second placeholder when the part that went out was masked already.
       if (maskFrom < raw.length) found.push([maskFrom, raw.length]);
       const out = render(raw, emittedEnd, raw.length, mergeIntervals(found), state);
       held = 0;
-      trim(forms);
+      trim(known);
       return out;
     },
     pending: () => held > 0,

@@ -19,8 +19,10 @@ export const BLOCK_CODES = Object.freeze(['no_root', 'shared_root_off', 'root_re
 export const REFRESH_KINDS = Object.freeze(['automatic', 'reload-skills', 'new-session', 'panel-reload', 'terminal-only']);
 // Why a runtime could not be asked on Verify (lib/skills/runtime-checks.js probe, deploy.js verify): each has its words.
 export const PROBE_CODES = Object.freeze(['not-installed', 'not-running', 'no-answer', 'no-list', 'terminal-only']);
-export const ELIGIBILITY_STATES = Object.freeze(['enabled', 'disabled', 'unknown']);
-export const ELIGIBILITY_REASONS = Object.freeze(['codex-config', 'claude-override', 'claude-deny', 'opencode-permission', 'unreadable', 'invalid-json']);
+// 'not-checked': a runtime whose settings SynaBun does not read (Antigravity, reason `not-read`); never "could not
+// be read", so the plan says nothing about it (sx-install.js lists only disabled and unknown-with-a-reason).
+export const ELIGIBILITY_STATES = Object.freeze(['enabled', 'disabled', 'unknown', 'not-checked']);
+export const ELIGIBILITY_REASONS = Object.freeze(['codex-config', 'claude-override', 'claude-deny', 'opencode-permission', 'unreadable', 'invalid-json', 'not-read']);
 export const RESULT_STATES = Object.freeze(['committed', 'skipped', 'needs-confirmation', 'failed']);
 
 const list = (v) => (Array.isArray(v) ? v : []);
@@ -137,20 +139,57 @@ export function resultModel(result) {
   }));
 }
 
-/** What a verify found, fact by fact; nothing is claimed that the service did not establish ("loaded" never is). */
+// Per runtime of an installation (lib/skills/deploy.js eligibilityByRuntime): 'not-checked' is a runtime whose
+// settings SynaBun does not read (Antigravity), never "could not be read".
+export const RUNTIME_ELIGIBILITY_STATES = ELIGIBILITY_STATES;
+// Whether a runtime was or can be asked (deploy.js probeStates): Codex and OpenCode have a listing; Claude Code and
+// Antigravity never can be asked.
+export const PROBE_STATES = Object.freeze(['found', 'not-found', 'no-answer', 'not-probed', 'cannot-probe']);
+const PROBEABLE_RUNTIMES = ['codex', 'opencode'];
+
+/** Per runtime, what asking it said or why it was not asked; a record from before reads the same way. */
+function probeFacts(runtimes, discovered) {
+  const d = discovered && typeof discovered === 'object' ? discovered : {};
+  return runtimes.map((runtime) => {
+    const v = d[runtime];
+    const answer = v && typeof v === 'object' ? v.discovered : (typeof v === 'boolean' ? v : undefined);
+    const code = PROBE_CODES.includes(v?.code) ? v.code : null;
+    if (answer === true) return { runtime, state: 'found', code: null };
+    if (answer === false) return { runtime, state: 'not-found', code: null };
+    if (!PROBEABLE_RUNTIMES.includes(runtime) || code === 'no-list') return { runtime, state: 'cannot-probe', code: 'no-list' };
+    if (code === 'terminal-only') return { runtime, state: 'cannot-probe', code };
+    if (v && typeof v === 'object') return { runtime, state: 'no-answer', code };
+    return { runtime, state: 'not-probed', code: null };
+  });
+}
+
+/**
+ * What a verify (or the check SynaBun runs right after an install) found, fact by fact; nothing is claimed that the
+ * service did not establish ("loaded" never is). Takes an installation record or a skill view's installation row
+ * (`affectedRuntimes`, `state`). `checked`: whether a check ever ran (a record from before the automatic check
+ * that nobody verified has not).
+ */
 export function verifyFacts(installation) {
   const s = installation?.state || {};
   const written = s.writtenCheck || (s.written === true ? 'verified' : s.written === false ? 'changed' : 'unknown');
   const discovered = s.discovered && typeof s.discovered === 'object'
     ? Object.entries(s.discovered).map(([runtime, v]) => ({ runtime, discovered: v?.discovered ?? (typeof v === 'boolean' ? v : null), error: v?.error || null, code: PROBE_CODES.includes(v?.code) ? v.code : null }))
     : [];
+  const runtimes = list(installation?.destination?.affectedRuntimes).length ? list(installation.destination.affectedRuntimes) : list(installation?.affectedRuntimes);
+  const byRuntime = s.eligibilityByRuntime && typeof s.eligibilityByRuntime === 'object' ? s.eligibilityByRuntime : {};
+  const reasons = s.eligibilityReasons && typeof s.eligibilityReasons === 'object' ? s.eligibilityReasons : {};
   return {
     written,
     discoverable: s.discoverable === true ? 'yes' : s.discoverable === false ? 'no' : 'unknown',
     eligibility: ['enabled', 'disabled'].includes(s.eligibility) ? s.eligibility : 'unknown',
+    eligibilityByRuntime: Object.entries(byRuntime).map(([runtime, v]) => ({ runtime, state: RUNTIME_ELIGIBILITY_STATES.includes(v) ? v : 'unknown', reason: reasons[runtime] || null })),
+    notChecked: Array.isArray(s.eligibilityNotChecked) ? s.eligibilityNotChecked.slice() : Object.keys(byRuntime).filter((r) => byRuntime[r] === 'not-checked'),
     discovered,
+    probes: probeFacts(runtimes, s.discovered),
     checks: list(s.checks).map((c) => ({ runtime: c.runtime || null, ok: !!c.ok, message: String(c.message ?? '') })),
     checkedAt: s.checkedAt || null,
+    checked: s.staticCheck?.state === 'ok' || s.discoverable === true || s.discoverable === false,
+    checkError: s.staticCheck?.state === 'error' ? String(s.staticCheck.error || '') : null,
   };
 }
 

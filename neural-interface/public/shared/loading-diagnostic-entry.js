@@ -1,5 +1,6 @@
 // The complete wire format. Neither a health body, a translated subtitle, a URL,
-// nor an exception/refusal message belongs in the trail or the server log.
+// nor an exception/refusal message belongs in the trail or the server log. The one
+// name it carries is a file name of SynaBun's own first frame (`import-probe`).
 export const DIAGNOSTIC_BATCH = 20;
 const loadingTitles = [
   'loading.serverOffline', 'loading.connectionFailed', 'loading.health.databaseUnreachable.title',
@@ -8,6 +9,7 @@ const loadingTitles = [
 
 const bool = value => typeof value === 'boolean';
 const count = value => Number.isInteger(value) && value >= 1 && value <= 20;
+const upTo = max => value => Number.isInteger(value) && value >= 0 && value <= max;
 const oneOf = (...values) => value => values.includes(value);
 const states = oneOf('idle', 'launching', 'starting', 'waiting', 'stalled', 'failed', 'online', 'restarting', 'refused');
 const moduleName = oneOf('entry', 'app');
@@ -40,6 +42,19 @@ const events = {
   'probe-answered': { misses: count, seconds: value => Number.isInteger(value) && value >= 0 && value <= 3600 },
   'import-failed': { module: moduleName },
   'import-retry': { module: moduleName },
+  // What index.html found when it asked again, plainly, for every module of a first frame that failed to load: how
+  // the document came (and whether from the network), whether a service worker controls it, how many of the modules
+  // could not be fetched and the first of them (its file name, never an address), with why.
+  'import-probe': {
+    module: moduleName,
+    navigation: oneOf('navigate', 'reload', 'back_forward', 'prerender', 'unknown'),
+    document: oneOf('network', 'cache', 'unknown'),
+    worker: oneOf('controlled', 'none', 'unsupported'),
+    asked: upTo(40), failed: upTo(40),
+    first: value => value === '' || (typeof value === 'string' && /^[a-z0-9][a-z0-9.-]{0,47}\.js$/.test(value)),
+    reason: oneOf('none', 'network', 'timeout', 'status', 'type'),
+    status: upTo(599),
+  },
 };
 
 function matches(object, fields) {

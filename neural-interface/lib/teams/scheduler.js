@@ -12,8 +12,11 @@
 //             dependency order and runs the tests on exactly that commit; a conflict or failed tests go back to the
 //             slice's worker as a follow-up with the report, a bounded number of times; then the team needs
 //             attention and the Assistant is told
-//   land      the integration branch into the owner's branch: the owner's step, or the Assistant's when the tests
-//             passed, the owner's branch has not moved and no locally changed file is touched
+//   land      the integration branch into the owner's branch (the one named, or the team's recorded base branch;
+//             never the branch that happens to be checked out): the owner's step, or the Assistant's when the
+//             tests passed, the owner's branch has not moved and no locally changed file is touched. `status`
+//             carries `landing.preview`, what a landing sent now would be told, and a landing that names the
+//             heads it was confirmed for is refused when they are elsewhere (LANDING_PREVIEW_STALE)
 //   cleanup   after a landing, the team's worktrees and branches, once every one is merged and clean (the owner's
 //             word: from Agents Studio, or the Assistant after the owner said yes in its session)
 //   discard   stop the workers, give the work up (what holds work is kept unless the owner says `force`); the
@@ -371,9 +374,10 @@ export function createTeamScheduler({
   /**
    * A team in full: the plan, every slice with its state, run, worktree, branch, owned paths and how far it is
    * from the base and the integration branch, the claims, the integration branch and its last test result, the
-   * landing, and the end of the team's timeline (events and messages).
+   * landing, and the end of the team's timeline (events and messages). `landing.preview` is what a landing sent now
+   * by `by` (default: the owner), with no target named and no override, would be told: the library's own checks.
    */
-  async function status(teamId, { timeline = limits.timeline } = {}) {
+  async function status(teamId, { timeline = limits.timeline, by = { kind: 'owner' } } = {}) {
     const record = records.get(String(teamId || ''));
     if (!record) return refuse('TEAM_NOT_FOUND', `No team named "${teamId}" is known here.`, { status: 404 });
     let journal = await journalOf(record.teamId);
@@ -407,6 +411,11 @@ export function createTeamScheduler({
     // A ready team whose work is on its base branch already (merged outside land): where, and whether it is clean.
     const alreadyOnTarget = await onTargetOf(record, { full: true });
     const tests = journal?.integration?.tests || null;
+    // The landing as it stands: the branch that would move, both heads, and whether a landing would be accepted.
+    let preview = null;
+    if (typeof teams.landingPreview === 'function') {
+      try { preview = await teams.landingPreview(record.teamId, { unmovedOnly: by?.kind !== 'owner' }); } catch (error) { preview = null; say('teams:landing-preview-failed', { teamId: record.teamId, error: error?.message || String(error) }); }
+    }
     const events = (await tailOfLog(record.teamId, TEAM_EVENT_LOG_KINDS, timeline)).map(eventView);
     const messages = (await tailOfLog(record.teamId, [TEAM_MESSAGE_LOG_KIND], timeline)).map(messageView);
     return {
@@ -434,6 +443,7 @@ export function createTeamScheduler({
         state: journal?.state === 'merged' ? 'landed' : (record.landing?.refused ? 'refused' : 'none'),
         landed: journal?.landed || null, refused: record.landing?.refused || null,
         target: seen?.target || null, cleanup: record.cleanup || null,
+        preview,
       },
       events,
       messages,
@@ -457,13 +467,6 @@ export function createTeamScheduler({
     if (typeof git !== 'function') return null;
     try {
       const out = await git(['rev-parse', '--verify', '-q', 'HEAD^{commit}'], { cwd: projectPath });
-      return out.ok ? String(out.stdout || '').trim() || null : null;
-    } catch { return null; }
-  }
-  async function branchOf(projectPath) {
-    if (typeof git !== 'function') return null;
-    try {
-      const out = await git(['symbolic-ref', '--short', '-q', 'HEAD'], { cwd: projectPath });
       return out.ok ? String(out.stdout || '').trim() || null : null;
     } catch { return null; }
   }
@@ -1099,7 +1102,7 @@ export function createTeamScheduler({
    * journal has it. A finished slice is joined; one in conflict or with failed tests goes back to a worker with a
    * fresh count; one whose worker ended gets a new one.
    */
-  function integrate(teamId, { sliceId = null } = {}) {
+  function integrate(teamId, { sliceId = null, by = { kind: 'owner' } } = {}) {
     const record = records.get(String(teamId || ''));
     if (!record) return Promise.resolve(refuse('TEAM_NOT_FOUND', `No team named "${teamId}" is known here.`, { status: 404 }));
     if (record.plan.readOnly) return Promise.resolve(refuse('TEAM_READ_ONLY', 'Research/review teams have no integration or landing.', { status: 409 }));
@@ -1142,16 +1145,20 @@ export function createTeamScheduler({
       });
       if (OPEN_STATUSES.has(record.status)) await joinFinished(record);
       save(record);
-      return status(record.teamId, { timeline: 30 });
+      return status(record.teamId, { timeline: 30, by });
     });
   }
 
   /**
-   * Land a team: the integration branch into the owner's branch (default: the branch checked out in the project).
-   * The library's refusals come back unchanged. `by.kind` 'assistant': never untested, never partial, and only
-   * while the owner's branch is where it was when the team was cut.
+   * Land a team: the integration branch into the owner's branch. The target is the branch the caller names, or
+   * the team's recorded base branch (the library's own default): never the branch that happens to be checked out
+   * in the project when somebody lands. `expectedTargetHead` / `expectedIntegrationHead`: where the two branches
+   * were when the landing was confirmed (the `landing.preview` of `status`); elsewhere now, nothing moves and the
+   * answer is LANDING_PREVIEW_STALE with the fresh `preview`. The library's refusals come back unchanged.
+   * `by.kind` 'assistant': never untested, never partial, and only while the owner's branch is where it was when
+   * the team was cut (OWNER_BRANCH_MOVED, the library's `unmovedOnly`).
    */
-  function land(teamId, { targetBranch = null, mode = 'ff', by = { kind: 'owner' }, allowUntested = false, allowPartial = false } = {}) {
+  function land(teamId, { targetBranch = null, mode = 'ff', by = { kind: 'owner' }, allowUntested = false, allowPartial = false, expectedTargetHead = null, expectedIntegrationHead = null } = {}) {
     const record = records.get(String(teamId || ''));
     if (!record) return Promise.resolve(refuse('TEAM_NOT_FOUND', `No team named "${teamId}" is known here.`, { status: 404 }));
     if (record.plan.readOnly) return Promise.resolve(refuse('TEAM_READ_ONLY', 'Research/review teams have no integration or landing.', { status: 409 }));
@@ -1159,24 +1166,16 @@ export function createTeamScheduler({
       const journal = await journalOf(record.teamId);
       if (!journal) return refuse('TEAM_NOT_FOUND', `Team "${teamId}" has no record in the journal.`, { status: 404 });
       const assistant = by?.kind !== 'owner';
-      const target = targetBranch ? String(targetBranch) : ((await branchOf(record.projectPath)) || journal.baseBranch || null);
-      if (assistant) {
-        // The Assistant lands only what the owner would wave through: the owner's branch must be where the team
-        // was cut from. Moved since: the owner decides (a merge would mix their newer commits with the team's).
-        const head = target && typeof git === 'function' ? await (async () => { const out = await git(['rev-parse', '--verify', '-q', `refs/heads/${target}^{commit}`], { cwd: record.projectPath }); return out.ok ? String(out.stdout || '').trim() : null; })() : null;
-        const cutFrom = journal.baseCommit || null;
-        if (head && cutFrom && head !== cutFrom && journal.state !== 'merged') {
-          const refused = refuse('OWNER_BRANCH_MOVED', `${target} has moved since the team was cut from ${String(cutFrom).slice(0, 10)} (it is at ${head.slice(0, 10)} now). Landing is the owner's to decide: ask them, do not land.`, {
-            status: 409, report: { targetBranch: target, cutFrom, head, integrationBranch: integrationBranchName(record.teamId), userShouldRun: [`git checkout ${target}`, `git merge ${integrationBranchName(record.teamId)}`] },
-          });
-          record.landing = { refused: { code: refused.code, message: refused.message, at: iso(now()), by: by?.kind || 'assistant' } };
-          save(record);
-          return refused;
-        }
-      }
+      // A target that was named is the target, whatever it is (one that is no branch is the library's to refuse);
+      // only a landing that names none goes to the recorded base branch.
+      const named = targetBranch === null || targetBranch === undefined ? '' : String(targetBranch).trim();
+      const target = named || journal.baseBranch || null;
       const landed = await teams.land(record.teamId, {
         ...(target ? { targetBranch: target } : {}), mode,
         allowUntested: !assistant && allowUntested === true, allowPartial: !assistant && allowPartial === true,
+        // The Assistant lands only what the owner would wave through: the owner's branch where the team was cut.
+        unmovedOnly: assistant,
+        expectedTargetHead, expectedIntegrationHead,
       });
       if (!landed.ok) {
         record.landing = { refused: { code: landed.code, message: clip(landed.message, 600), at: iso(now()), by: by?.kind || 'owner' } };

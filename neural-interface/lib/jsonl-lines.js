@@ -11,25 +11,24 @@
 // "Failed to parse item"; the session-history endpoint silently dropped such
 // transcript lines.
 
+import { createLineBuffer } from './line-buffer.js';
+
 /**
  * Lines of a text stream (or any async iterable of string chunks), split on
  * "\n" only; a trailing "\r" is removed. The last line is yielded even without
  * a final newline.
  */
 export async function* jsonlLines(chunks) {
-  let buffer = '';
+  // Each chunk is searched once and an unfinished line joined once (lib/line-buffer.js): a rollout line of several
+  // megabytes (an inline image) used to be searched again from its start for every chunk of it.
+  const buffer = createLineBuffer({ stripCr: true });
   for await (const chunk of chunks) {
-    buffer += typeof chunk === 'string' ? chunk : String(chunk);
-    let start = 0;
-    let index;
-    while ((index = buffer.indexOf('\n', start)) !== -1) {
-      const line = buffer.slice(start, index);
-      start = index + 1;
-      yield line.endsWith('\r') ? line.slice(0, -1) : line;
-    }
-    buffer = buffer.slice(start);
+    for (const line of buffer.push(typeof chunk === 'string' ? chunk : String(chunk))) yield line;
   }
-  if (buffer) yield buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer;
+  // The last line, without a newline: yielded whenever something is left (a lone "\r" yields '', as it always did).
+  const left = buffer.pendingChars() > 0;
+  const rest = buffer.end();
+  if (left) yield rest;
 }
 
 function isRecord(text) {

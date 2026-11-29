@@ -20,8 +20,10 @@
 // Every install is recorded (DATA_HOME/data/skills/installations.json, schema 2): the revision, the export and its
 // digest, the destination and the runtimes it reaches, what it replaced (its backup), and its state: written
 // (checked by digest), discoverable (the runtime's rules, read statically), eligible (enabled in the runtime's
-// settings, when that can be read), discovered (only what a runtime itself answered), loaded (never claimed), and
-// the refresh a running session needs. A rollback puts back exactly what the install replaced; an uninstall
+// settings, when that can be read: per runtime in eligibilityByRuntime, the aggregate over the runtimes that were
+// checked), discovered (only what a runtime itself answered), loaded (never claimed), and the refresh a running
+// session needs. Right after each committed target the static part of verify() runs by itself (no runtime is
+// started or asked); asking Codex or OpenCode stays an explicit request (verify with probeRuntime). A rollback puts back exactly what the install replaced; an uninstall
 // removes only what SynaBun installed and still holds those bytes (or what the owner confirmed as it is now).
 
 import { effectiveInstallName, nameChecks } from './scan-context.js';
@@ -31,7 +33,7 @@ import { chmodSync, lstatSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { PathConfineError, isInside, isPlainName, realPathOf } from '../path-confine.js';
 import { makeConfinedDir, readConfinedFile, removeConfinedEntry, replaceFileAtomic, writeConfinedFile } from '../confined-fs.js';
-import { readManifest } from './digest.js';
+import { executablePaths, intendedDigest, keepsExecutableBit, readManifest } from './digest.js';
 import { LibraryError, digestOf } from './library.js';
 import { buildExport, readHeadOf, readSidecar } from './export.js';
 import { scanArtifact, scanAllows, withExternalScans, scanEvidenceKey } from './scan.js';
@@ -100,8 +102,9 @@ export function normalizeTarget(t) {
  * @param {string} o.name the folder's name in the root
  * @param {{ files, dirs }} o.folder
  * @param {string} o.digest what the folder must read back as
- * @param {string|null} o.expectedCurrentDigest what must be at the destination now (null: nothing)
- * @returns {{ destination: string, leftover: string|null, rootCreated: boolean }}
+ * @param {string|null} o.expectedCurrentDigest what must be at the destination now (null: nothing), as read
+ * @returns {{ destination: string, leftover: string|null, rootCreated: boolean, readDigest: string }} `readDigest`:
+ *   what the folder reads as in place (the same as `digest`, except on a file system that keeps no executable bit)
  */
 export function swapFolderIn({ root, anchor = null, name, folder, digest, expectedCurrentDigest, random = () => randomBytes(8).toString('hex') }) {
   if (!isPlainName(name) || bundleNameProblem(name)) throw new DeployError(400, `"${name}" cannot be a skill folder's name.`, 'invalid_name');
@@ -138,8 +141,11 @@ export function swapFolderIn({ root, anchor = null, name, folder, digest, expect
       writeConfinedFile(staged, join(staged, f.path), f.bytes, { exclusive: true, mode });
       if (Number.isInteger(f.mode)) chmodSync(join(staged, f.path), mode);
     }
+    // Every byte, size, path and folder as read; the executable bit from what was meant where files keep none
+    // (Windows reads 0o755 back as 0o666): digest.js intendedDigest.
+    const meant = executablePaths(folder.files);
     const written = readManifest(staged);
-    if (written.digest !== digest) throw new DeployError(500, 'The staged files do not match what was meant to be written. Nothing was changed.', 'stage_mismatch');
+    if (intendedDigest(written, meant) !== digest) throw new DeployError(500, 'The staged files do not match what was meant to be written. Nothing was changed.', 'stage_mismatch');
     const now = readManifest(destination);
     const nowDigest = now.kind === 'absent' ? null : now.digest;
     if (now.kind !== 'absent' && !now.digest) throw new DeployError(409, `"${destination}" could not be read whole: nothing was replaced.`, 'destination_unreadable');
@@ -153,7 +159,7 @@ export function swapFolderIn({ root, anchor = null, name, folder, digest, expect
       throw new DeployError(500, `The new folder could not be put in place (${err?.code || err?.message}). What was there is back.`, 'swap_failed');
     }
     const check = readManifest(destination);
-    if (check.digest !== digest) {
+    if (intendedDigest(check, meant) !== digest) {
       try { rmSync(destination, { recursive: true, force: true }); } catch {}
       if (moved) { try { renameSync(old, destination); } catch {} }
       throw new DeployError(500, 'The installed folder does not read back as it was written. What was there is back.', 'verify_failed');
@@ -163,10 +169,58 @@ export function swapFolderIn({ root, anchor = null, name, folder, digest, expect
     for (const [rel, mode] of dirModes) { try { chmodSync(rel === '.' ? destination : join(destination, rel), mode & 0o777); } catch { /* keeps the mode it was made with */ } }
     let leftover = null;
     if (moved) { try { rmSync(old, { recursive: true, force: true }); } catch { leftover = old; } }
-    return { destination, leftover, rootCreated };
+    return { destination, leftover, rootCreated, readDigest: check.digest };
   } finally {
     try { rmSync(stage, { recursive: true, force: true }); } catch {}
   }
+}
+
+// ── What an installation says of each runtime's settings and of asking the runtime ──
+// eligibilityByRuntime: one word per runtime ('enabled' | 'disabled' | 'unknown' | 'not-checked'); the reasons
+// (the setting that turns it off, the file that could not be read, "not read") are in eligibilityReasons. A runtime
+// SynaBun does not check ('not-checked': Antigravity's settings are not read) is left out of the aggregate
+// `eligibility` and named in eligibilityNotChecked, so it never turns what was checked into 'unknown'.
+export const ELIGIBILITY_STATES = Object.freeze(['enabled', 'disabled', 'unknown', 'not-checked']);
+// Which runtimes have a listing to ask (runtime-checks.js probe): Codex and OpenCode, on the owner's or an
+// assistant's explicit request only. Claude Code and Antigravity have none: they can never be probed.
+export const PROBEABLE_RUNTIMES = Object.freeze(['codex', 'opencode']);
+
+/**
+ * The aggregate of per-runtime eligibility over the runtimes that were checked: 'disabled' when one turns it off,
+ * 'enabled' when every checked one lets it through (and at least one was checked), else 'unknown'.
+ * @param {Record<string, string>} byRuntime
+ * @returns {{ eligibility: 'enabled'|'disabled'|'unknown', checked: string[], notChecked: string[] }}
+ */
+export function summarizeEligibility(byRuntime) {
+  const entries = Object.entries(byRuntime && typeof byRuntime === 'object' ? byRuntime : {});
+  const notChecked = entries.filter(([, v]) => v === 'not-checked').map(([r]) => r);
+  const checked = entries.filter(([, v]) => v !== 'not-checked');
+  const states = checked.map(([, v]) => v);
+  const eligibility = states.includes('disabled') ? 'disabled' : (states.length && states.every((v) => v === 'enabled') ? 'enabled' : 'unknown');
+  return { eligibility, checked: checked.map(([r]) => r), notChecked };
+}
+
+/**
+ * Per runtime of an installation, whether the runtime itself was or can be asked: 'found' / 'not-found' (its
+ * answer), 'no-answer' (asked, no answer: the probe's code is kept in `code`), 'not-probed' (Codex, OpenCode: there
+ * is a listing, nobody asked yet), 'cannot-probe' (Claude Code, Antigravity: there is no listing to ask). Works on a
+ * record from before these fields: it reads only `destination.affectedRuntimes` and `state.discovered`.
+ */
+export function probeStates(installation) {
+  const runtimes = Array.isArray(installation?.destination?.affectedRuntimes) ? installation.destination.affectedRuntimes : [];
+  const discovered = installation?.state?.discovered && typeof installation.state.discovered === 'object' ? installation.state.discovered : {};
+  const out = {};
+  for (const runtime of runtimes) {
+    const d = discovered[runtime];
+    const answer = d && typeof d === 'object' ? d.discovered : (typeof d === 'boolean' ? d : undefined);
+    if (answer === true) out[runtime] = { state: 'found' };
+    else if (answer === false) out[runtime] = { state: 'not-found' };
+    else if (!PROBEABLE_RUNTIMES.includes(runtime) || d?.code === 'no-list') out[runtime] = { state: 'cannot-probe', code: 'no-list' };
+    else if (d?.code === 'terminal-only') out[runtime] = { state: 'cannot-probe', code: 'terminal-only' };
+    else if (d && typeof d === 'object') out[runtime] = { state: 'no-answer', code: d.code || 'no-answer' };
+    else out[runtime] = { state: 'not-probed' };
+  }
+  return out;
 }
 
 /**
@@ -184,9 +238,48 @@ export function swapFolderIn({ root, anchor = null, name, folder, digest, expect
  * @param {() => string[]} [o.shippedNames] the names of the skills SynaBun ships (what a scan checks names against)
  * @param {(revisionId: string) => ({ installName: string|null }|null)} [o.approvalOf] the approval a revision has
  *   (lib/skills/reviews.js approvalOf): an agent's revision installs only under the name it was approved for
+ * @param {(installationId: string) => Promise<object>} [o.checkAfterInstall] the check run after each committed
+ *   target (default: verify() without a runtime probe). A failure is recorded on the installation, never the install's.
  */
-export function createDeployer({ library, roots, ownership, dataDir, config = () => ({}), catalogEntries = async () => [], probe = null, eligibility = () => 'unknown', eligibilityDetail = null, emit = () => {}, now = () => new Date().toISOString(), newId = (p) => `${p}_${randomBytes(10).toString('hex')}`, shippedNames = () => [], approvalOf = null }) {
+export function createDeployer({ library, roots, ownership, dataDir, config = () => ({}), catalogEntries = async () => [], probe = null, eligibility = () => 'unknown', eligibilityDetail = null, emit = () => {}, now = () => new Date().toISOString(), newId = (p) => `${p}_${randomBytes(10).toString('hex')}`, shippedNames = () => [], approvalOf = null, checkAfterInstall = null }) {
   let externalScanner = async () => [];
+  /** One runtime's settings, read statically: `{ state, reason }`, never a throw. */
+  function eligibilityOf(o) {
+    try {
+      const d = typeof eligibilityDetail === 'function' ? eligibilityDetail(o) : { state: eligibility(o) || 'unknown', reason: null };
+      return { state: ELIGIBILITY_STATES.includes(d?.state) ? d.state : 'unknown', reason: d?.reason || null };
+    } catch (err) { return { state: 'unknown', reason: { kind: 'error', message: String(err?.message || err).slice(0, 300) } }; }
+  }
+  /** The eligibility fields of an installation's state, from `{ runtime: { state, reason } }`. */
+  function eligibilityFields(detailByRuntime) {
+    const byRuntime = {};
+    const reasons = {};
+    for (const [runtime, d] of Object.entries(detailByRuntime && typeof detailByRuntime === 'object' ? detailByRuntime : {})) {
+      byRuntime[runtime] = ELIGIBILITY_STATES.includes(d?.state) ? d.state : 'unknown';
+      if (d?.reason) reasons[runtime] = d.reason;
+    }
+    const sum = summarizeEligibility(byRuntime);
+    return { eligibility: sum.eligibility, eligibilityByRuntime: byRuntime, eligibilityReasons: reasons, eligibilityNotChecked: sum.notChecked };
+  }
+  /**
+   * After a committed target: verify() without a probe (or the injected check). Never throws: a check that fails
+   * leaves the record as the install wrote it, with `state.staticCheck` saying it failed and why.
+   */
+  async function checkInstalled(installationId) {
+    try {
+      if (typeof checkAfterInstall === 'function') await checkAfterInstall(installationId);
+      else await verify(installationId, { probeRuntime: false, trigger: 'install' });
+    } catch (err) {
+      try {
+        const store = readStore();
+        const rec = store.records.find((r) => r.installationId === installationId);
+        if (rec) {
+          rec.state = { ...rec.state, staticCheck: { state: 'error', trigger: 'install', error: String(err?.message || err).slice(0, 300), at: now() } };
+          writeStore(store);
+        }
+      } catch { /* the record stays as the install wrote it */ }
+    }
+  }
   function setExternalScanner(scan) { externalScanner = scan; }
   const storePath = join(dataDir, 'installations.json');
 
@@ -214,6 +307,32 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
   }
   function activeAt(destination) {
     return readStore().records.find((r) => r.active && sameDest(r.destination.path, destination)) || null;
+  }
+
+  /**
+   * The files an installation meant executable: its record's list, or, for a record from before the list was kept,
+   * those of its revision's export when that export is still exactly what it installed (else none).
+   */
+  function installedExecutables(inst) {
+    if (Array.isArray(inst?.export?.executables)) return inst.export.executables;
+    try {
+      const source = library.readRevisionFiles(inst.sourceRevisionId);
+      let exported = { files: source.files, dirs: source.dirs };
+      for (const runtime of inst.destination.affectedRuntimes || []) exported = buildExport(exported, TARGET_PROFILE[runtime]);
+      if (exported.digest === inst.export.artifactDigest) return [...executablePaths(exported.files)];
+    } catch { /* the revision is gone: nothing is taken for executable */ }
+    return [];
+  }
+
+  /**
+   * What an installation's folder reads as, to compare with `inst.export.artifactDigest`: the digest on disk, with
+   * each file's executable bit taken from the installation where files keep none (Windows). Bytes, sizes, paths,
+   * folders and links are compared exactly everywhere. Null when the folder is absent or not read whole.
+   */
+  function installedDigest(inst, current = readManifest(inst.destination.path)) {
+    if (!current?.digest) return null;
+    if (keepsExecutableBit()) return current.digest;
+    return intendedDigest(current, installedExecutables(inst));
   }
 
   const installName = effectiveInstallName;
@@ -313,7 +432,12 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
       else if (approvalStale) blocked.push({ code: 'approval_stale', message: approvalStale });
       const destination = join(root.path, name);
       const inspected = ownership.inspect({ destination, payload: { kind: 'dir', digest: exported.digest } });
-      const state = inspected.state;
+      let state = inspected.state;
+      // Where files keep no executable bit (Windows), a folder that holds exactly these bytes, sizes and paths is
+      // these files: its scripts read back as not executable, which the file system cannot say otherwise.
+      if (!keepsExecutableBit() && inspected.current.kind === 'dir' && inspected.current.digest && ['owned', 'modified', 'unowned'].includes(state)
+        && intendedDigest(inspected.current, exported.files) === exported.digest) state = 'identical';
+      // What is there, as read: the digest a confirmation names and the swap checks again.
       const currentDigest = inspected.current.kind === 'absent' ? null : inspected.current.digest;
       if (state === 'unreadable') blocked.push({ code: 'destination_unreadable', message: `"${destination}" cannot be read whole: move it away yourself first.` });
       if (state === 'modified' || state === 'unowned') needs.push({ code: 'confirm_replace', currentDigest, message: `"${destination}" ${state === 'modified' ? 'was installed by SynaBun but has been changed since' : 'was not installed by SynaBun'}. Replace it? A backup is kept.` });
@@ -330,12 +454,7 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
       // page offers the one-click fix for a runtime that turns it off). Not part of the plan's digest: it changes
       // nothing of what is written.
       const eligible = {};
-      for (const r of runtimes) {
-        try {
-          const d = typeof eligibilityDetail === 'function' ? eligibilityDetail({ runtime: r, name, skillMd: join(destination, 'SKILL.md'), accountId: target.accountId, projectPath: target.projectPath }) : { state: eligibility({ runtime: r, name, skillMd: join(destination, 'SKILL.md'), accountId: target.accountId, projectPath: target.projectPath }) || 'unknown', reason: null };
-          eligible[r] = { state: ['enabled', 'disabled', 'unknown'].includes(d?.state) ? d.state : 'unknown', reason: d?.reason || null };
-        } catch { eligible[r] = { state: 'unknown', reason: null }; }
-      }
+      for (const r of runtimes) eligible[r] = eligibilityOf({ runtime: r, name, skillMd: join(destination, 'SKILL.md'), accountId: target.accountId, projectPath: target.projectPath });
       out.push({
         targetKey: target.key, ...target, name,
         root: { rootId: root.rootId, path: root.path, status: root.status, scope: root.scope, sourceKind: root.sourceKind, policy: root.policy },
@@ -382,17 +501,20 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
         if (t.destinationState.state !== 'absent' && t.destinationState.state !== 'identical') {
           backupId = ownership.backup({ destination: t.destination, target: t.runtime, name: t.name, reason: `install of ${revisionId} over ${t.destinationState.state}` });
         }
-        let swap = { destination: t.destination, leftover: null, rootCreated: false };
+        let swap = { destination: t.destination, leftover: null, rootCreated: false, readDigest: t.destinationState.currentDigest };
         if (t.destinationState.state !== 'identical') {
           swap = swapFolderIn({ root: t.root.path, anchor: t.scope === 'project' ? t.projectPath : null, name: t.name, folder: exported, digest: t.export.artifactDigest, expectedCurrentDigest: t.destinationState.currentDigest });
         }
         // What the ledger said of this place before: a rollback puts that claim back (or none, when there was none).
         const priorRecord = ownership.recordFor(t.destination);
-        ownership.recordWrite({ target: t.runtime, name: t.name, destination: t.destination, digest: t.export.artifactDigest, kind: 'dir', source: { kind: 'library', skillId: fresh.skillId, revisionId, digest: fresh.contentDigest } });
+        // The ledger holds what the folder reads as (lib/skills/ownership.js compares it with a read of the folder):
+        // the export's digest, except where files keep no executable bit. The record keeps the export's digest and
+        // which of its files are executable.
+        ownership.recordWrite({ target: t.runtime, name: t.name, destination: t.destination, digest: swap.readDigest || t.export.artifactDigest, kind: 'dir', source: { kind: 'library', skillId: fresh.skillId, revisionId, digest: fresh.contentDigest } });
         const installationId = newId('ins');
         const record = {
           schemaVersion: INSTALLATIONS_SCHEMA, installationId, skillId: fresh.skillId, sourceRevisionId: revisionId, sourceDigest: fresh.contentDigest,
-          export: { profileId: t.export.profileId, profileVersion: t.export.profileVersion, artifactDigest: t.export.artifactDigest, manifestDigest: t.export.artifactDigest, transforms: t.export.transforms },
+          export: { profileId: t.export.profileId, profileVersion: t.export.profileVersion, artifactDigest: t.export.artifactDigest, manifestDigest: t.export.artifactDigest, transforms: t.export.transforms, executables: [...executablePaths(exported.files)].sort() },
           target: { runtime: t.runtime, scope: t.scope, accountId: t.accountId, projectPath: t.projectPath },
           destination: { rootId: t.root.rootId, root: t.root.path, path: t.destination, relativePath: t.name, method: 'copy', affectedRuntimes: t.affectedRuntimes },
           ownership: {
@@ -407,13 +529,17 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
           scanAcknowledgement: (decision.acknowledgedDigest === t.scan.digest || t.scan.trustedBundled) ? { digest: t.scan.digest, evidenceKey: t.scan.evidenceKey, engineVersion: t.scan.engineVersion, policy: t.scan.policy, at: now() } : null,
           authorization: { principal: principal?.kind || 'owner', planDigest },
           transaction: { state: 'committed', at: now(), leftover: swap.leftover },
-          state: { written: true, verifiedDigest: t.export.artifactDigest, discoverable: null, eligibility: 'unknown', discovered: null, loadedRevisionId: null, refresh: t.refresh, tested: false, checkedAt: now() },
+          // The plan's reading of each runtime's settings is kept as it is (the check below reads them again).
+          state: { written: true, verifiedDigest: t.export.artifactDigest, discoverable: null, ...eligibilityFields(t.eligibility), discovered: null, loadedRevisionId: null, refresh: t.refresh, tested: false, checkedAt: now() },
           active: true, createdAt: now(),
         };
         const store = readStore();
         for (const r of store.records) if (r.active && sameDest(r.destination.path, t.destination)) { r.active = false; r.supersededBy = installationId; }
         store.records.push(record);
         writeStore(store);
+        // The static part of verify (the bytes, the folder rules, the settings; never a runtime probe), so a fresh
+        // record already says whether it is discoverable and eligible. The install is committed whatever it says.
+        await checkInstalled(installationId);
         results.push({ targetKey: t.targetKey, status: 'committed', installationId, backupId, destination: t.destination, refresh: t.refresh, unchanged: t.destinationState.state === 'identical', leftover: swap.leftover });
         emit({ type: 'installation.changed', skillId: fresh.skillId, installationId, rootIds: [t.root.rootId], action: 'install' });
       } catch (err) {
@@ -436,7 +562,7 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
     const current = readManifest(destination);
     const currentDigest = current.kind === 'absent' ? null : current.digest;
     if (current.kind !== 'absent' && !current.digest) throw new DeployError(409, `"${destination}" cannot be read whole: nothing was changed.`, 'destination_unreadable');
-    if (currentDigest !== inst.export.artifactDigest && expectedDestinationDigest !== currentDigest) {
+    if (installedDigest(inst, current) !== inst.export.artifactDigest && expectedDestinationDigest !== currentDigest) {
       throw new DeployError(409, `"${destination}" was changed since it was installed. To roll back anyway, confirm it as it is now: a backup is kept.`, 'rollback_conflict', { currentDigest });
     }
     let restoredTo = 'absent';
@@ -465,7 +591,8 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
     const prior = inst.previousInstallationId ? store.records.find((r) => r.installationId === inst.previousInstallationId) : null;
     const back = readManifest(destination);
     const priorRecord = inst.ownership?.priorRecord || null;
-    if (prior && back.digest && back.digest === prior.export.artifactDigest) {
+    const reactivate = !!prior && !!back.digest && installedDigest(prior, back) === prior.export.artifactDigest;
+    if (reactivate) {
       prior.active = true;
       prior.supersededBy = null;
       ownership.recordWrite({ target: prior.target.runtime, name: prior.destination.relativePath, destination, digest: back.digest, kind: 'dir', source: { kind: 'library', skillId: prior.skillId, revisionId: prior.sourceRevisionId, digest: prior.sourceDigest } });
@@ -477,7 +604,7 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
     }
     writeStore(store);
     emit({ type: 'installation.changed', skillId: inst.skillId, installationId, rootIds: [inst.destination.rootId], action: 'rollback' });
-    return { ok: true, installationId, restoredTo, safetyBackupId: safety, reactivated: prior && back.digest === prior.export.artifactDigest ? prior.installationId : null };
+    return { ok: true, installationId, restoredTo, safetyBackupId: safety, reactivated: reactivate ? prior.installationId : null };
   }
 
   /** Remove an installation's folder: SynaBun's own bytes, or what the owner confirmed as it is now. A backup is kept. */
@@ -490,7 +617,7 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
     let backupId = null;
     if (current.kind !== 'absent') {
       if (!current.digest) throw new DeployError(409, `"${destination}" cannot be read whole: nothing was removed.`, 'destination_unreadable');
-      if (currentDigest !== inst.export.artifactDigest && expectedDestinationDigest !== currentDigest) {
+      if (installedDigest(inst, current) !== inst.export.artifactDigest && expectedDestinationDigest !== currentDigest) {
         throw new DeployError(409, `"${destination}" was changed since it was installed. To remove it anyway, confirm it as it is now: a backup is kept.`, 'uninstall_conflict', { currentDigest });
       }
       backupId = ownership.backup({ destination, target: inst.target.runtime, name: inst.destination.relativePath, reason: `uninstall of ${installationId}` });
@@ -511,13 +638,15 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
 
   /**
    * Check an installation: the bytes (by digest), what the runtime's rules say of the folder, its settings
-   * (eligibility), and — only when asked and a probe exists — whether the runtime itself lists it now.
+   * (eligibility, per runtime), and — only when asked and a probe exists — whether the runtime itself lists it now
+   * (Codex and OpenCode only: Claude Code and Antigravity have no listing). Without `probeRuntime` nothing is
+   * started: this static part runs by itself after every committed install (`trigger: 'install'`).
    */
-  async function verify(installationId, { probeRuntime = false } = {}) {
+  async function verify(installationId, { probeRuntime = false, trigger = 'verify' } = {}) {
     const inst = getInstallation(installationId);
     const destination = inst.destination.path;
     const current = readManifest(destination);
-    const written = current.kind === 'absent' ? 'missing' : (current.digest === inst.export.artifactDigest ? 'verified' : 'changed');
+    const written = current.kind === 'absent' ? 'missing' : (installedDigest(inst, current) === inst.export.artifactDigest ? 'verified' : 'changed');
     const checks = [];
     let discoverable = written === 'verified';
     let live = null;
@@ -541,13 +670,16 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
         }
       } catch (err) { discoverable = false; checks.push({ ok: false, message: `SKILL.md cannot be read (${err?.message || err}).` }); }
     }
-    const eligibilityByRuntime = {};
+    const eligible = {};
     for (const runtime of inst.destination.affectedRuntimes) {
-      try { eligibilityByRuntime[runtime] = eligibility({ runtime, name: inst.destination.relativePath, path: destination, skillMd: join(destination, 'SKILL.md'), accountId: inst.target.accountId, projectPath: inst.target.projectPath }) || 'unknown'; } catch { eligibilityByRuntime[runtime] = 'unknown'; }
+      eligible[runtime] = eligibilityOf({ runtime, name: inst.destination.relativePath, path: destination, skillMd: join(destination, 'SKILL.md'), accountId: inst.target.accountId, projectPath: inst.target.projectPath });
     }
     const discovered = {};
-    if (probeRuntime && typeof probe === 'function' && written === 'verified') {
+    const probed = probeRuntime === true && typeof probe === 'function' && written === 'verified';
+    if (probed) {
       for (const runtime of inst.destination.affectedRuntimes) {
+        // Claude Code and Antigravity have no listing: nothing is started or asked for them.
+        if (!PROBEABLE_RUNTIMES.includes(runtime)) { discovered[runtime] = { discovered: null, code: 'no-list', method: 'none', reason: `${RUNTIME_LABEL[runtime] || runtime} has no list to ask; its folder rules were checked instead.` }; continue; }
         // A Claude Code folder reaches a terminal OpenCode only: SynaBun's own serve (OPENCODE_DISABLE_CLAUDE_CODE=1)
         // would answer "not listed" for a folder it never reads, so it is not asked (REFRESH `terminal-only`).
         if (runtime === 'opencode' && live?.family === 'claude') { discovered[runtime] = { discovered: null, code: 'terminal-only', method: 'none', reason: 'SynaBun\'s OpenCode never reads Claude Code\'s folder; an OpenCode in a terminal does.' }; continue; }
@@ -556,14 +688,17 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
     }
     const store = readStore();
     const rec = store.records.find((r) => r.installationId === installationId);
+    const at = now();
     rec.state = {
-      ...rec.state, written: written === 'verified', writtenCheck: written, verifiedDigest: current.digest || null, discoverable, checks,
-      eligibility: Object.values(eligibilityByRuntime).includes('disabled') ? 'disabled' : (Object.values(eligibilityByRuntime).every((v) => v === 'enabled') ? 'enabled' : 'unknown'),
-      eligibilityByRuntime, discovered: Object.keys(discovered).length ? discovered : rec.state.discovered, loadedRevisionId: null, checkedAt: now(),
+      ...rec.state, written: written === 'verified', writtenCheck: written, verifiedDigest: written === 'verified' ? inst.export.artifactDigest : (current.digest || null), discoverable, checks,
+      ...eligibilityFields(eligible),
+      discovered: Object.keys(discovered).length ? discovered : (rec.state?.discovered ?? null), loadedRevisionId: null, checkedAt: at,
+      staticCheck: { state: 'ok', trigger, at },
+      ...(probed ? { probedAt: at } : {}),
     };
     writeStore(store);
     return rec;
   }
 
-  return { setExternalScanner, plan, install, rollback, uninstall, verify, listInstallations, getInstallation, activeAt, paths: { storePath } };
+  return { setExternalScanner, plan, install, rollback, uninstall, verify, listInstallations, getInstallation, activeAt, installedDigest, paths: { storePath } };
 }

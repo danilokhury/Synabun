@@ -11,7 +11,8 @@
 //                carries an agent's headers is refused (403 UI_ONLY) whatever else it says, as is a guest, another
 //                site's page, a request without the page's X-SynaBun-UI header, or one without this boot's page
 //                secret cookie (lib/page-session.js, 403 PAGE_SECRET_REQUIRED). An agent asks for a plan
-//                (POST /installations/plan) and submits for review; the owner installs.
+//                (POST /installations/plan) and submits for review; the owner installs. An agent may re-run the
+//                static check of an installation (POST /installations/:id/check), which changes no file.
 //
 // Ids in paths are opaque (`skl_`, `rev_`, `drf_`, `rvw_`, `ins_`, `mig_`, `art_`) and checked by shape before
 // anything is looked up; no id is ever a path. Errors are JSON `{ ok: false, error, code, … }` with 400/422 for
@@ -26,6 +27,7 @@ import { readConfinedFile } from '../confined-fs.js';
 import { isArtifactId } from './catalog.js';
 import { checkFolder, folderDigest, isDraftId, isRevisionId, isSkillId } from './library.js';
 import { bundlePathProblem, collectFolder } from './bundle.js';
+import { executablePaths, keepsExecutableBit } from './digest.js';
 import { isEditableText } from '../../public/shared/skills/ss-doc.js';
 
 /** The largest file of a catalog skill the Studio reads (a SKILL.md's bound, as the P0 routes read one). */
@@ -221,8 +223,12 @@ export function registerSkillsV2Routes(app, { service, isGuestRequest = null, ow
     if (!isRevisionId(from) || !isArtifactId(artifactId)) return res.status(400).json({ ok: false, error: 'from is a revision id and artifactId a catalog entry.', code: 'invalid_id' });
     const entry = await service.catalogFind(artifactId);
     if (!entry || entry.kind !== 'skill') return res.status(404).json({ ok: false, error: 'There is no such skill in the catalog.', code: 'artifact_not_found' });
-    const { files, dirs } = collectFolder(entry.realPath);
-    res.json({ ok: true, diff: service.library.diffRevisionFolder(from, { files, dirs }, { path: entry.path }) });
+    const read = collectFolder(entry.realPath);
+    // Where files keep no executable bit (Windows) the folder cannot say which are: the revision's flags stand, so
+    // only bytes, sizes and paths can differ (digest.js intendedDigest).
+    const meant = keepsExecutableBit() ? null : executablePaths(service.library.readRevisionFiles(from).files);
+    const files = meant ? read.files.map((f) => ({ ...f, executable: meant.has(f.path) })) : read.files;
+    res.json({ ok: true, diff: service.library.diffRevisionFolder(from, { files, dirs: read.dirs }, { path: entry.path }) });
   }));
   route('post', '/catalog/rescan', json, writer, safe(async (req, res) => { const s = await service.catalogScan({ force: true }); res.json({ ok: true, generation: s.generation, generatedAt: s.generatedAt, entries: s.entries.length, truncated: s.truncated }); }));
   // The settings, with the assistants on this computer (detected, chosen, in effect): what Publish ticks by default.
@@ -409,6 +415,15 @@ export function registerSkillsV2Routes(app, { service, isGuestRequest = null, ow
   }));
   route('post', '/installations/:installationId/verify', json, owner, ids('installationId'), safe(async (req, res) => {
     res.json({ ok: true, installation: await service.deployer.verify(req.params.installationId, { probeRuntime: req.body?.probe === true }) });
+  }));
+  // The same check for the owner and agents (the MCP `skill` tool's `verify`): static by default (the bytes, the
+  // folder rules, each runtime's settings: nothing is started), and it writes only the installation's stored check,
+  // never a skill folder, a setting or an install. `probe: true` also asks Codex and OpenCode (Claude Code and
+  // Antigravity have no listing) and is the owner's or the Assistant's: a worker gets 403 PROBE_FORBIDDEN.
+  route('post', '/installations/:installationId/check', json, writer, ids('installationId'), safe(async (req, res) => {
+    const probe = req.body?.probe === true;
+    if (probe && req.principal.kind === 'agent') return sendGuardError(res, 403, 'PROBE_FORBIDDEN', 'Asking Codex or OpenCode is the owner\'s or the Assistant\'s: run the static check (no probe).');
+    res.json({ ok: true, installation: await service.deployer.verify(req.params.installationId, { probeRuntime: probe, trigger: probe ? 'probe' : 'check' }) });
   }));
 
   // ── The old bridges ──

@@ -2,6 +2,8 @@
 // worker's event/usage contract while thread/resume reopens its durable thread.
 import { spawn, execFileSync } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
+import { createLineBuffer } from './line-buffer.js';
+import { sizedLabel, timeBlockingWork } from './loop-stall.js';
 
 const toml = (v) => Array.isArray(v) ? `[${v.map(toml).join(',')}]`
   : v && typeof v === 'object' ? `{${Object.entries(v).filter(([, x]) => x != null).map(([k, x]) => `${JSON.stringify(k)}=${toml(x)}`).join(',')}}`
@@ -26,8 +28,17 @@ export function codexWorkerConfigOverrides(config) {
   return overrides;
 }
 
+// How long the next turn waits for a turn this client interrupted to end at the app-server (turn/completed).
+export const CODEX_INTERRUPT_SETTLE_MS = 10_000;
+
+/** The turn a notification belongs to (item/*, turn/*), or null. */
+function notificationTurnId(params) {
+  const id = params?.turnId || params?.turn?.id || params?.item?.turnId || null;
+  return id ? String(id) : null;
+}
+
 export class CodexWorkerAppServer {
-  constructor({ codexPathOverride, env, config = {}, configArgs = [], apiKey, signal, onProcess = () => {}, onRequest = null, permissionPolicy = 'auto' }) {
+  constructor({ codexPathOverride, env, config = {}, configArgs = [], apiKey, signal, onProcess = () => {}, onRequest = null, permissionPolicy = 'auto', interruptSettleMs = CODEX_INTERRUPT_SETTLE_MS }) {
     this.onRequest = onRequest;
     this.approvalPolicy = permissionPolicy === 'ask' ? 'untrusted' : 'never';
     this.requestAbort = new AbortController();
@@ -37,6 +48,13 @@ export class CodexWorkerAppServer {
     this.seq = 0;
     this.listener = null;
     this.failure = null;
+    // Turns this client interrupted (a steer, a stop): the app-server ends such a turn a moment after turn/interrupt
+    // (its tool call is cut first) with turn/completed { status: 'interrupted' }. Those last notifications belong to
+    // that turn and never reach the turn that follows it on the same thread, which would read them as its own end.
+    this.interruptedTurns = new Set();
+    // turnId → the wait for that end; the next turn/start goes only after it (bounded by interruptSettleMs).
+    this.interrupts = new Map();
+    this.interruptSettleMs = Math.max(0, Number(interruptSettleMs) || 0);
     const args = [...configArgs];
     for (const override of codexWorkerConfigOverrides(config)) args.push('-c', override);
     // Run identity in the command line permits conservative orphan identification.
@@ -44,34 +62,43 @@ export class CodexWorkerAppServer {
     this.proc = spawn(codexPathOverride, args, { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     this.exited = new Promise((r) => this.proc.once('close', r));
     onProcess({ pid: this.proc.pid, startedAt: new Date().toISOString() });
-    let buffer = '';
+    // stdout cut into lines in time linear in what arrives (lib/line-buffer.js: a chunk is searched once, a long line
+    // joined once), and each line's parse and dispatch timed by name, so a stall of the server's thread names it.
+    const lines = createLineBuffer();
     const decoder = new StringDecoder('utf8');
-    this.proc.stdout.on('data', (chunk) => {
-      buffer += decoder.write(chunk);
-      let end;
-      while ((end = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
-        let msg; try { msg = JSON.parse(line); } catch { continue; }
-        if (msg.id != null && !msg.method) {
-          const p = this.pending.get(msg.id); if (!p) continue;
-          this.pending.delete(msg.id); clearTimeout(p.timer);
-          msg.error ? p.reject(new Error(msg.error.message || 'Codex RPC failed')) : p.resolve(msg.result);
-        } else if (msg.id != null) {
-          const controller = new AbortController();
-          this.incoming.set(msg.id, controller);
-          Promise.resolve().then(() => {
-            if (!this.onRequest) throw new Error('Worker has no interactive request handler');
-            return this.onRequest(msg, controller.signal);
-          }).then((reply) => {
-            if (!this.failure && !controller.signal.aborted) this.write({ id: msg.id, ...reply });
-          }, (error) => {
-            if (!this.failure && !controller.signal.aborted) this.write({ id: msg.id, error: { code: -32000, message: error.message } });
-          }).finally(() => this.incoming.delete(msg.id));
-        } else {
-          if (msg.method === 'serverRequest/resolved') this.incoming.get(msg.params?.requestId)?.abort();
-          if (msg.method === 'turn/completed') { for (const pending of this.incoming.values()) pending.abort(); this.incoming.clear(); }
-          this.listener?.(msg);
+    const handleLine = (line) => {
+      let msg; try { msg = JSON.parse(line); } catch { return; }
+      if (msg.id != null && !msg.method) {
+        const p = this.pending.get(msg.id); if (!p) return;
+        this.pending.delete(msg.id); clearTimeout(p.timer);
+        msg.error ? p.reject(new Error(msg.error.message || 'Codex RPC failed')) : p.resolve(msg.result);
+      } else if (msg.id != null) {
+        const controller = new AbortController();
+        this.incoming.set(msg.id, controller);
+        Promise.resolve().then(() => {
+          if (!this.onRequest) throw new Error('Worker has no interactive request handler');
+          return this.onRequest(msg, controller.signal);
+        }).then((reply) => {
+          if (!this.failure && !controller.signal.aborted) this.write({ id: msg.id, ...reply });
+        }, (error) => {
+          if (!this.failure && !controller.signal.aborted) this.write({ id: msg.id, error: { code: -32000, message: error.message } });
+        }).finally(() => this.incoming.delete(msg.id));
+      } else {
+        // The last words of a turn this client interrupted: its end settles the wait for it, nothing else sees them
+        // (not the turn that runs now, nor that turn's pending requests).
+        const turnOf = notificationTurnId(msg.params);
+        if (turnOf && this.interruptedTurns.has(turnOf)) {
+          if (msg.method === 'turn/completed') this.interrupts.get(turnOf)?.finish();
+          return;
         }
+        if (msg.method === 'serverRequest/resolved') this.incoming.get(msg.params?.requestId)?.abort();
+        if (msg.method === 'turn/completed') { for (const pending of this.incoming.values()) pending.abort(); this.incoming.clear(); }
+        this.listener?.(msg);
+      }
+    };
+    this.proc.stdout.on('data', (chunk) => {
+      for (const line of lines.push(decoder.write(chunk))) {
+        timeBlockingWork(sizedLabel('codex-worker:stdout-line', line.length), () => handleLine(line));
       }
     });
     // Drain stderr without exposing credentials/config to the worker transcript.
@@ -96,8 +123,30 @@ export class CodexWorkerAppServer {
     this.requestAbort.abort();
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(error); }
     this.pending.clear();
+    for (const wait of [...this.interrupts.values()]) wait.finish();
     this.listener?.({ method: 'synabun/exit', error });
   }
+  /**
+   * Interrupt a turn in flight, once. From now on its notifications are its own (see the reader), and the next turn
+   * of the thread waits (settledInterrupts) until it ended: its turn/completed, a refused interrupt (the turn was not
+   * running any more), the process's exit, or interruptSettleMs.
+   */
+  interruptTurn(threadId, turnId) {
+    const key = String(turnId);
+    if (this.interruptedTurns.has(key)) return;
+    this.interruptedTurns.add(key);
+    if (this.interruptedTurns.size > 100) this.interruptedTurns.delete(this.interruptedTurns.values().next().value);
+    let settle;
+    const wait = { done: new Promise((resolve) => { settle = resolve; }), timer: null };
+    wait.finish = () => { clearTimeout(wait.timer); if (this.interrupts.get(key) === wait) this.interrupts.delete(key); settle(); };
+    wait.timer = setTimeout(wait.finish, this.interruptSettleMs);
+    wait.timer.unref?.();
+    this.interrupts.set(key, wait);
+    if (this.failure) { wait.finish(); return; }
+    this.rpc('turn/interrupt', { threadId, turnId }).catch(wait.finish);
+  }
+  /** Every interrupted turn has ended (or stopped being waited for). */
+  settledInterrupts() { return Promise.all([...this.interrupts.values()].map((wait) => wait.done)); }
   rpc(method, params) {
     if (this.failure) return Promise.reject(this.failure);
     return new Promise((resolve, reject) => {
@@ -129,15 +178,20 @@ export class CodexWorkerAppServer {
       get id() { return id; }, ready: () => ready,
       async runStreamed(prompt, { signal, outputSchema } = {}) {
         await ready;
-        const queue = []; const text = new Map(); let wake; let done = false; let failure; let turnId;
+        // A turn this client interrupted (a steer cuts a turn and sends the next at once) ends first at the app-server.
+        await owner.settledInterrupts();
+        const queue = []; const text = new Map(); let wake; let done = false; let failure; let turnId; let ended = false;
         const push = (event) => { queue.push(event); wake?.(); };
         const abort = () => {
           failure = Object.assign(new Error('Codex turn aborted'), { name: 'AbortError' }); done = true; wake?.();
-          if (turnId) owner.rpc('turn/interrupt', { threadId: id, turnId }).catch(() => {});
+          if (turnId && !ended) owner.interruptTurn(id, turnId);
         };
         owner.listener = (msg) => {
           const p = msg.params || {};
           if (p.threadId && p.threadId !== id) return;
+          // One turn's notifications only: another turn's (an earlier one) never ends or feeds this one.
+          const turnOf = notificationTurnId(p);
+          if (turnOf && turnId && turnOf !== String(turnId)) return;
           if (msg.method === 'synabun/exit') { failure = msg.error; done = true; wake?.(); }
           if (msg.method === 'item/agentMessage/delta') {
             const value = (text.get(p.itemId) || '') + (p.delta || '');
@@ -153,7 +207,7 @@ export class CodexWorkerAppServer {
             if (p.turn?.status === 'failed') push({ type: 'turn.failed', error: p.turn.error || { message: 'Codex turn failed' } });
             else if (p.turn?.status === 'interrupted') failure = Object.assign(new Error('Codex turn interrupted'), { name: 'AbortError' });
             else push({ type: 'turn.completed' }); // rollout meter is authoritative across resumes
-            done = true; wake?.();
+            ended = true; done = true; wake?.();
           }
         };
         signal?.addEventListener('abort', abort, { once: true });

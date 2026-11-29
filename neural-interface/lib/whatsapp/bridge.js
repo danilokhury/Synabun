@@ -60,7 +60,7 @@ import { assistantEventKey } from '../../public/shared/assistant/asst-state.js';
 import { abandonedPrograms } from '../../public/shared/shell-stop-view.js';
 import { stripFollowups } from '../../public/shared/assistant/asst-followups.js';
 import { brainCapsLevel, defaultRemotePolicyRegistry, effectiveLevel, remoteBrainNotice } from '../remote-policy.js';
-import { brainSignature, resolveBrainChoice } from './brain.js';
+import { brainAccountPatch, brainSignature, resolveBrainChoice } from './brain.js';
 import { answerCard, cardFromPacket, failClosedResponse, isBareAnswer, randomTag, renderCard } from './cards.js';
 import { HELP_TEXT, SETTINGS_REFUSAL, parseCommand, statusText } from './commands.js';
 
@@ -448,6 +448,15 @@ export function createWhatsAppBridge({
   function presence(value) { try { const r = transport.presence?.(value); if (r?.catch) r.catch(() => {}); } catch {} }
 
   // ── sessions ───────────────────────────────────────────────────────────────
+  /**
+   * The panel's Auto that cannot pick now (no signed-in subscription, or every one limited) as a
+   * conversation starts or switches provider: the switch still happens, on the provider's Default
+   * account, and the runtime decides at the turn (assistant-runtime.js phoneAccountMoves): a key
+   * runs, a limited subscription is refused with the soonest reset, never sent the turn.
+   */
+  function autoAccountFallsBack(asked, error) {
+    return asked?.accountId === 'auto' && ['ACCOUNT_NO_SUBSCRIPTION', 'ACCOUNTS_ALL_LIMITED'].includes(error?.code);
+  }
   function defaultBrain() {
     let brain = null;
     try { brain = typeof getDefaultBrain === 'function' ? getDefaultBrain() : null; } catch { brain = null; }
@@ -483,7 +492,15 @@ export function createWhatsAppBridge({
     if (differs && rt?.updateSession) {
       try {
         // "off" is the explicit reset to the model's default effort (a missing effort would keep the old one).
-        await rt.updateSession(sessionId, { brain: { provider: want.provider, ...(want.model ? { model: want.model } : {}), effort: effortOf(want) || 'off' } });
+        const patch = { provider: want.provider, ...(want.model ? { model: want.model } : {}), effort: effortOf(want) || 'off' };
+        // Another provider: its account too (brain.js brainAccountPatch), never the old provider's id.
+        const account = want.provider !== have.provider ? brainAccountPatch(target) : {};
+        try { await rt.updateSession(sessionId, { brain: { ...patch, ...account } }); }
+        catch (error) {
+          if (!autoAccountFallsBack(account, error)) throw error;
+          await rt.updateSession(sessionId, { brain: patch });
+          log('whatsapp:bridge', `session ${sessionId}: Auto could not pick a ${want.provider} account (${error.code}); switched on its Default account`);
+        }
         log('whatsapp:bridge', `session ${sessionId}: brain set to ${want.provider}${want.model ? `/${want.model}` : ''} (${target.source === 'choice' ? 'the WhatsApp setting' : 'same as the Assistant'})`);
       } catch (error) {
         // Not applied (the model was disabled meanwhile, the runtime refused): the conversation stays on its brain; tried again at the next message.
@@ -508,10 +525,20 @@ export function createWhatsAppBridge({
     const rt = runtime();
     if (!rt?.createSession) throw Object.assign(new Error('The Assistant is not available right now.'), { code: 'RUNTIME_UNAVAILABLE' });
     const target = brainTarget();
-    const session = await rt.createSession(
-      { brain: target.brain, label: `WhatsApp · ${monthDay(now())}`, fallback: true, channel: 'whatsapp' },
+    const start = (brain) => rt.createSession(
+      { brain, label: `WhatsApp · ${monthDay(now())}`, fallback: true, channel: 'whatsapp' },
       { remote: remoteFromConfig() },
     );
+    let session;
+    try { session = await start(target.brain); }
+    catch (error) {
+      if (!autoAccountFallsBack(target.brain, error)) throw error;
+      const brain = { ...target.brain };
+      delete brain.accountId;
+      delete brain.accountPolicy;
+      session = await start(brain);
+      log('whatsapp:bridge', `Auto could not pick a ${brain.provider} account (${error.code}); started on its Default account`);
+    }
     state.sessionId = session.id;
     state.brainApplied = { sessionId: session.id, signature: brainSignature(target) };
     state.policySeen.delete(session.id);
@@ -1498,8 +1525,17 @@ export function createWhatsAppBridge({
     persistBridgeState();
     react(job.sourceIds, 'failed');
     if (code === 'SESSION_BUDGET_EXCEEDED' || code === 'BRAIN_SHARE_EXHAUSTED') { await say(budgetText(code, sessionId, result.message), { maxChunks: 1 }); return; }
+    if (code === 'ACCOUNTS_ALL_LIMITED') { await say(limitedText(sessionId, result.resetsAt), { maxChunks: 1 }); return; }
     if (code === 'EMPTY_PROMPT') return;
     await say(`Could not start that: ${String(result.message || code).slice(0, 400)}`, { maxChunks: 1 });
+  }
+  /** Every signed-in subscription of the brain's provider is limited: nothing was sent, and when the first is back (local time). */
+  function limitedText(sessionId, resetsAt) {
+    const name = sessionView(sessionId)?.brain?.provider === 'codex' ? 'Codex' : 'Claude';
+    const at = Date.parse(resetsAt || '');
+    const day = (ms) => new Date(ms).toDateString();
+    const when = Number.isFinite(at) ? `The first one is back at ${hhmm(at)}${day(at) === day(now()) ? '' : ` on ${monthDay(at)}`}.` : 'When they reset is not known yet.';
+    return `Not sent: every signed-in ${name} subscription has reached its usage limit. ${when} Send it again then, or choose another model for WhatsApp in SynaBun.`;
   }
   /** Spend against the budget, and the two ways on: /new or a higher budget. Never a silent new session. */
   function budgetText(code, sessionId, fallback) {

@@ -63,6 +63,14 @@ export function timeBlockingWork(label, fn, options) {
   try { return fn(); } finally { end(); }
 }
 
+/**
+ * `label` with the size of what is being worked on, once that is a megabyte or more (`codex:stdout-line 171.0 MB`):
+ * a stall under such a label says at once that one large payload held the thread. Smaller work keeps the bare label.
+ */
+export function sizedLabel(label, chars) {
+  return chars >= 1048576 ? `${label} ${(chars / 1048576).toFixed(1)} MB` : label;
+}
+
 function inFlight(now) {
   const list = [];
   for (const { label, at } of open.values()) { list.push(`${label} ${((now - at) / 1000).toFixed(1)} s`); if (list.length === 3) break; }
@@ -132,6 +140,7 @@ export function startLoopStallMonitor({
   thresholdMs = 500, intervalMs = 100, resolution = 20, rateLimitMs = 30_000, longMs = 3000,
   unattributedMs = 10_000,
   log = console.warn,
+  detail = null,
 } = {}) {
   if (activeMonitor) return activeMonitor;
   const delay = monitorEventLoopDelay({ resolution });
@@ -181,7 +190,12 @@ export function startLoopStallMonitor({
       ? `; ${held.count} more ${held.count === 1 ? 'stall' : 'stalls'} since the last line, ${Math.round(held.ms)} ms in all, worst ${Math.round(held.worst)} ms`
       : '';
     held = { count: 0, ms: 0, worst: 0 };
-    log(`[loop-stall] ${new Date().toISOString()} blocked ${Math.round(blocked)} ms (last: ${activity}${inFlight(now)}${work})${more}`);
+    // A long stall also says what the host adds (`detail`; the server: how many secrets its scrubbers look for).
+    let extra = '';
+    if (blocked >= longMs && typeof detail === 'function') {
+      try { const text = detail(); if (text) extra = `; ${text}`; } catch { /* the line goes out without it */ }
+    }
+    log(`[loop-stall] ${new Date().toISOString()} blocked ${Math.round(blocked)} ms (last: ${activity}${inFlight(now)}${work}${extra})${more}`);
   }
 
   const timer = setInterval(() => {

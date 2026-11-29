@@ -129,7 +129,7 @@ export function renderCreate(main, ctx, st) {
   const step = !mode ? startsHTML(ctx) : mode === 'import' ? importHTML(ctx, st.import) : mode === 'describe' ? describeHTML(ctx, st.describe) : STEP_HTML[mode](ctx);
   setHTML(main, html`<section class="sx-place ax-place" aria-labelledby="ax-create-title">
     <header class="sx-place-head">
-      ${mode ? html`<button type="button" class="sx-link" data-act="back">${ICONS.back}${t('agentsStudio.rail.create')}</button>` : ''}
+      <button type="button" class="sx-link" data-act="back">${ICONS.back}${t(mode ? 'agentsStudio.rail.create' : 'agentsStudio.rail.library')}</button>
       <h3 class="sx-place-title" id="ax-create-title" tabindex="-1">${mode ? t(`agentsStudio.create.start.${mode}.name`) : t('agentsStudio.create.title')}</h3>
       <p class="sx-place-sub">${mode ? t(`agentsStudio.create.step.${mode}`) : t('agentsStudio.create.sub')}</p>
     </header>

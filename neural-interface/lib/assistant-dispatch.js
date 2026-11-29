@@ -2743,7 +2743,8 @@ export function createAssistantDispatcher({
         liveState.steer = null;
         const steerPrompt = buildFollowUpPrompt(steer.text, state, { turn: liveState.turnCounter + 1, maxTurns: entry.maxTurns, origin: 'steer', testDensity: changedTestDensity(entry) });
         const followPrompt = out.notSent && out.prompt ? `${out.prompt}\n\n${steerPrompt}` : steerPrompt;
-        out = await runInnerTurn(followPrompt, meta, { origin: 'steer', label: clip(steer.text, 80), followUp: steer.text, taskId: steer.taskId || entry.taskId || null, outboxId: steer.outboxId || null });
+        try { out = await runInnerTurn(followPrompt, meta, { origin: 'steer', label: clip(steer.text, 80), followUp: steer.text, taskId: steer.taskId || entry.taskId || null, outboxId: steer.outboxId || null }); }
+        catch (error) { throw undeliveredSteer(entry, liveState, error); }
       }
       return out;
     };
@@ -2943,6 +2944,19 @@ export function createAssistantDispatcher({
     checkSession(entry.assistantSessionId, { source: entry });
     // The provider never had the cut turn's prompt (it was still starting): the steer's turn carries it again.
     return { steered: true, turn: turnNumber, notSent: error?.notSent === true, prompt };
+  }
+  /**
+   * The turn that carries a steer after the turn it cut failed (the provider is gone, or ended that turn by itself):
+   * the run fails and says so (completionReason `steer_undelivered`, its error names the steer), never ends
+   * as completed with no outcome, which is how an unexplained AbortError reads (handleTurnError). A stop, a shutdown
+   * and a budget's cap keep their own error. What the error carries (cost, usage) is kept for the booking.
+   */
+  function undeliveredSteer(entry, liveState, error) {
+    if (liveState.abortReason || liveState.suspending || liveState.dead || error?.code === 'BUDGET_CAP' || budgetStopReason(entry.completionReason)) return error;
+    entry.completionReason = 'steer_undelivered';
+    const why = clip(error?.message || String(error), 300);
+    return Object.assign(new Error(`The steer could not be delivered: the turn that carries it failed (${why}).`, { cause: error }),
+      error && typeof error === 'object' ? { ...error } : {}, { name: 'Error', code: 'STEER_UNDELIVERED' });
   }
   /**
    * Steer a run: the user changed what it is doing. A turn in flight is interrupted at the provider (the session stays

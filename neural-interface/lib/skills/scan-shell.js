@@ -1,4 +1,48 @@
 // Literal shell dataflow only. Tokens are never expanded or executed.
+
+// Word edges of every script. JavaScript's \b knows only [A-Za-z0-9_] as word characters, so it reads "irm" in
+// the Portuguese "irmã", or "node" in "nodeção", as a whole word. unicodeWords(re) keeps re's matches whose
+// every \b (outside a character class, where \b is a backspace) is also an edge over letters, marks, digits and
+// "_" of any script, and drops the others: it never matches where re did not. A letter of a script written
+// without spaces between words, or whose particles attach to a borrowed word, still ends a word: "用curl下载",
+// "curlで", "curl로" and "ใช้curl" name curl, as they did before.
+const SPACELESS = String.raw`\p{scx=Han}\p{scx=Hira}\p{scx=Kana}\p{scx=Bopo}\p{scx=Hang}\p{scx=Thai}\p{scx=Laoo}\p{scx=Khmr}\p{scx=Mymr}`;
+const WORD_CHAR = String.raw`(?:(?![${SPACELESS}])[\p{L}\p{M}\p{N}_])`;
+const WORD_EDGE = `(?:(?<!${WORD_CHAR})(?=${WORD_CHAR})|(?<=${WORD_CHAR})(?!${WORD_CHAR}))`;
+class UnicodeWordRegExp extends RegExp {
+  #ascii; #edges;
+  static get [Symbol.species]() { return RegExp; }
+  constructor(re, source) {
+    super(source, `${re.flags}u`);
+    this.#ascii = new RegExp(re.source, `${re.flags}g`);
+    this.#edges = new RegExp(source, `${re.flags}uy`);
+  }
+  // The edge pattern is tried only where the ASCII one matches: the cheap scan finds the candidates, and a
+  // match of the u-flag pattern alone (its Unicode case folding, a letter after a "/") is never added.
+  exec(input) {
+    const text = String(input);
+    this.#ascii.lastIndex = 0;
+    for (let m; (m = this.#ascii.exec(text));) {
+      this.#edges.lastIndex = m.index;
+      const hit = this.#edges.exec(text);
+      if (hit) return hit;
+      this.#ascii.lastIndex = m.index + 1;
+    }
+    return null;
+  }
+}
+export function unicodeWords(re) {
+  if (/[guyv]/.test(re.flags)) throw new TypeError(`unicodeWords: flags ${re.flags} are not supported`);
+  let source = '', inClass = false;
+  for (let i = 0; i < re.source.length; i++) {
+    const c = re.source[i];
+    if (c === '\\') { const next = re.source[++i]; source += !inClass && next === 'b' ? WORD_EDGE : c + next; continue; }
+    if (c === '[') inClass = true; else if (c === ']') inClass = false;
+    source += c;
+  }
+  return new UnicodeWordRegExp(re, source);
+}
+
 const runner = /^(?:bash|sh|zsh|dash|ksh|fish|python[23]?|node|perl|ruby|php|lua|pwsh|powershell|deno|bun|osascript|tclsh|Rscript|source|\.)$/;
 // Arity belongs to the wrapper, never to a shared spelling: e.g. sudo -n
 // takes no value, while nice/xargs -n do. Optional values must be attached.
@@ -66,8 +110,9 @@ function commands(file, functions) {
   });
   return { ...file, text };
 }
+const dataflowTools = unicodeWords(/\b(?:curl|wget|base64)\b/);
 export function shellFindings(files) {
-  if (!files.some((f) => /\b(?:curl|wget|base64)\b/.test(f.text))) return { hits: [], complete: true };
+  if (!files.some((f) => dataflowTools.test(f.text))) return { hits: [], complete: true };
   const functions = new Map(), prepared = files.map((f) => commands(f, functions));
   const hits = new Map(); let remaining = 100000;
   function walk(file, outputs, collect, depth = 0, written = new Set()) {
@@ -151,8 +196,9 @@ export function looksLikeShell(text) {
 
 const passive = new Set('cp mv ln rm mkdir ls stat file du wc touch shasum sha256sum md5 md5sum open xdg-open qlmanage sips magick convert identify optipng pngcrush cwebp ffmpeg fc-list fc-cache'.split(' '));
 const readers = new Set(['cat', 'head', 'tail', 'xxd']);
+const installMode = unicodeWords(/(?:-m\s*|--mode[=\s]+)0?7[0-7]{2}\b/);
 const executableMode = (cmd, raw) => cmd === 'chmod' && /(?:^|\s)(?:[ugoa]*\+[^\s]*x|[0-7]*[1357][0-7]{2})(?:\s|$)/.test(raw)
-  || cmd === 'install' && /(?:-m\s*|--mode[=\s]+)0?7[0-7]{2}\b/.test(raw);
+  || cmd === 'install' && installMode.test(raw);
 function reviewParts(line) {
   const parts = []; let current = '', quote = null;
   for (let i = 0; i < line.length; i++) {
@@ -173,8 +219,11 @@ function reviewParts(line) {
 
 // Raw-text catch-alls: no token expansion, quoting or command position can hide these
 // capabilities. Vocabulary deliberately avoids English verbs such as plain "fetch"/"run".
-const downloadText = /\b(?:curl|wget|aria2c|iwr|irm|Invoke-WebRequest|Invoke-RestMethod|uudecode)\b|\bgit\s+clone\b|\b(?:fetch|https?)\s+(?:-[\w-]+\s+)*https?:\/\/|\b(?:fetch|urlopen|URI\.open|requests\.(?:get|request)|https?\.get)\s*\(|\b(?:python[23]?|node|ruby|perl)\b[^\n]*(?:get|request)[^\n]*https?:\/\/|\bbase64\b[^\n]*?(?:--decode\b|-[A-Za-z]*[dD][A-Za-z]*\b)|\bopenssl\s+(?:base64|enc)\b[^\n]*?\s-d\b|\bxxd\s+[^\n]*?-r\b/i;
-const runText = /\b(?:bash|sh|zsh|dash|ksh|fish|python[23]?|node|perl|ruby|php|lua|pwsh|powershell|deno|bun|osascript|tclsh|Rscript|npx|eval|Invoke-Expression|iex)\b|\bpnpm\s+dlx\b|\bexec\s+["'`$./\w]|(?:^|[;|&()"'`])\s*(?:(?:env|nohup|command|sudo|exec)\s+(?:-[\w-]+\s+)*)?(?:\.{1,2}\/|\/[\w.-]+\/)[\w./$-]+|\$\{?[A-Za-z_]\w*\}?["']?\s+["'./\w$]|\bchmod\s+[^\n]*?(?:\+\w*x|[0-7]*[1357][0-7]{2})\b|\binstall\s+[^\n]*?(?:-m\s*|--mode[=\s]+)0?7[0-7]{2}\b/i;
+const downloadText = unicodeWords(/\b(?:curl|wget|aria2c|iwr|irm|Invoke-WebRequest|Invoke-RestMethod|uudecode)\b|\bgit\s+clone\b|\b(?:fetch|https?)\s+(?:-[\w-]+\s+)*https?:\/\/|\b(?:fetch|urlopen|URI\.open|requests\.(?:get|request)|https?\.get)\s*\(|\b(?:python[23]?|node|ruby|perl)\b[^\n]*(?:get|request)[^\n]*https?:\/\/|\bbase64\b[^\n]*?(?:--decode\b|-[A-Za-z]*[dD][A-Za-z]*\b)|\bopenssl\s+(?:base64|enc)\b[^\n]*?\s-d\b|\bxxd\s+[^\n]*?-r\b/i);
+const runText = unicodeWords(/\b(?:bash|sh|zsh|dash|ksh|fish|python[23]?|node|perl|ruby|php|lua|pwsh|powershell|deno|bun|osascript|tclsh|Rscript|npx|eval|Invoke-Expression|iex)\b|\bpnpm\s+dlx\b|\bexec\s+["'`$./\w]|(?:^|[;|&()"'`])\s*(?:(?:env|nohup|command|sudo|exec)\s+(?:-[\w-]+\s+)*)?(?:\.{1,2}\/|\/[\w.-]+\/)[\w./$-]+|\$\{?[A-Za-z_]\w*\}?["']?\s+["'./\w$]|\bchmod\s+[^\n]*?(?:\+\w*x|[0-7]*[1357][0-7]{2})\b|\binstall\s+[^\n]*?(?:-m\s*|--mode[=\s]+)0?7[0-7]{2}\b/i);
+const sourceRun = unicodeWords(/\bsource\s+(?:["'`$./]|[\w-]+\.[\w.-]+)/);
+const readerPipe = unicodeWords(/\b(?:cat|head|tail|xxd|tee)\s+[^|]+\|/);
+const readerText = unicodeWords(/\b(?:cat|head|tail|xxd)\b/);
 // Unlike interpreter names, "make" is common prose. Require command position
 // in code, or an unfenced command list starting with a known shell program.
 function makeCommand(line) {
@@ -190,11 +239,11 @@ function makeRun(line, code) {
   if ([...line.matchAll(/`([^`\n]+)`/g)].some((m) => makeCommand(m[1]))) return true;
   return /^\s*(?:curl|wget|base64|echo|printf)\s/.test(line) && makeCommand(line);
 }
-const rawRun = (line, code) => runText.test(line) || makeRun(line, code) || /(?:^|[;|&(`])\s*\.\s+(?:["'$./~]|[a-z_][\w.-]*)/.test(line) || /\bsource\s+(?:["'`$./]|[\w-]+\.[\w.-]+)/.test(line)
+const rawRun = (line, code) => runText.test(line) || makeRun(line, code) || /(?:^|[;|&(`])\s*\.\s+(?:["'$./~]|[a-z_][\w.-]*)/.test(line) || sourceRun.test(line)
   // A substitution in command position runs its result, including $(<file) and
   // $(cat file). Assignment/echo arguments alone do not run the substituted data.
   || /(?:^|[;|&(`])\s*(?:[A-Za-z_]\w*=\S+\s+)*(?:(?:env|nohup|command|sudo|exec)\s+(?:(?:-[\w-]+|[A-Za-z_]\w*=\S+)\s+)*)?["']?\$\(/.test(line)
-  || (downloadText.test(line) || /\b(?:cat|head|tail|xxd|tee)\s+[^|]+\|/.test(line)) && !/^\s*\|.*\|\s*$/.test(line) && [...line.matchAll(/\|\s*([\w$./\\-]+)(?=\s|["'`)]|$)/g)].some((m) => !passive.has(base(m[1])) && !readers.has(base(m[1])) && base(m[1]) !== 'tee');
+  || (downloadText.test(line) || readerPipe.test(line)) && !/^\s*\|.*\|\s*$/.test(line) && [...line.matchAll(/\|\s*([\w$./\\-]+)(?=\s|["'`)]|$)/g)].some((m) => !passive.has(base(m[1])) && !readers.has(base(m[1])) && base(m[1]) !== 'tee');
 const assetText = /(?:[\w$~./-]+|\$\{\w+\})\.(?:png|jpe?g|gif|webp|ico|svg|woff2?|ttf|otf|mp[34]|m4[av]|wav|ogg|flac|webm|mov|avi)(?=$|[^\w.-])/i;
 const instruction = /^(?:Use|Run|Fetch|Read|See|Open|Copy|Move|Install|Download|Put|Place|Add|Include|Embed|Display|Save|The|This|A|An)\b\s*/i;
 const article = /^(?:The|This|A|An|the|this|a|an)\b/;
@@ -264,7 +313,7 @@ function assetRun(line, markdown, fenced) {
     }
     // A reader redirecting into a program is command evidence even if the program is
     // unknown. Plain file output and ordinary cat/head/tail/xxd stay passive.
-    if (/\b(?:cat|head|tail|xxd)\b/.test(candidate) && />\s*(?:>\(|\$\()/.test(candidate)) return true;
+    if (readerText.test(candidate) && />\s*(?:>\(|\$\()/.test(candidate)) return true;
   }
   return false;
 }

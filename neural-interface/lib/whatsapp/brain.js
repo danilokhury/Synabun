@@ -77,6 +77,9 @@ export function checkBrainChoice(choice, catalog) {
   return { ok: true, brain: { provider: clean.provider, model: hit.row.id, effort } };
 }
 
+// Providers whose accounts SynaBun keeps (Settings → Accounts).
+const ACCOUNT_PROVIDERS = new Set(['claude-code', 'codex']);
+
 /**
  * The brain a WhatsApp conversation runs on now.
  * → { source: 'assistant' | 'choice', brain, fallback }
@@ -84,6 +87,11 @@ export function checkBrainChoice(choice, catalog) {
  *   fallback: { reason: 'disabled' | 'unknown', provider, model } when a stored choice
  *   could not be used. Only a definite answer falls back: a catalog that is not
  *   built yet, or a provider whose list is unavailable, keeps the choice.
+ *
+ * The account: the panel's (its pinned account, or its Auto) on the panel's provider; a model of
+ * another provider names none (its Default). Either way the runtime keeps a WhatsApp conversation
+ * on an account that can run (assistant-runtime.js phoneAccountMoves: Default and an exhausted or
+ * signed-out account follow usage; an API key and a named subscription with usage left stay).
  */
 export function resolveBrainChoice(choice, { catalog = null, panelBrain = null } = {}) {
   const base = isPlainObject(panelBrain) ? { ...panelBrain } : {};
@@ -100,6 +108,19 @@ export function resolveBrainChoice(choice, { catalog = null, panelBrain = null }
   const same = base.provider === clean.provider;
   const kept = same ? base : Object.fromEntries(['cwd', 'project'].filter((key) => base[key]).map((key) => [key, base[key]]));
   return { source: 'choice', brain: { ...kept, provider: clean.provider, model: clean.model, effort: clean.effort || null }, fallback: null };
+}
+
+/**
+ * The account fields a session switching to `target`'s provider is given (runtime.updateSession):
+ * Auto as `accountId: 'auto'` (the runtime resolves it then), the panel's pinned account as is, or
+ * nothing (the provider's Default). Only for a provider switch: another model of the same provider
+ * keeps the account, and with it the provider's conversation.
+ */
+export function brainAccountPatch(target) {
+  const brain = target?.brain || {};
+  if (!ACCOUNT_PROVIDERS.has(brain.provider)) return {};
+  if (brain.accountId === 'auto' || brain.accountPolicy === 'auto') return { accountId: 'auto' };
+  return brain.accountId ? { accountId: String(brain.accountId) } : {};
 }
 
 /** What identifies the configured choice: a session switches brain only when this changes. */

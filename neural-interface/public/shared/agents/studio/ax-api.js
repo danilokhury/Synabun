@@ -147,6 +147,17 @@ export function createAgentsApi({ fetch: fetchFn = (...args) => globalThis.fetch
     exportAll: ({ scope = null, project = null } = {}) => send('GET', `${base}/export${queryString({ scope, project })}`),
     resolve: (ref, cwd = null) => send('GET', `${base}/resolve${queryString({ ref, cwd })}`),
     runs: async (key, { limit = 50 } = {}) => send('GET', agentUrl(key, '/runs', { limit })),
+    workRuns: () => send('GET', '/api/assistant/runs?limit=500'),
+    async answerWorkerQuestion(runId, requestId, response) {
+      try {
+        return await send('POST', `/api/assistant/runs/${encodeURIComponent(runId)}/permission`, {
+          body: { ...response, requestId, origin: 'user' },
+        });
+      } catch (error) {
+        if (error.status === 409 && ['PERMISSION_ALREADY_RESOLVED', 'NO_PENDING_REQUEST'].includes(error.code)) return { stale: true };
+        throw error;
+      }
+    },
     // ── checks: nothing is stored ──
     validate: (definition) => send('POST', `${base}/validate`, { body: { definition } }),
     lint: (definition) => send('POST', `${base}/lint`, { body: { definition } }),

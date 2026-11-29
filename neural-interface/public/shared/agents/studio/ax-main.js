@@ -6,7 +6,7 @@
 // Studio's sibling and behaves as it does (it carries that window's classes, so its chrome, its docking, its
 // resizing and its narrow layouts are the same rules of styles.css): non-modal unless the owner dims the
 // background, dockable beside the side panels, opened where it was left at the size it had, with a rail of places
-// (Library · Create · Review · Teams) and, from a place, one agent with its tabs (Edit · Revisions · Runs · Test
+// (Work · Agents) and, from a place, one agent with its tabs (Edit · Revisions · Runs · Test
 // run). One view machine (ax-views.js) and one render switch; every place listens on the one main area and ends
 // its listeners when another is drawn.
 //
@@ -21,7 +21,7 @@
 
 import { t, tp, getLocale } from '../../i18n.js';
 import { storage } from '../../storage.js';
-import { emit } from '../../state.js';
+import { emit, on } from '../../state.js';
 import { isGuest, showGuestToast } from '../../ui-sync.js';
 import { KEYS } from '../../constants.js';
 import { createUnloadGuard } from '../../editor/editor-safety.js';
@@ -31,11 +31,11 @@ import { frameRect } from '../../app-frame.js';
 import { initialRect, openRect } from '../../skills/studio/sx-geometry.js';
 import { html, setHTML, ICONS, inTextField, focusableIn, trapIndex } from '../../skills/studio/sx-dom.js';
 import { createAgentsApi } from './ax-api.js';
-import { parseOpen, initialView, viewToSave, navigate, railModel, agentKeyText, capsFailure, PLACES } from './ax-views.js';
-import { cleanFilters, countAgents, STATUSES } from './ax-library.js';
-import { activeTeams } from './ax-teams.js';
+import { parseOpen, initialView, viewToSave, navigate, railModel, runDestination, agentKeyText, capsFailure, PLACES } from './ax-views.js';
+import { cleanFilters, countAgents } from './ax-library.js';
+import { renderWork, newWorkState, leaveWork, stopWork, onWorkChanged, loadWork, workNeedsYou } from './ax-work-view.js';
 import { AX_ICONS } from './ax-icons.js';
-import { errorText, emptyHTML } from './ax-ui.js';
+import { errorText, emptyHTML, loadingHTML, shellText } from './ax-ui.js';
 import { renderLibrary, leaveLibrary } from './ax-library-view.js';
 import { renderReview, leaveReview, forgetReview } from './ax-review-view.js';
 import { renderCreate, leaveCreate, newCreateState } from './ax-create-view.js';
@@ -49,7 +49,7 @@ const RAIL_KEY = 'agents-studio-rail-collapsed';
 const VIEW_KEY = 'agents-studio-view';
 const FILTERS_KEY = 'agents-studio-filters';
 const MAC = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform || '');
-const RAIL_ICONS = { library: ICONS.library, create: ICONS.create, review: ICONS.review, teams: AX_ICONS.teams };
+const RAIL_ICONS = { work: AX_ICONS.work, agents: AX_ICONS.mark };
 
 // ── State ──
 
@@ -58,12 +58,13 @@ const S = {
   caps: null, info: null, capsFailed: false,
   agents: [], counts: countAgents([]), loading: null, loadError: null, loaded: false,
   view: initialView(null), filters: cleanFilters(null),
-  ed: null, create: newCreateState(), teams: newTeamsState(),
+  ed: null, create: newCreateState(), teams: newTeamsState(), work: newWorkState(),
   sources: newSources(),
   docked: false, dim: false, changeTimer: 0, awaitingDraft: false, reading: null, readWanted: false,
 };
 let _capsPromise = null;
 const api = createAgentsApi();
+const runsOnlyApi = { ...api, teams: async () => ({ available: false, teams: [] }), team: async () => ({ available: false, team: null }) };
 
 function newSources() {
   return { models: null, modelsState: 'idle', accounts: {}, toolCatalog: null, toolsState: 'idle', profiles: [], profilesState: 'idle', skills: [], skillsState: 'idle', categories: [], categoriesState: 'idle', efforts: null };
@@ -183,6 +184,7 @@ export async function openStudio(detail = {}) {
   S.view = initialView(readJson(VIEW_KEY, null));
   S.create = newCreateState();
   S.teams = newTeamsState();
+  S.work = newWorkState();
   S.sources = newSources();
   S.ed = null;
   if (want.explicit) S.view = navigate(S.view, { type: 'open', want });
@@ -208,23 +210,25 @@ export async function openStudio(detail = {}) {
   S.unload = createUnloadGuard({ target: window, isDirty: () => editorDirty(S.ed) });
   S.unload.install();
   const gen = S.gen;
+  const library = loadData().catch(() => {});
   enterView();
   render();
   requestAnimationFrame(() => { S.backdrop?.classList.add('open'); S.panel?.classList.add('open'); });
   panel.focus({ preventScroll: true });
   emit('agents:window', { open: true });
   try {
-    await loadData();
-  } catch { /* the place says what failed */ }
+    await capabilities();
+    if (gen !== S.gen || !S.panel) return;
+    enterView();
+    render({ keepFocus: true });
+  } catch { /* the shell shows the capability error */ }
+  await library;
   if (gen !== S.gen || !S.panel) return;
-  // The editor's lists are asked for only from a server that answered: one that refused this caller, or has no
-  // Agents routes, is asked for nothing more.
-  if (S.caps) loadSources();
   // The agent the window was left on may be gone: the Library then.
   if (S.view.place === 'agent' && S.loaded && !S.agents.some((a) => agentKeyText(a) === agentKeyText(S.view.agent))) { dropEditor(); S.view = navigate(S.view, { type: 'place', place: 'library' }); }
   enterView();
   render({ keepFocus: true });
-  focusPlace();
+  if (document.activeElement === panel) focusPlace();
 }
 
 function placeWindow(floating = null) {
@@ -276,6 +280,7 @@ export function closeStudio() {
   closeDialog();
   leavePlaces();
   stopTeams();
+  stopWork();
   dropEditor();
   forgetReview();
   S.life?.abort();
@@ -304,7 +309,7 @@ function dropEditor() {
 }
 
 function leavePlaces() {
-  leaveLibrary(); leaveReview(); leaveCreate(); leaveTeams(); leaveAgent();
+  leaveLibrary(); leaveReview(); leaveCreate(); leaveTeams(); leaveWork(); leaveAgent();
 }
 
 // ── The shell ──
@@ -336,15 +341,24 @@ function wireShell() {
   // The header and the rail (the places listen on the main area themselves).
   S.panel.addEventListener('click', (e) => {
     const el = e.target.closest?.('[data-act]');
-    if (!el || !S.panel.contains(el) || el.disabled || el.closest('#ax-main')) return;
+    if (!el || !S.panel.contains(el) || el.disabled) return;
     const act = el.dataset.act;
+    if (el.closest('#ax-main') && act !== 'agents-section') return;
+    if (act === 'agents-section') { go({ type: 'place', place: el.dataset.place }); return; }
     if (act === 'close') requestCloseStudio();
     else if (act === 'dock') toggleDock();
     else if (act === 'dim') toggleDim();
     else if (act === 'toggle-rail') toggleRail();
-    else if (act === 'place') go({ type: 'place', place: el.dataset.place }).then((moved) => { if (moved) focusPlace(); });
-    else if (act === 'status-view') { S.filters = { ...S.filters, status: el.dataset.status, scope: 'all', provider: 'all', q: '' }; saveFilters(); go({ type: 'place', place: 'library' }); }
+    else if (act === 'place') go({ type: 'place', place: el.dataset.place });
+    else if (act === 'work-group') {
+      const heading = S.panel.querySelector('#ax-work-h-' + el.dataset.group);
+      if (heading) { heading.tabIndex = -1; heading.focus({ preventScroll: true }); heading.scrollIntoView({ block: 'nearest' }); }
+    }
   }, { signal });
+  for (const name of ['dispatch', 'run-removed', 'permission-request', 'permission-resolved']) {
+    const off = on('sync:assistant:' + name, () => { if (S.caps) onWorkChanged(ctx(), S.work); });
+    signal.addEventListener('abort', off, { once: true });
+  }
   // Keys only while the focus is in the Studio: the window is not modal, and the page beside it keeps its own.
   document.addEventListener('keydown', onKeydown, { signal });
   window.addEventListener('resize', () => { if (!S.docked) placeWithinViewport(); }, { signal });
@@ -433,6 +447,20 @@ function toggleRail() {
 
 /** What the view needs before it is drawn (the editor's state of the agent it names). */
 function enterView() {
+  if (S.caps) {
+    const cap = { review: 'reviews', create: 'drafts' }[S.view.place];
+    if (cap && !S.caps.has(cap)) S.view = navigate(S.view, { type: 'place', place: 'agents' });
+    if (S.view.place === 'teams' && !S.caps.has('teams')) S.view = navigate(S.view, { type: 'place', place: 'work' });
+    if (S.view.place === 'create' || S.view.place === 'agent') loadSources();
+    if (!S.work.model && !S.work.loading) {
+      const gen = S.gen;
+      loadWork(ctx(), S.work).then(() => {
+        if (gen !== S.gen || !S.panel) return;
+        if (S.view.place === 'work') render({ keepFocus: true });
+        else refreshRail();
+      });
+    }
+  }
   const v = S.view;
   if (v.place === 'agent' && v.agent) {
     if (!S.ed || S.ed.mode !== 'agent' || agentKeyText(S.ed.key) !== agentKeyText(v.agent)) {
@@ -454,22 +482,41 @@ function enterView() {
  */
 async function go(action, { force = false } = {}) {
   if (!S.panel) return false;
+  if (action.type === 'run') {
+    if (action.agent && S.loading) {
+      const origin = S.view;
+      const opener = S.work.returnTo;
+      await S.loading.catch(() => {});
+      if (!S.panel || origin !== S.view) return false;
+      S.work.returnTo = opener;
+    }
+    action = runDestination(action, S.loaded && !S.loadError ? S.agents : null, S.caps);
+    if (action.type === 'focus-run') {
+      S.work.returnTo = null;
+      await focusRun(action.runId);
+      return false;
+    }
+  }
   const next = navigate(S.view, action);
   if (next === S.view) return false;
   const leavesEditor = S.ed && !(next.place === 'agent' && S.ed.mode === 'agent' && agentKeyText(next.agent) === agentKeyText(S.ed.key));
   if (leavesEditor && !force && !(await mayLeaveEditor())) return false;
   if (!S.panel) return false;
   if (leavesEditor) dropEditor();
+  if (action.type === 'place' || action.type === 'open') S.work.returnTo = null;
+  const restoreRow = next.place === 'work' && S.work.returnTo;
   S.view = next;
   storage.setItem(VIEW_KEY, JSON.stringify(viewToSave(S.view)));
   enterView();
   render();
-  focusPlace();
+  if (!restoreRow) focusPlace();
   return true;
 }
 
 function focusPlace() {
+  const view = S.view;
   requestAnimationFrame(() => {
+    if (S.view !== view) return;
     const target = S.panel?.querySelector('#ax-main [data-autofocus]') || S.panel?.querySelector('#ax-main h3, #ax-main h2');
     if (!target) return;
     if (!target.hasAttribute('tabindex') && !/^(INPUT|TEXTAREA|BUTTON)$/.test(target.tagName)) target.tabIndex = -1;
@@ -480,16 +527,23 @@ function focusPlace() {
 // ── Rendering ──
 
 function railHTML() {
-  const items = railModel(S.view, { total: S.loaded ? S.counts.total : null, review: S.counts.review, teams: S.teams.rows ? activeTeams(S.teams.rows) : null }, S.caps);
-  const status = S.view.place === 'library' ? S.filters.status : null;
+  const items = railModel(S.view, { needsYou: workNeedsYou(S.work), review: S.counts.review }, S.caps);
+  const groups = S.view.place === 'work' && S.work.model?.groups;
+  const groupKeys = { 'needs-you': 'needsYou', active: 'active', 'in-review': 'inReview', finished: 'finished' };
   return html`
-    <ul class="sx-rail-list">${items.map((item) => html`<li><button type="button" class="sx-rail-item" data-act="place" data-place="${item.place}"${item.current ? html` aria-current="page"` : ''} title="${t(`agentsStudio.rail.${item.place}`)}">
-      <span class="sx-rail-icon">${RAIL_ICONS[item.place]}</span><span class="sx-rail-label">${t(`agentsStudio.rail.${item.place}`)}</span>${item.count !== null ? html`<span class="sx-rail-count${item.place === 'review' ? ' ax-rail-count--review' : ''}">${item.count}${item.place === 'review' ? html`<span class="sx-sr"> ${t('agentsStudio.rail.waiting')}</span>` : ''}</span>` : ''}</button></li>`)}</ul>
-    <div class="sx-rail-groups">
-      <p class="sx-rail-group-label" id="ax-rail-status">${t('agentsStudio.rail.byStatus')}</p>
-      <ul class="sx-rail-list" aria-labelledby="ax-rail-status">${STATUSES.map((s) => html`<li><button type="button" class="sx-rail-view" data-act="status-view" data-status="${s}"${status === s ? html` aria-current="true"` : ''}>
-        <span class="sx-rail-label">${t(`agentsStudio.status.${s}`)}</span>${S.loaded ? html`<span class="sx-rail-count">${S.counts.byStatus[s] ?? 0}</span>` : ''}</button></li>`)}</ul>
-    </div>`;
+    <ul class="sx-rail-list">${items.map(item => html`<li><button type="button" id="ax-rail-${item.place}" class="sx-rail-item" data-act="place" data-place="${item.place}"${item.current ? html` aria-current="page"` : ''} title="${shellText(t, `agentsStudio.rail.${item.place}`)}">
+      <span class="sx-rail-icon">${RAIL_ICONS[item.place]}</span><span class="sx-rail-label">${shellText(t, `agentsStudio.rail.${item.place}`)}</span>${item.count ? html`<span class="sx-rail-count${item.place === 'agents' ? ' ax-rail-count--review' : ' sx-warn-text'}">${item.count}<span class="sx-sr"> ${shellText(t, item.place === 'agents' ? 'agentsStudio.rail.waiting' : 'agentsStudio.work.needsYou')}</span></span>` : ''}</button></li>`)}</ul>
+    ${groups ? html`<div class="sx-rail-groups"><p class="sx-rail-group-label" id="ax-rail-status">${shellText(t, 'agentsStudio.rail.taskStatus')}</p>
+      <ul class="sx-rail-list" aria-labelledby="ax-rail-status">${groups.map(g => html`<li><button type="button" id="ax-rail-${g.id}" class="sx-rail-view" data-act="work-group" data-group="${g.id}">
+        <span class="sx-rail-label">${t(`agentsStudio.work.${groupKeys[g.id]}`)}</span><span class="sx-rail-count">${g.tasks.length}</span></button></li>`)}</ul></div>` : ''}`;
+}
+
+function refreshRail() {
+  const rail = S.panel?.querySelector('#ax-rail');
+  if (!rail) return;
+  const active = rail.contains(document.activeElement) && document.activeElement.id;
+  setHTML(rail, railHTML());
+  if (active) document.getElementById(active)?.focus({ preventScroll: true });
 }
 
 function headNote() {
@@ -498,6 +552,31 @@ function headNote() {
   if (S.capsFailed) setHTML(note, html`<span class="sx-note-warn">${t(NOTE_OF[capsFailure(S.capsError)])}</span>`);
   else if (S.loading && !S.loaded) setHTML(note, t('agentsStudio.state.loading'));
   else setHTML(note, '');
+}
+
+function renderWorkPlace(main, c) {
+  if (!S.caps) { setHTML(main, loadingHTML(t, shellText(t, 'agentsStudio.work.loading'))); return; }
+  const st = S.work;
+  const manageId = 'ax-manage-teams';
+  const returningTo = st.returnTo;
+  renderWork(main, c, st);
+  const finished = main.querySelector('#ax-work-finished');
+  if (!finished || !st.teams?.length || st.offline) return;
+
+  // The existing management screen keeps batch cleanup and team shortcuts under Finished.
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.id = manageId;
+  button.className = 'sx-btn sx-btn--sm';
+  button.textContent = shellText(t, 'agentsStudio.teams.manage');
+  button.addEventListener('click', () => {
+    st.scrollTop = finished.closest('.ax-work-scroll').scrollTop;
+    st.returnTo = manageId;
+    go({ type: 'manage-teams' });
+  });
+  finished.append(button);
+  if (returningTo) finished.closest('.ax-work-scroll').scrollTop = st.scrollTop;
+  if (returningTo === manageId) button.focus({ preventScroll: true });
 }
 
 /** Draw the current place (keeping where the keyboard was when asked). */
@@ -509,7 +588,7 @@ export function render({ keepFocus = false } = {}) {
   const scroller = keepFocus ? S.panel.querySelector('#ax-main .ax-form, #ax-main .sx-place-scroll, #ax-main .sx-versions') : null;
   const scrolled = scroller ? { selector: scroller.classList.contains('ax-form') ? '.ax-form' : scroller.classList.contains('sx-versions') ? '.sx-versions' : '.sx-place-scroll', top: scroller.scrollTop } : null;
   const caret = activeId && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;
-  setHTML(S.panel.querySelector('#ax-rail'), railHTML());
+  refreshRail();
   headNote();
   const main = S.panel.querySelector('#ax-main');
   const c = ctx();
@@ -518,10 +597,12 @@ export function render({ keepFocus = false } = {}) {
   leavePlaces();
   if (S.capsFailed && !S.caps) { renderOlderServer(main); return; }
   const v = S.view;
-  if (v.place === 'agent' && S.ed) renderAgent(main, c, S.ed);
+  if (v.place === 'work') renderWorkPlace(main, c);
+  else if (v.place === 'agent' && S.ed) renderAgent(main, c, S.ed);
   else if (v.place === 'create' && S.ed?.mode === 'new') renderAgent(main, c, S.ed);
   else if (v.place === 'create') renderCreate(main, c, S.create);
   else if (v.place === 'review') renderReview(main, c);
+  else if (v.place === 'teams' && !S.caps) setHTML(main, loadingHTML(t));
   else if (v.place === 'teams') renderTeams(main, c, S.teams);
   else renderLibrary(main, c);
   if (scrolled) { const again = main.querySelector(scrolled.selector); if (again) again.scrollTop = scrolled.top; }
@@ -549,7 +630,7 @@ function renderOlderServer(main) {
   main.dataset.failure = why;
   setHTML(main, emptyHTML({ ...words, actions: html`<button type="button" class="sx-btn" id="ax-retry-caps">${t('agentsStudio.state.retry')}</button>` }));
   main.querySelector('#ax-retry-caps')?.addEventListener('click', async () => {
-    try { await loadData(); loadSources(); } catch { /* still not there */ }
+    try { await loadData(); } catch { /* still not there */ }
     enterView();
     render();
   });
@@ -581,12 +662,13 @@ export function onAgentsChanged(msg = {}) {
         if (gen !== S.gen || S.ed !== ed) return;
         // What this window just wrote comes back as an event too: nothing new, nothing drawn again.
         if (was !== `${ed.etag}|${ed.agent?.status}|${ed.agent?.draft?.status}|${ed.agent?.approvedRevision}` || ed.error) render({ keepFocus: true });
-        else setHTML(S.panel.querySelector('#ax-rail'), railHTML());
-      } else setHTML(S.panel.querySelector('#ax-rail'), railHTML());
+        else refreshRail();
+      } else refreshRail();
       return;
     }
-    if (S.view.place === 'create') { setHTML(S.panel.querySelector('#ax-rail'), railHTML()); if (S.create.describe.sent && !S.ed) render({ keepFocus: true }); return; }
-    render({ keepFocus: true });
+    if (S.view.place === 'create') { refreshRail(); if (S.create.describe.sent && !S.ed) render({ keepFocus: true }); return; }
+    if (S.view.place === 'work' || S.view.place === 'teams') refreshRail();
+    else render({ keepFocus: true });
   }, 300);
 }
 
@@ -607,14 +689,17 @@ function readAgain() {
     S.reading = null;
     if (gen !== S.gen || !S.panel) return;
     if (S.view.place === 'library' || S.view.place === 'review') render({ keepFocus: true });
-    else setHTML(S.panel.querySelector('#ax-rail'), railHTML());
+    else refreshRail();
   })();
 }
 
 /** A team changed (`assistant:team-changed` { teamId }). */
 export function onTeamChanged(msg = {}) {
-  if (!S.panel) return;
-  teamChanged(ctx(), S.teams, typeof msg?.teamId === 'string' ? msg.teamId : (typeof msg?.event?.teamId === 'string' ? msg.event.teamId : null));
+  if (!S.panel || !S.caps?.has('teams')) return;
+  const teamId = msg.teamId || msg.event?.teamId;
+  onWorkChanged(ctx(), S.work, { type: 'assistant:team-changed', teamId });
+  if (S.view.place === 'teams') teamChanged(ctx(), S.teams, teamId);
+  else { S.teams.rows = null; S.teams.detailFor = null; }
 }
 
 // ── Messages ──
@@ -652,7 +737,7 @@ async function focusRun(runId) {
 function ctx() {
   const guest = isGuest();
   return {
-    t, tp, locale: getLocale(), mac: MAC, api, storage, emit,
+    t, tp, locale: getLocale(), mac: MAC, api: S.caps && !S.caps.has('teams') ? runsOnlyApi : api, storage, emit,
     get caps() { return S.caps || new Set(); },
     // Whether the server has said what it can do: until then nothing is said to be missing from it.
     get capsKnown() { return !!S.caps; },
@@ -671,14 +756,15 @@ function ctx() {
     get awaitingDraft() { return S.awaitingDraft; },
     gen: () => S.gen,
     alive: (gen) => gen === S.gen && !!S.panel,
-    render, go, toast, announce, ask, focusRun,
+    render, go, toast, announce, ask, focusRun, refreshWorkBadge: refreshRail,
+    refreshWork: () => onWorkChanged(ctx(), S.work, { type: 'assistant:team-changed' }),
     saveFilters,
     /** Read the library again; `quiet` leaves the place as it is drawn (the caller draws). */
     reload: async ({ quiet = false } = {}) => {
       const gen = S.gen;
       try { await loadData(); } catch (error) { if (gen === S.gen && !quiet) toast(t('agentsStudio.toast.loadFailed', { error: errorText(t, error) }), 'error'); }
       if (gen !== S.gen || !S.panel) return;
-      if (!quiet) render({ keepFocus: true }); else setHTML(S.panel.querySelector('#ax-rail'), railHTML());
+      if (!quiet) render({ keepFocus: true }); else refreshRail();
     },
     /** Something this window wrote: the list and the rail follow (the server's event arrives too). */
     changed: () => { forgetReview(); readAgain(); },

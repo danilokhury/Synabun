@@ -336,7 +336,7 @@ const teamSliceSchema = z.object({
 
 export const agentTeamSchema = {
   action: z.enum(AGENT_TEAM_ACTIONS).describe(
-    'plan: check a plan (density, overlapping files, dependency cycles) and return it normalized; creates nothing. start: create the worktrees and dispatch the workers. status: slices, runs, claims, the integration branch, the last events. assign: give unowned paths to a slice. set_test_command: correct the test command before the first join attempt. integrate: try again after a needs_attention. land: the integration branch into the user\'s branch. cleanup: after successful land and the user\'s yes, delete finished team worktrees/branches. discard: give the team up. list: this session\'s teams.'
+    'plan: check a plan (density, overlapping files, dependency cycles) and return it normalized; creates nothing. start: create the worktrees and dispatch the workers. status: slices, runs, claims, the integration branch, the landing as it stands (landing.preview), the last events. assign: give unowned paths to a slice. set_test_command: correct the test command before the first join attempt. integrate: try again after a needs_attention. land: the integration branch into the user\'s branch. cleanup: after successful land and the user\'s yes, delete finished team worktrees/branches. discard: give the team up. list: this session\'s teams.'
   ),
   assistant_session_id: optionalId('Your ASSISTANT_SESSION_ID (plan, start, list).'),
   team_id: z.string().min(1).max(40).optional().describe('Required for status, assign, set_test_command, integrate, land, cleanup and discard. For start, use the team_id from plan or let the server generate one.'),
@@ -361,7 +361,9 @@ export const agentTeamSchema = {
   brief_id: optionalId('start: the brief_id of a clarification, so every worker gets the user\'s own words and answers.'),
   slice_id: z.string().min(1).max(40).optional().describe('assign: the slice receiving the paths. integrate: retry only this slice (omitted: every slice that is not joined).'),
   paths: z.array(z.string().min(1).max(300)).min(1).max(64).optional().describe('assign: unowned project-relative paths or patterns to add to this slice, using the plan’s ownership rules.'),
-  target_branch: z.string().min(1).max(200).optional().describe('land: the branch that receives the work (default: the branch checked out in the project).'),
+  target_branch: z.string().min(1).max(200).optional().describe('land: the branch that receives the work (default: the team\'s recorded base branch, the branch the project was on when the team was created; never the branch that happens to be checked out). status shows it as landing.preview.targetBranch.'),
+  expected_target_head: z.string().min(40).max(64).optional().describe('land: the full commit id status gave as landing.preview.targetHead. If the target branch is elsewhere when the landing runs, nothing moves and the answer is LANDING_PREVIEW_STALE with the fresh preview.'),
+  expected_integration_head: z.string().min(40).max(64).optional().describe('land: the full commit id status gave as landing.preview.integrationHead. If the integration branch is elsewhere when the landing runs, nothing moves and the answer is LANDING_PREVIEW_STALE with the fresh preview.'),
   mode: z.enum(['ff', 'merge']).optional().describe('land: "ff" (default) moves the branch forward to the integration branch; "merge" makes a merge commit.'),
   user_confirmed: z.boolean().optional().describe('cleanup: true only after the user says yes to deleting the landed team worktrees and branches; otherwise refused locally.'),
   reason: z.string().max(240).optional().describe('discard: why.'),
@@ -372,7 +374,8 @@ export const agentTeamDescription =
   'Flow: agent_route the task once → action "plan" (returns the normalized plan with its team_id and base_commit, the density check and any errors; creates nothing) → action "start" with that plan and the approved route_id (returns workflow_id) → agent_wait on the workflow_id → a team_ready mailbox event → action "status" → action "land", or ask the user. ' +
   'For a request_change on an unowned path, use "assign" with team_id, slice_id and paths. The worker receives the new scope. Use "set_test_command" to correct the verification command before the first join attempt. ' +
   'SynaBun commits each finished slice\'s own files, joins them on synabun/<team>/integration in dependency order and runs test_command on that exact commit; a conflict or failed tests go back to the slice\'s worker with the report (twice), then a needs_attention event reaches you: read "status", help with agent_send, then "integrate", or "discard". ' +
-  'Landing rule: land yourself only when you judge the work ready, the integration tests passed, the user\'s branch has not moved and no file with local changes is touched; land returns SynaBun\'s refusal report unchanged (TESTS_NOT_PASSED, NOT_FAST_FORWARD, OWNER_BRANCH_MOVED, DIRTY_FILES_AFFECTED, TEAM_NOT_READY…). On a refusal do not retry or work around it: ask the user. ' +
+  'Landing rule: land yourself only when you judge the work ready, the integration tests passed, the user\'s branch has not moved and no file with local changes is touched; land returns SynaBun\'s refusal report unchanged (TESTS_NOT_PASSED, NOT_FAST_FORWARD, OWNER_BRANCH_MOVED, DIRTY_FILES_AFFECTED, TEAM_NOT_READY, NOTHING_TO_LAND…). On a refusal do not retry or work around it: ask the user. ' +
+  'What a landing would do is status → landing.preview: { targetBranch, targetHead, integrationHead, testCommand, testsPassedOnHead, canLand, code, reason }. targetBranch is the team\'s recorded base branch, the default target of land, whatever branch is checked out now; canLand false comes with the refusal code land would answer and why. Pass its targetHead and integrationHead to land as expected_target_head and expected_integration_head: if either branch moved in between, nothing is landed and LANDING_PREVIEW_STALE returns the fresh preview; read it and decide again, or ask the user. ' +
   'Cleanup: successful land returns cleanup (worktrees, branches). When the task is fully finished, suggest deleting them with a synabun-followups confirm card. Only after the user says yes call cleanup with team_id and user_confirmed:true. The server requires a landed team, every run ended done, every branch merged into the target and every worktree clean. Refusals CLEANUP_NOT_CONFIRMED, TEAM_NOT_LANDED, TEAM_RUNS_ACTIVE, BRANCH_NOT_MERGED, BRANCH_MOVED (a branch moved after the check), WORKTREE_DIRTY remove nothing: keep them and tell the user which check failed. Never delete team worktrees or branches with git directly. Returns JSON.';
 
 export type AgentTeamArgs = z.infer<z.ZodObject<typeof agentTeamSchema>>;
@@ -763,8 +766,11 @@ export function handleAgentTeam(args: AgentTeamArgs): Promise<ToolResult> {
         return json(await ni.assistantTeamSetTestCommand(args.team_id, args.test_command));
       case 'integrate':
         return needTeam() ?? json(await ni.assistantTeamIntegrate(args.team_id as string, { sliceId: args.slice_id }));
-      case 'land':
-        return needTeam() ?? json(await ni.assistantTeamLand(args.team_id as string, { targetBranch: args.target_branch, mode: args.mode }));
+      case 'land': {
+        // The heads the landing was decided on (status → landing.preview): the server refuses when they moved.
+        const landing = { targetBranch: args.target_branch, mode: args.mode, expectedTargetHead: args.expected_target_head, expectedIntegrationHead: args.expected_integration_head };
+        return needTeam() ?? json(await ni.assistantTeamLand(args.team_id as string, landing));
+      }
       case 'cleanup':
         if (args.user_confirmed !== true) return json({ ok: false, code: 'CLEANUP_NOT_CONFIRMED', message: 'Cleanup requires the user to confirm deleting the team worktrees and branches.' });
         return needTeam() ?? json(await ni.assistantTeamCleanup(args.team_id as string, { targetBranch: args.target_branch, mode: args.mode, user_confirmed: true }));

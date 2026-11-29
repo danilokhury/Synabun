@@ -10,6 +10,7 @@ import { resolve, dirname } from 'path';
 import { existsSync, mkdirSync } from 'fs';
 import { getDb as sharedDb, closeDatabase, memoryVectors, chunkVectors, searchMemories as sharedSearch, searchSessionChunks as sharedSessionSearch, updatePayload as sharedUpdate, deleteMemory as sharedDelete } from '../../mcp-server/dist/services/sqlite.js';
 import { readRows } from '../../mcp-server/dist/services/retrieval-reader.js';
+import { createMemoryListReader } from './memory-list-read.js';
 import { generateEmbedding, generateEmbeddingBatch, warmupEmbeddings, EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from '../../mcp-server/dist/services/local-embeddings.js';
 export { memoryVectors, chunkVectors, warmupEmbeddings, EMBEDDING_MODEL };
 export const EMBEDDING_DIMS = EMBEDDING_DIMENSIONS;
@@ -130,6 +131,7 @@ export function closeDb() {
   }
   memoryVectors.invalidate();
   chunkVectors.invalidate();
+  memoryList.forget();
 }
 
 // --- In-memory vector caches (see vector-cache.js for coherence model) ---
@@ -594,6 +596,30 @@ export function getMemoriesPage({ offset = 0, limit } = {}) {
     LIMIT ? OFFSET ?
   `).all(limit, offset);
   return { rows: rows.map((row) => ({ id: row.id, ...rowToPayload(row) })), total };
+}
+
+// The same two answers for the route that serves the page's list, read on the retrieval reader's thread and far
+// cheaper a page (lib/memory-list-read.js): the two functions above held the server's only thread for 0.6-7.7 s a
+// page on the owner's store while it was busy. Async; when the reader cannot serve a read it runs on this connection.
+const memoryList = createMemoryListReader({
+  read: (sql, params = []) => { getDb(); return readRows(sql, params); }, // the store's refusal while it is closed or migrating first
+  toMemory: (row) => ({ id: row.id, ...rowToPayload(row) }),
+});
+
+/**
+ * getMemoriesPage(), off the server's thread. `stamp` is the list's stamp (lib/memory-list-stamp.js) when the caller
+ * has it: the pages of one unchanged list then share one read of the order.
+ * @param {{ offset?: number, limit: number }} page
+ * @param {{ stamp?: string | null }} [options]
+ * @returns {Promise<{ rows: Array<object>, total: number }>}
+ */
+export function readMemoriesPage(page, options) {
+  return memoryList.page(page, options);
+}
+
+/** getAllMemories() (live memories, no vectors), off the server's thread. */
+export function readAllMemories(options) {
+  return memoryList.all(options);
 }
 
 /**

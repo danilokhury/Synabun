@@ -34,27 +34,30 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { getHookFeatures, detectProject, cleanupStaleLoops, cleanupStalePendingRemember, cleanupStaleFiles, appendCapped, DATA_DIR, isTemporaryChat, niUrl, greetingSurface, greetingOff, GREETING_NOTE_DIR } from './shared.mjs';
+import { updateClaudeGlobalConfig } from '../../lib/claude-global-config.js';
 
-// CC updates (especially when installer runs as root) can wipe ~/.claude.json
-// or strip mcpServers.SynaBun, leaving the side panel/CLI with MCP disabled
-// until the user manually re-registers via SynaBun setup UI. Re-add on every
-// session start; idempotent if already present.
+// CC updates (especially when installer runs as root) can strip
+// mcpServers.SynaBun, leaving the side panel/CLI with MCP disabled until the
+// user re-registers via SynaBun setup UI. A missing entry is re-added on every
+// session start. ~/.claude.json is Claude Code's own file: it holds the
+// sign-in's record and the flag that tells Claude Code on Windows its login is
+// in the Credential Manager, so it is only ever changed through
+// lib/claude-global-config.js (Claude Code's lock, never a file that does not
+// read as JSON, an atomic replace). An entry that is there stays as it is (the
+// server's registration and the setup repair own its shape), and a file that
+// is not there is not made here.
 function healSynaBunMcp() {
   try {
-    const claudeJsonPath = join(homedir(), '.claude.json');
-    let data = {};
-    if (existsSync(claudeJsonPath)) {
-      try { data = JSON.parse(readFileSync(claudeJsonPath, 'utf-8')); } catch { data = {}; }
+    const isObject = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+    const result = updateClaudeGlobalConfig(join(homedir(), '.claude.json'), (data) => {
+      if (isObject(data.mcpServers) && data.mcpServers.SynaBun) return null;
+      return { ...data, mcpServers: { ...(isObject(data.mcpServers) ? data.mcpServers : {}), SynaBun: { type: 'http', url: `${niUrl()}/mcp` } } };
+    }, { lockWaitMs: 1000 });
+    const line = result.changed ? 'MCP-HEAL re-registered SynaBun in ~/.claude.json'
+      : !result.ok && result.reason !== 'missing' ? `MCP-HEAL left ~/.claude.json unchanged (${result.reason})` : '';
+    if (line) {
+      try { appendCapped(join(DATA_DIR, 'compact-debug.log'), `[${new Date().toISOString()}] ${line}\n`); } catch { /* ok */ }
     }
-    if (!data.mcpServers || typeof data.mcpServers !== 'object') data.mcpServers = {};
-    const existing = data.mcpServers.SynaBun;
-    const wanted = { type: 'http', url: 'http://localhost:3344/mcp' };
-    if (existing && existing.type === wanted.type && existing.url === wanted.url) return;
-    data.mcpServers.SynaBun = wanted;
-    writeFileSync(claudeJsonPath, JSON.stringify(data, null, 2));
-    try {
-      appendCapped(join(DATA_DIR, 'compact-debug.log'), `[${new Date().toISOString()}] MCP-HEAL re-registered SynaBun in ~/.claude.json\n`);
-    } catch { /* ok */ }
   } catch { /* non-critical */ }
 }
 

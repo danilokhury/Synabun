@@ -152,11 +152,15 @@ Recovery and partial results: [references/review-and-recovery.md](references/rev
 
 When the owner says it is installed (or asks you to check), verify what is on disk; never fix it yourself:
 
-1. `skill` action `installations` with the `skillId`: one line per place it went.
+1. `skill` action `verify` with the `skillId`: SynaBun checks each place again (bytes, folder rules, each
+   runtime's settings; nothing is started) and answers one block per place. `installations` reads the same without
+   checking again. Add `probe: true` only to confirm that Codex or OpenCode lists it.
 2. Exact bytes: "the approved bytes" for every place. "CHANGED" or "MISSING" means the folder is not what was
    approved: tell the owner to re-check or reinstall it in Skills Studio.
-3. Discovery and eligibility: each runtime can find it ("discoverable: yes") and may use it ("eligibility:
-   enabled"); "unknown" stays unknown, never reported as fine.
+3. Discovery and eligibility: each runtime can find it ("discoverable: yes") and may use it (the `settings:` line,
+   per runtime: "enabled"); "unknown" and "not checked" (SynaBun does not read Antigravity's settings) stay what
+   they are, never reported as fine. On the `runtimes:` line, "cannot be probed" (Claude Code, Antigravity: no
+   listing) is final; "not probed yet" (Codex, OpenCode) is a check nobody ran.
 4. Refresh: say what a running session needs (for example `/reload-skills` in Claude Code, a new OpenCode session, a new Antigravity conversation).
 5. Report each place as it is: a partial outcome (one runtime finds it, another does not) is said as partial.
 

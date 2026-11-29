@@ -2293,9 +2293,8 @@ export function createAssistantRuntime({
     // (lib/skills/api-v2.js principalOf) take it; whatsapp_send_file takes it and then only the active WhatsApp
     // conversation's session (lib/whatsapp/service.js sendFile).
     live.brainCredential = mintBrainCredential();
-    // The brain's own pin (its session id, for the brains that name it) is proven by this same credential: its MCP
-    // presents it with X-Synabun-Terminal, and a process that only names the session gets nothing (lib/terminal-tokens.js).
-    if (BRAIN_PIN_PROVIDERS.has(brain.provider)) { try { terminalTokens?.bind?.(live.record.id, live.brainCredential); } catch { /* the brain starts; its pin stays as it was */ } }
+    // (It becomes the proof of the brain's own pin right before the brain is made, below: nothing is bound for a
+    // launch that fails while its options are still being put together.)
     const cliCap = brain.provider === 'claude-code' ? brainCliCap(live) : null;
     const deps = {
       ClaudeSession, sdkVersion, PACKAGE_ROOT, handleCodexSkinWebSocket, ensureIsolatedServe, stopIsolatedServe, setupOpencodeSidepanelConfig,
@@ -2362,7 +2361,20 @@ export function createAssistantRuntime({
     live.brainCliCap = cliCap;
     live.brainBudgetVersion = budgetSettingNow()?.version ?? null;
     startMeter(live, brain.provider);
-    const created = factory({ session: live.record, sink, deps, persona, hooks });
+    // The brain's own pin (its session id, for the brains that name it) is proven by this launch's credential: its MCP
+    // presents it with X-Synabun-Terminal, and a process that only names the session gets nothing (lib/terminal-tokens.js).
+    const pinned = BRAIN_PIN_PROVIDERS.has(brain.provider);
+    if (pinned) { try { terminalTokens?.bind?.(live.record.id, live.brainCredential); } catch { /* the brain starts; its pin stays as it was */ } }
+    let created;
+    try {
+      created = factory({ session: live.record, sink, deps, persona, hooks });
+    } catch (error) {
+      // No brain was made, so disposeBrain has nothing to dispose and would leave the credential bound (and known to
+      // the scrubbers) for as long as the server runs: it ends here.
+      live.brainCredential = null;
+      if (pinned) { try { terminalTokens?.revoke?.(live.record.id); } catch { /* the failure goes on */ } }
+      throw error;
+    }
     live.brain = created;
     live.brainSkipAllowed = remote ? deps.remoteLevel === 'autonomous' : null;
     live.brainComputerMode = computerMode;
@@ -2582,6 +2594,24 @@ export function createAssistantRuntime({
     if (budgetBlock) return refuse(live, budgetBlock.code, budgetBlock.message, { request });
     if (live.switching) await live.switching;
     if (cancelled()) return dropTurn(live, request);
+    // A refusal for the account names the soonest reset when every subscription is limited.
+    const accountRefusal = (error) => ({ ...refuse(live, error.code || 'ACCOUNT_UNAVAILABLE', error.message, { request }), ...(error.resetsAt ? { resetsAt: error.resetsAt } : {}) });
+    // A WhatsApp conversation on an account nothing put on Auto: it moves to Auto when the account
+    // cannot run, or when the Default account starts a provider conversation (phoneAccountMoves).
+    if (live.record.brain.accountPolicy !== 'auto' && isPhoneSession(live) && ['claude-code', 'codex'].includes(live.record.brain.provider)) {
+      await accountUsage?.refresh(live.record.brain.provider);
+      if (cancelled()) return dropTurn(live, request);
+      const rows = conversationAccounts(live.record.brain, live);
+      if (rows.length && phoneAccountMoves(live, rows)) {
+        try { await updateSession(live.record.id, { brain: { accountId: 'auto' } }, { fromTurn: true }); }
+        catch (error) {
+          // No signed-in subscription at all (only API keys, or all signed out): the account stays as
+          // it is, and runs (a key) or is refused below with why (signed out, removed).
+          if (error?.code !== 'ACCOUNT_NO_SUBSCRIPTION') return accountRefusal(error);
+        }
+        if (cancelled()) return dropTurn(live, request);
+      }
+    }
     if (live.record.brain.accountPolicy === 'auto') {
       await accountUsage?.refresh(live.record.brain.provider);
       if (cancelled()) return dropTurn(live, request);
@@ -2589,7 +2619,7 @@ export function createAssistantRuntime({
       const active = rows.find(row => row.id === live.record.brain.accountId);
       if (!active || active.signedIn !== true || active.mode !== 'subscription' || active.usage?.limited) {
         try { await updateSession(live.record.id, { brain: { accountId: 'auto' } }, { fromTurn: true }); }
-        catch (error) { return refuse(live, error.code || 'ACCOUNT_UNAVAILABLE', error.message, { request }); }
+        catch (error) { return accountRefusal(error); }
         if (cancelled()) return dropTurn(live, request);
       }
     }
@@ -3240,12 +3270,49 @@ export function createAssistantRuntime({
     }
     return { ...brain, accountId: row.id, accountPolicy: 'auto' };
   }
+  /** A conversation held from WhatsApp (bridge-made: `channel`, `remote.channel`). */
+  function isPhoneSession(live) { return (live.record.channel || live.record.remote?.channel || null) === 'whatsapp'; }
+  /**
+   * Whether a WhatsApp conversation's account (Claude Code, Codex; not on Auto) moves to Auto · most
+   * usage left before this turn. Nobody on a phone can switch an account that ran out, so there the
+   * account follows usage within what was chosen (docs/whatsapp.md → The account):
+   * - an account that cannot run moves: removed, signed out, or limited (its usage reading, or a limit
+   *   this conversation hit: conversationAccounts);
+   * - the Default account moves while there is no provider conversation yet (a new conversation, or
+   *   one just switched to this provider): the panel's untouched brain names Default too, so it is
+   *   no deliberate choice, and Auto keeps it whenever it has the most usage left;
+   * - an API-key account stays (a configuration, with no quota), and so does a named subscription
+   *   with usage left, and Default once its provider conversation exists (continuity).
+   */
+  function phoneAccountMoves(live, rows) {
+    const active = rows.find(row => row.id === (live.record.brain.accountId || 'default'));
+    if (!active) return true;
+    if (active.mode === 'apiKey' || active.mode === 'api') return false;
+    if (active.signedIn === false || active.usage?.limited === true) return true;
+    const fresh = !live.brain && !live.record.providerSessionId && !live.record.providerThreadId;
+    return fresh && active.id === 'default' && active.mode === 'subscription' && active.signedIn === true;
+  }
+  /**
+   * The account a new session starts on. Auto picks the subscription with the most usage left
+   * now, also when the brain names an account an earlier pick chose (the panel's last-used
+   * brain, which "Same as the Assistant" on WhatsApp copies): a new session has no provider
+   * conversation to keep. When nothing can be picked now (no signed-in subscription, all
+   * limited) the named account stays, and the first turn's account check says why it cannot run.
+   */
+  async function startingAccount(brain) {
+    if (brain.accountPolicy !== 'auto' || brain.accountId === 'auto' || !['claude-code', 'codex'].includes(brain.provider)) return resolveAutoAccount(brain);
+    try { return await resolveAutoAccount({ ...brain, accountId: 'auto' }); }
+    catch (error) {
+      if (error?.code !== 'ACCOUNT_NO_SUBSCRIPTION' && error?.code !== 'ACCOUNTS_ALL_LIMITED') throw error;
+      return brain;
+    }
+  }
   async function createSession({ brain = {}, label = null, cwd = null, windowId = null, fallback = false, channel = null, draft = false } = {}, internal = {}) {
     if (brain?.mcpProfile !== undefined) throw Object.assign(new Error('Use tools: [group ids].'), { code: 'MCP_PROFILE_REMOVED', status: 400 });
     const id = `assistant-${randomUUID()}`;
     const requested = normalizeSessionBrain({ ...brain, cwd: brain?.cwd || cwd || settings.defaultBrain.cwd || PACKAGE_ROOT }, settings.defaultBrain, { catalog: catalog?.peek?.() || null });
     const enabled = await enabledBrain(requested, { fallback: fallback === true, named: !!brain?.model });
-    const normalized = await resolveAutoAccount(enabled.brain);
+    const normalized = await startingAccount(enabled.brain);
     const record = {
       id, brain: normalized, title: label ? clip(label, 60) : DEFAULT_SESSION_TITLE, project: detectProject(normalized.cwd) || 'global',
       createdAt: iso(now()), updatedAt: iso(now()), lastActiveAt: null, status: 'idle', providerSessionId: null, providerThreadId: null,
@@ -3333,9 +3400,13 @@ export function createAssistantRuntime({
     if ('agentDensity' in patch) applyAgentDensity(live, patch.agentDensity); // agents-p4
     if (patch.brain && typeof patch.brain === 'object') {
       // A provider switch that names no model starts from the new provider's
-      // default, never from the old provider's model id.
+      // default, never from the old provider's model id. The same for the account: an
+      // id is one provider's (a Claude account id means nothing to Codex), so a switch
+      // that names none runs on the new provider's Default account.
       const switching = BRAIN_PROVIDERS.has(patch.brain.provider) && patch.brain.provider !== live.record.brain.provider;
-      const base = switching && !patch.brain.model ? { ...live.record.brain, model: null } : live.record.brain;
+      const base = switching
+        ? { ...live.record.brain, ...(!patch.brain.model ? { model: null } : {}), accountId: null, accountPolicy: 'manual' }
+        : live.record.brain;
       // Public picker updates use arrays; stored records still convert on read.
       const input = { ...base, ...patch.brain, model: patch.brain.model || base.model };
       if (patch.brain.mcpProfile !== undefined) throw Object.assign(new Error('Use tools: [group ids].'), { code: 'MCP_PROFILE_REMOVED', status: 400 });

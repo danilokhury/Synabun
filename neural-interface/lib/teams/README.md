@@ -81,7 +81,7 @@ createTeams({ store, git, runTests, setup, identity, isIgnored, registry, now, l
 | `isIgnored` | `git check-ignore` | `(worktree, relPath) => boolean` |
 | `registry` | `lib/worker-confinement.js` | `{ register, unregister }`: where slices are registered for the worker guard |
 
-It returns: `create`, `get`, `plan`, `list`, `inspect`, `startSlice`, `finishSlice`, `integrate`, `integrateAll`, `testIntegration`, `resolveInSlice`, `acceptIntegrationHead`, `land`, `remove`, `prune`, `recover`, `checkWrite`, `verifyOwnership`, `context`, and `modules` (`state`, `worktrees`, `claims`, `integration`, `landing`, `recovery`) for a caller that needs one module's own functions.
+It returns: `create`, `get`, `plan`, `list`, `inspect`, `startSlice`, `finishSlice`, `integrate`, `integrateAll`, `testIntegration`, `resolveInSlice`, `acceptIntegrationHead`, `land`, `landingPreview`, `remove`, `prune`, `recover`, `checkWrite`, `verifyOwnership`, `context`, and `modules` (`state`, `worktrees`, `claims`, `integration`, `landing`, `recovery`) for a caller that needs one module's own functions.
 
 ## Worktrees (`worktrees.js`)
 
@@ -222,17 +222,24 @@ When the last slice is joined the team is `ready` and an `integration.ready` eve
 
 ## Landing (`landing.js`)
 
-**`land(teamId, { targetBranch, mode, allowUntested, allowPartial })`** → `{ ok, landed, changed }`
+**`land(teamId, { targetBranch, mode, allowUntested, allowPartial, unmovedOnly, expectedTargetHead, expectedIntegrationHead })`** → `{ ok, landed, changed }`
 
-- `targetBranch`: default, the branch the project was on when the team was created.
+- `targetBranch`: default, the team's recorded base branch (the branch the project was on when the team was created). Never the branch that is checked out when somebody lands: the scheduler passes the same default, and a base branch that is gone is `TARGET_NOT_FOUND`, with no other branch in its place.
+- `unmovedOnly`: land only while the target is at the commit the team was cut from (`OWNER_BRANCH_MOVED` otherwise). The scheduler asks it of an Assistant's landing.
+- `expectedTargetHead`, `expectedIntegrationHead`: the full commit ids the two branches were at when the landing was confirmed (a preview's `targetHead` and `integrationHead`). Compared with git under the landing's own lock, before any other check; one that differs is `LANDING_PREVIEW_STALE`, with the landing as it stands in `preview`.
 - `mode: 'ff'` (default) moves the target forward to the integration branch. `mode: 'merge'` makes a merge commit of the two (always, also when a fast-forward would do), computed without a checkout (`git merge-tree`, git 2.38 or newer), and moves the target to it.
 - Where the target is checked out (the user's own checkout, usually), the branch, the index and the files are updated together by a fast-forward of that checkout. Every uncommitted change of a file the landing does not touch comes through unchanged, staged or not; nothing is stashed; no hook runs. Where the target is checked out nowhere, only the branch moves (compare-and-swap on its old commit).
 - The team is then `merged` (`landed: { targetBranch, mode, from, to, mergeCommit, checkout, files, tested, partial }`) and its claims are given back.
 
-A landing changes nothing, and answers with a `report`, for:
+**`preview(teamId, { targetBranch, mode, unmovedOnly })`** (on the service: `teams.landingPreview`) → `{ targetBranch, targetHead, integrationHead, testCommand, testsPassedOnHead, canLand, code, reason }`. What a landing sent now, with no override, would be told: `canLand` is true exactly when it would be accepted; otherwise `code` is the refusal's and `reason` the first sentence of its message. `targetHead` and `integrationHead` are the two tips as git has them (null: not there). It takes no lock and moves nothing. `land` and `preview` run the same two functions (`admit`: the team, the mode, the target's name; `decide`: everything that needs the two heads), so they cannot disagree; a new check goes into one of those, never into `land` alone. The scheduler puts it into a team's status as `landing.preview`.
+
+A landing changes nothing, and answers with a `report`, for the codes below. Once the team's own state and the target's name are accepted, they are asked in this order: `LANDING_PREVIEW_STALE`, `OWNER_BRANCH_MOVED`, `INTEGRATION_MOVED`, `TEAM_NOT_READY`, `TARGET_NOT_FOUND`, `NOTHING_TO_LAND`, `TESTS_NOT_PASSED`, `NOT_FAST_FORWARD` / `MERGE_CONFLICT`, then the checkout's (`CHECKOUT_BUSY`, `CHECKOUT_REFUSED`, `DIRTY_FILES_AFFECTED`).
 
 | Code | |
 |---|---|
+| `LANDING_PREVIEW_STALE` | an expected head is not where the branch is now (`preview`, and in `report`: `expectedTargetHead`, `targetHead`, `expectedIntegrationHead`, `integrationHead`) |
+| `OWNER_BRANCH_MOVED` | `unmovedOnly` and the target is not at the team's base commit (`cutFrom`, `head`) |
+| `NOTHING_TO_LAND` | the target already has everything on the integration branch. Asked before the tests: joins that changed nothing leave nothing to test |
 | `NOT_FAST_FORWARD` | `mode: 'ff'` and the target has commits the integration branch lacks (`targetOnly`, `integrationOnly`) |
 | `MERGE_CONFLICT` | `mode: 'merge'` and the two do not merge cleanly (`files`). Never resolved |
 | `TESTS_NOT_PASSED` | the tests have not passed on the integration head: no test command, not run on this commit, or failed. `allowUntested: true` lands on the caller's word |
@@ -241,7 +248,7 @@ A landing changes nothing, and answers with a `report`, for:
 | `CHECKOUT_BUSY` | that checkout is in the middle of a merge, rebase, cherry-pick, revert or bisect |
 | `CHECKOUT_REFUSED` | git would not update that checkout (it checks again as it starts) |
 | `TARGET_MOVED` | the target moved while the landing was prepared |
-| `INTEGRATION_MOVED`, `TARGET_NOT_FOUND`, `TARGET_REQUIRED`, `TARGET_IS_TEAM_BRANCH`, `NOTHING_TO_LAND`, `ALREADY_LANDED`, `INVALID_MODE`, `MERGE_UNAVAILABLE` | |
+| `INTEGRATION_MOVED`, `TARGET_NOT_FOUND`, `TARGET_REQUIRED`, `TARGET_IS_TEAM_BRANCH`, `ALREADY_LANDED`, `INVALID_MODE`, `MERGE_UNAVAILABLE` | |
 
 Where it applies, `report.userShouldRun` is what the user can run themselves (`git checkout <target>`, `git merge --ff-only synabun/<team>/integration`).
 

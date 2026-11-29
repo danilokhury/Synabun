@@ -74,6 +74,9 @@ export async function renderOperationsPlace(host, ctx, place) {
   }
   function healthHTML(data, usage, settings, scanners) {
     const nameOf = (id) => ctx.data?.skills?.find((s) => s.skillId === id)?.name || id;
+    // Per runtime (health.js runtimeVerification): which are not confirmed yet, which have no listing to ask.
+    const runtimeNames = (list) => list.map((rt) => (['claude', 'codex', 'opencode', 'antigravity'].includes(rt) ? ctx.t(`skillsStudio.runtime.${rt}`) : rt)).join(', ');
+    const staticOnly = (r) => Object.entries(r.runtimes || {}).filter(([, v]) => v?.verification === 'static-only').map(([rt]) => rt);
     return html`<div class="sx-ops-grid"><section class="sx-ops-card">
       <h4 class="sx-section-title">${t('collection')}</h4><label class="sx-choice"><input type="checkbox" id="sx-usage-enabled"${attr('checked', settings.telemetryEnabled)}${attr('disabled', ctx.guest)}> ${t('collect')}</label>
       <label class="sx-field-label" for="sx-retention">${t('retention')}</label><input class="sx-input" type="number" id="sx-retention" min="1" max="365" value="${settings.retentionDays}"${attr('disabled', ctx.guest)}>
@@ -89,6 +92,8 @@ export async function renderOperationsPlace(host, ctx, place) {
     <h4 class="sx-section-title">${t('usage')}</h4>${usage.rows.length ? html`<div class="sx-ops-grid">${usage.rows.map((r) => html`<article class="sx-ops-card"><strong>${nameOf(r.skillId)} · ${r.runtime}</strong><p class="sx-help">${r.revisionId}</p><p>${t('counts', r)}</p></article>`)}</div>` : html`<p class="sx-help">${t('noUsage')}</p>`}
     <h4 class="sx-section-title">${t('installations')}</h4>${data.rows.length ? html`<div class="sx-ops-grid">${data.rows.map((r) => html`<article class="sx-ops-card"><strong>${r.name || nameOf(r.skillId)} · ${r.runtime}</strong>
       <p class="sx-help">${r.revisionId}</p><p class="${r.issues.length ? 'sx-warn-text' : 'sx-help'}">${t(`state_${r.status}`)}</p>
+      ${r.unverifiedRuntimes?.length ? html`<p class="sx-help">${t('unverifiedRuntimes', { runtimes: runtimeNames(r.unverifiedRuntimes) })}</p>` : ''}
+      ${staticOnly(r).length ? html`<p class="sx-help">${t('staticOnlyRuntimes', { runtimes: runtimeNames(staticOnly(r)) })}</p>` : ''}
       <ul class="sx-plain-list">${r.issues.map((i) => html`<li>${t(`issue_${i}`)}</li>`)}</ul>
       ${r.scan ? html`<p class="sx-help">${r.scan.engine} ${r.scan.engineVersion} · ${r.scan.policy}</p><ul class="sx-plain-list">${r.scan.findings.slice(0, 12).map((f) => html`<li>${f.severity} · ${f.ruleId} · ${f.file || ''}${f.line ? `:${f.line}` : ''} — ${scanFindingText(t, f)}</li>`)}</ul>` : ''}
     </article>`)}</div>` : html`<p class="sx-help">${t('noChecks')}</p>`}

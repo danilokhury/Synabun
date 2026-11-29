@@ -48,6 +48,10 @@ export const SERVICE_CAPABILITIES = Object.freeze([
   // P4: evaluations from the Test tab (/evals, lib/skills/evals.js): task and trigger cases, the description
   // optimiser, results, history, export and the suite import.
   'evals', 'usage', 'health', 'discover', 'packages', 'external-scanner-status',
+  // 2026-11-28: every committed install is checked statically by itself (discoverable, eligibility per runtime in
+  // `state.eligibilityByRuntime`); the skill view's installation rows carry that `state`; owners and agents can run
+  // that check again (POST /installations/:id/check; a probe of Codex / OpenCode only when asked).
+  'install-static-check',
 ]);
 
 export const ASSISTANT_RUNTIMES = Object.freeze(['claude', 'codex', 'opencode', 'antigravity']);
@@ -263,7 +267,7 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
       description: latest ? revisionDescription(latest) : draftDescription(skill.pointers.draft),
       pointers: skill.pointers, revisions: skill.revisions.length,
       latest: latest ? { integrity: latest.integrity, error: latest.error || null, revisionId: latest.revisionId, contentDigest: latest.contentDigest, createdAt: latest.createdAt, author: latest.author } : null,
-      installations: installs.map((i) => ({ installationId: i.installationId, runtime: i.target.runtime, scope: i.target.scope, accountId: i.target.accountId, projectPath: i.target.projectPath, destination: i.destination.path, sourceRevisionId: i.sourceRevisionId, updateAvailable: !!upstream && i.sourceRevisionId !== upstream && skill.origin?.kind === 'bundled' })),
+      installations: installs.map((i) => ({ installationId: i.installationId, runtime: i.target.runtime, scope: i.target.scope, accountId: i.target.accountId, projectPath: i.target.projectPath, destination: i.destination.path, sourceRevisionId: i.sourceRevisionId, updateAvailable: !!upstream && i.sourceRevisionId !== upstream && skill.origin?.kind === 'bundled', affectedRuntimes: i.destination.affectedRuntimes || [], state: i.state || null })),
     };
   }
 
@@ -506,7 +510,8 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
       let nativeState = 'absent';
       if (root) {
         const inspected = ownership.inspect({ destination: join(root.path, name) });
-        nativeState = inspected.state === 'absent' ? 'absent' : (native && inspected.current.digest === native.export.artifactDigest ? 'native' : (inspected.state === 'owned' ? 'native' : (inspected.state === 'modified' ? 'modified' : 'other')));
+        // The installation's own bytes (its executable bits taken from it where files keep none: deploy.js installedDigest).
+        nativeState = inspected.state === 'absent' ? 'absent' : (native && deployer.installedDigest(native, inspected.current) === native.export.artifactDigest ? 'native' : (inspected.state === 'owned' ? 'native' : (inspected.state === 'modified' ? 'modified' : 'other')));
       }
       out[runtime] = { native: nativeState, installationId: native?.installationId || null, destination: root ? join(root.path, name) : null };
     }

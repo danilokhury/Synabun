@@ -1,3 +1,28 @@
+# SynaBun v.2.4.6
+
+Agents Studio gets a Work view that gathers everything your workers need from you. This release also fixes a Safari web app that kept showing "Connection Failed", Claude Code signing out on Windows, and long freezes when opening large Codex threads.
+
+## ✨ New
+
+- **See all your work in one place.** Agents Studio opens on a new Work view next to your agents. Tasks are grouped into Needs you, Active, In review and Finished. When a worker asks a question or needs permission, you can answer it right in the list without opening the run.
+
+## 🛠 Fixed
+
+- **The Safari web app connects again.** After the server had been unavailable, the web app could keep showing "Connection Failed" even though the server was running. SynaBun now loads the page fresh every time. If the first screen still fails, it retries a few times and shows Connecting with a Retry button before asking. If the error appears once more after updating, quit and reopen the web app.
+- **Faster startup with large memory stores.** Loading the memory list no longer blocks the server for several seconds on every page load. The Assistant's knowledge and the greeting also load much faster on large stores.
+- **Claude Code stays signed in on Windows.** SynaBun could overwrite Claude Code's global settings while Claude Code was writing them, removing your sign-in. SynaBun now waits for Claude Code's lock, changes only its own entry and never writes a file it cannot read.
+- **Large Codex threads open without freezing SynaBun.** A saved thread with many generated images could hold the server for over a minute. History now loads in smaller pages, and each image's data is fetched only when you open its card.
+- **WhatsApp picks the account with usage left.** WhatsApp conversations on Claude Code or Codex move to the signed-in subscription with the most usage left when their account runs out, signs out or is removed, and they never take another provider's account. When every subscription has hit its limit, WhatsApp tells you when the first one resets.
+- **Steering a Codex team worker redirects it.** A change you send to a running Codex worker in a team now updates its task instead of ending it. Codex team workers can also use the team board.
+- **Landing a team matches what you confirmed.** Land always uses the team's original branch and only the changes the preview showed. If either branch moved since then, nothing is landed and Studio shows the updated preview.
+- **Skills install correctly on Windows.** Skills with executable files no longer show as changed on Windows. The safety scanner also stops flagging command names inside longer words, such as Portuguese words with accents.
+
+## ⚙️ Changed
+
+- **Skills Studio checks each install right away.** Right after an install, each runtime shows whether it can find and use the skill, so you no longer need to press Verify first. Health also no longer marks Claude Code and Antigravity installs as unverified just because those runtimes cannot list their skills.
+
+---
+
 # SynaBun v.2.4.5
 
 Browser setup now walks you through connecting Chrome, Edge or Brave. Agents Studio also shows when a team's work has already reached your branch and lets you clean up from the team card.

@@ -70,6 +70,7 @@ export function toneOf(token) {
 /** The window's own icons that the Skills Studio set does not have. */
 export const AX_ICONS = Object.freeze({
   mark: svg(AGENT_ICON_PATHS.bot),
+  work: svg('<path d="M3 15l3-10h12l3 10v5H3zM3 15h5l2 2h4l2-2h5"/>'),
   teams: svg('<circle cx="9" cy="9" r="3"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0"/><circle cx="17" cy="10" r="2.3"/><path d="M16 14.6a4.5 4.5 0 0 1 4.5 4.4"/>'),
   runs: svg('<circle cx="12" cy="12" r="8.5"/><path d="M10 8.5l5.5 3.5-5.5 3.5z"/>', 14),
   play: svg('<path d="M8 5.5l10 6.5-10 6.5z"/>', 14),

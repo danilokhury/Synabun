@@ -20,6 +20,14 @@
 // one, never one with a live worker) has one quick action beside it: Clean up & remove, Discard & remove (nothing
 // of the team on disk) or Discard. The decisions are ax-teams.js `quickActionOf` / `teamView`.
 //
+// Land follows the server's preview of the landing (`landing.preview`): it is drawn only while a landing sent now
+// would be accepted, and otherwise the card says why in the page's words. Its question shows what will move (the
+// target branch, its tip, the integration head, the tests on that head) and the request carries those values; an
+// answer that they no longer hold (LANDING_PREVIEW_STALE) lands nothing and asks again with the fresh ones. When the
+// tests are all that is in the way, Land without tests is a second, plain button with a question of its own, and the
+// only request that carries the owner's override. The decisions are ax-teams.js `landWithPreview` / `landQuestionOf`.
+// A server without the preview is drawn as before.
+//
 // The routes are the team scheduler's (GET /teams, /teams/:id, POST /teams/:id/land and /discard; with the
 // capabilities `teams-cleanup` and `teams-remove`, POST /teams/:id/cleanup, DELETE /teams/:id and POST
 // /teams/clear-finished; with `teams-on-target`, POST /teams/:id/cleanup-merged; with `teams-quick-discard`, the
@@ -28,10 +36,10 @@
 // needs it.
 
 import { html, setHTML, ICONS } from '../../skills/studio/sx-dom.js';
-import { teamRows, teamView, splitTeams, clearableTeams, quickActionOf } from './ax-teams.js';
+import { teamRows, teamView, splitTeams, clearableTeams, quickActionOf, landQuestionOf, landWithPreview, landCopy } from './ax-teams.js';
 import { baseName } from './ax-library.js';
 import { AX_ICONS } from './ax-icons.js';
-import { timeTag, loadingHTML, errorHTML, emptyHTML, errorText, wordOr } from './ax-ui.js';
+import { timeTag, loadingHTML, errorHTML, emptyHTML, errorText, wordOr, shellText } from './ax-ui.js';
 
 let life = null;
 let refreshTimer = 0;
@@ -55,6 +63,48 @@ const sliceState = (t, state) => wordOr(t, 'agentsStudio.teams.sliceState', stat
 const shortCommit = (commit) => String(commit || '').slice(0, 9);
 /** A team's status as a chip: "Already on <branch>" for a ready team whose work is there, its status otherwise. */
 const statusChip = (t, team) => (team.onTarget ? chip(t('agentsStudio.teams.onTarget', { branch: team.onTarget.branch }), team.tone) : chip(teamState(t, team.status), team.tone));
+
+/**
+ * A string of the landing: the translator's, or the module's own English (ax-teams.js LAND_COPY) when the locale
+ * file of this build does not have the key yet. The question that moves the owner's branch never shows a key.
+ */
+const say = (t, key, params) => {
+  const said = t(key, params);
+  return said === key ? landCopy(key, params) || key : said;
+};
+
+/**
+ * The landing's question in the Studio's dialog (ax-teams.js `landQuestionOf` says what is in it): the lines before,
+ * the facts as the page's fact list (a branch and a hash in monospace, a hash whole in its title, the tests as a
+ * status chip), the lines after, and Cancel with the keyboard on it. Answers 'go' or 'cancel'.
+ */
+function askLanding(ctx, question) {
+  const { t } = ctx;
+  const lineOf = (line) => {
+    const p = document.createElement('p');
+    if (line.tone === 'warn') { p.className = 'sx-warn-text'; p.setAttribute('role', 'note'); }
+    p.dataset.land = line.id;
+    p.textContent = line.key ? say(t, line.key, line.params) : line.text;
+    return p;
+  };
+  let extra = null;
+  if (question.facts.length) {
+    const facts = document.createElement('dl');
+    facts.className = 'ax-facts';
+    setHTML(facts, html`${question.facts.map((fact) => html`<div data-land="${fact.id}"><dt>${say(t, fact.label)}</dt><dd${fact.chip ? '' : html` class="sx-mono"`}${fact.value && fact.shown !== fact.value ? html` title="${fact.value}"` : ''}>${fact.chip ? chip(say(t, fact.chip.key), fact.chip.tone) : fact.value ? fact.shown : fact.missing ? say(t, fact.missing) : '—'}</dd></div>`)}`);
+    extra = document.createElement('div');
+    extra.className = 'ax-dlg-form';
+    extra.append(facts, ...question.after.map(lineOf));
+  }
+  return ctx.ask({
+    title: say(t, question.title.key, question.title.params),
+    lines: [...question.before.map(lineOf), ...(extra ? [] : question.after.map(lineOf))],
+    extra,
+    className: 'ax-dlg',
+    buttons: [{ id: 'cancel', label: t('agentsStudio.action.cancel') }, ...(question.confirm ? [{ id: 'go', label: say(t, question.confirm.key), kind: question.confirm.kind }] : [])],
+    focus: 'cancel',
+  });
+}
 
 /** A card's quick action: its words and its kind of button (the decision is ax-teams.js `quickActionOf`). */
 const QUICK = Object.freeze({
@@ -203,15 +253,24 @@ function sliceHTML(ctx, slice) {
 
 function detailHTML(ctx, st) {
   const { t } = ctx;
-  if (st.detailLoading && !st.team) return loadingHTML(t);
+  if (!st.team && (st.detailLoading || st.detailFor !== ctx.view.teamId)) return loadingHTML(t);
   if (st.detailError) return errorHTML(t, st.detailError);
   if (!st.team) return emptyHTML({ icon: AX_ICONS.teams, title: t('agentsStudio.teams.goneTitle'), lines: [t('agentsStudio.teams.goneHelp')], actions: html`<button type="button" class="sx-btn" data-act="back">${t('agentsStudio.teams.backToList')}</button>` });
   const team = teamView(st.team);
   const i = team.integration;
   const l = team.landing;
   const tests = i.tests;
-  // Why Land is not offered: its work is on its base branch already, or the team is not ready yet.
-  const landHelp = team.onTarget ? t('agentsStudio.teams.onTargetNothingToLand', { branch: team.onTarget.branch }) : t('agentsStudio.teams.landNotReady');
+  // What a landing sent now would move (the server's preview; null on a server without it, or for a team that is over).
+  const preview = team.landPreview;
+  const why = team.landWhy;
+  // Why Land is not offered: its work is on its base branch already, the preview's refusal in the page's words (the
+  // server's own sentence for a code the page does not know), or, without a preview, that the team is not ready yet.
+  const landHelp = team.onTarget ? t('agentsStudio.teams.onTargetNothingToLand', { branch: team.onTarget.branch })
+    : why ? (why.key ? say(t, why.key, why.params) : why.text)
+      : t('agentsStudio.teams.landNotReady');
+  // With a preview Land is drawn only while it can land; without one it is there and disabled, as before.
+  const landButton = !preview || team.canLand;
+  const busy = st.busy ? html` disabled` : '';
   return html`<div class="ax-team">
     <section class="ax-team-summary" aria-label="${t('agentsStudio.teams.summary')}">
       <dl class="ax-facts">
@@ -246,15 +305,16 @@ function detailHTML(ctx, st) {
         <h4 class="sx-section-title" id="ax-team-land-title">${ICONS.publish} ${t('agentsStudio.teams.landing')}</h4>
         <dl class="ax-facts">
           <div><dt>${t('agentsStudio.teams.status')}</dt><dd>${team.onTarget ? t('agentsStudio.teams.onTarget', { branch: team.onTarget.branch }) : l.state ? wordOr(t, 'agentsStudio.teams.landingState', l.state) : t(team.status === 'merged' || team.status === 'landed' ? 'agentsStudio.teams.landed' : 'agentsStudio.teams.notLanded')}</dd></div>
-          ${l.targetBranch ? html`<div><dt>${t('agentsStudio.teams.target')}</dt><dd class="sx-mono">${l.targetBranch}</dd></div>` : ''}
+          ${preview?.targetBranch ? html`<div><dt>${t('agentsStudio.teams.target')}</dt><dd class="sx-mono"${preview.targetHead ? html` title="${preview.targetHead}"` : ''}>${preview.targetBranch}${preview.targetHead ? ` @ ${shortCommit(preview.targetHead)}` : ''}</dd></div>` : l.targetBranch ? html`<div><dt>${t('agentsStudio.teams.target')}</dt><dd class="sx-mono">${l.targetBranch}</dd></div>` : ''}
           ${l.commit ? html`<div><dt>${t('agentsStudio.teams.head')}</dt><dd class="sx-mono">${shortCommit(l.commit)}</dd></div>` : ''}
           ${l.at ? html`<div><dt>${t('agentsStudio.teams.landedAt')}</dt><dd>${timeTag(l.at, ctx.locale)}</dd></div>` : ''}
         </dl>
         ${l.error ? html`<p class="sx-field-note sx-err-text">${l.error}</p>` : ''}
-        ${ctx.owner ? html`<div class="sx-row ax-team-actions">
-          <button type="button" class="sx-btn sx-btn--primary" data-act="land"${team.canLand && !st.busy ? '' : html` disabled`} title="${team.canLand ? t('agentsStudio.teams.landHelp') : landHelp}">${ICONS.publish}${t('agentsStudio.teams.land')}</button>
+        ${ctx.owner ? html`${!team.canLand && why ? html`<p class="sx-field-note${why.tone === 'warn' ? ' sx-warn-text' : ''}" role="note" data-land-why="${why.code || 'other'}">${landHelp}</p>` : ''}<div class="sx-row ax-team-actions">
+          ${landButton ? html`<button type="button" class="sx-btn sx-btn--primary" data-act="land"${team.canLand && !st.busy ? '' : html` disabled`} title="${team.canLand ? t('agentsStudio.teams.landHelp') : landHelp}">${ICONS.publish}${t('agentsStudio.teams.land')}</button>` : ''}
+          ${team.canLandUntested ? html`<button type="button" class="sx-btn" data-act="land-untested"${busy} title="${say(t, 'agentsStudio.teams.landUntestedHelp')}">${say(t, 'agentsStudio.teams.landUntested')}</button>` : ''}
           <button type="button" class="sx-btn sx-btn--danger" data-act="discard"${team.canDiscard && !st.busy ? '' : html` disabled`}>${ICONS.trash}${t('agentsStudio.teams.discard')}</button>
-        </div>${team.canLand ? '' : html`<p class="sx-help">${landHelp}</p>`}` : ''}
+        </div>${team.canLand || why ? '' : html`<p class="sx-help">${landHelp}</p>`}` : ''}
       </section>
     </div>`}
     <section aria-labelledby="ax-team-feed-title">
@@ -286,20 +346,21 @@ export async function loadTeams(ctx, st, { teamId = null } = {}) {
     st.error = error;
   }
   st.loading = false;
-  if (teamId) await loadTeam(ctx, st, teamId);
+  if (teamId && ctx.view.teamId === teamId) await loadTeam(ctx, st, teamId);
 }
 
 async function loadTeam(ctx, st, teamId) {
   const gen = ctx.gen();
+  const read = ++st.detailRead;
   st.detailLoading = true;
   try {
     const res = await ctx.api.team(teamId);
-    if (!ctx.alive(gen)) return;
+    if (!ctx.alive(gen) || read !== st.detailRead) return;
     st.team = res.team;
     st.teamId = teamId;
     st.detailError = null;
   } catch (error) {
-    if (!ctx.alive(gen)) return;
+    if (!ctx.alive(gen) || read !== st.detailRead) return;
     st.detailError = error;
   }
   // Read once for this team: a team that is gone (or a server without the route) is not asked for again by a redraw.
@@ -318,7 +379,7 @@ export function onTeamChanged(ctx, st, teamId) {
 }
 
 export function newTeamsState() {
-  return { rows: null, available: null, notRunning: false, loading: false, error: null, team: null, teamId: null, detailFor: null, detailLoading: false, detailError: null, busy: false };
+  return { rows: null, available: null, notRunning: false, loading: false, error: null, team: null, teamId: null, detailFor: null, detailRead: 0, detailLoading: false, detailError: null, busy: false };
 }
 
 /** Draw Teams in the main area: the list, or one team. */
@@ -328,12 +389,19 @@ export function renderTeams(main, ctx, st) {
   const { signal } = life;
   const { t } = ctx;
   const teamId = ctx.view.teamId;
-  if (teamId && st.teamId !== teamId) { st.team = null; st.teamId = teamId; st.detailError = null; st.detailFor = null; }
+  if (teamId && st.teamId !== teamId) {
+    st.detailRead++;
+    st.detailLoading = false;
+    st.team = null;
+    st.teamId = teamId;
+    st.detailError = null;
+    st.detailFor = null;
+  }
   const row = teamId ? (st.rows || []).find((r) => r.id === teamId) : null;
   const title = teamId ? (st.team ? teamView(st.team).title : row?.title) || teamId : t('agentsStudio.rail.teams');
   setHTML(main, html`<section class="sx-place ax-place" aria-labelledby="ax-teams-title">
     <header class="sx-place-head">
-      ${teamId ? html`<button type="button" class="sx-link" data-act="back">${ICONS.back}${t('agentsStudio.rail.teams')}</button>` : ''}
+      <button type="button" class="sx-link" data-act="back">${ICONS.back}${shellText(t, ctx.view.from === 'manage-teams' ? 'agentsStudio.teams.manage' : 'agentsStudio.rail.work')}</button>
       <h3 class="sx-place-title" id="ax-teams-title" tabindex="-1"${teamId ? html` data-autofocus` : ''}>${title}</h3>
       ${teamId ? html`<span class="sx-mono sx-dim">${teamId}</span>` : html`<p class="sx-place-sub">${t('agentsStudio.teams.sub')}</p>`}
       <span class="sx-spacer"></span>
@@ -349,36 +417,65 @@ export function renderTeams(main, ctx, st) {
   if (st.rows === null && !st.loading && !st.error) reload();
   else if (teamId && st.detailFor !== teamId && !st.detailLoading) loadTeam(ctx, st, teamId).then(() => { if (ctx.view.place === 'teams') ctx.render({ keepFocus: true }); });
 
-  const decide = async (which) => {
+  const gen = ctx.gen();
+  const afterWrite = () => {
+    if (!ctx.alive(gen)) return;
+    ctx.refreshWork?.();
+    return reload();
+  };
+
+  /**
+   * Land, or Land without tests (`untested`: the owner's own decision, the only request with the override). The
+   * question shows what will move and the request carries exactly those values. When the server answers that they
+   * no longer hold, nothing was landed and nothing is sent again by itself: the question comes back with the fresh
+   * values (or, when they offer nothing any more, with why), for the owner to confirm again or cancel.
+   */
+  const land = async (untested) => {
     const view = teamView(st.team);
-    const land = which === 'land';
+    if (!(untested ? view.canLandUntested : view.canLand)) return;
+    const name = view.title || view.id;
+    const branch = view.landing.targetBranch || view.baseBranch || t('agentsStudio.teams.yourBranch');
+    const failedOn = view.integration.tests?.passed === false ? view.integration.tests.commit : '';
+    let done = null;
+    try {
+      done = await landWithPreview({
+        preview: view.landPreview,
+        untested,
+        ask: ({ preview, offer, stale }) => askLanding(ctx, landQuestionOf({ preview, offer, stale, name, branch, failedOn })),
+        send: (body) => { st.busy = true; ctx.render({ keepFocus: true }); return ctx.api.landTeam(view.id, body); },
+      });
+      if (done.outcome === 'landed') ctx.toast(t('agentsStudio.teams.landedToast'));
+    } catch (error) {
+      ctx.toast(t('agentsStudio.teams.landFailed', { error: errorText(t, error) }), 'error');
+    }
+    // Cancelled before anything was asked of the server: the page is as it was.
+    if (done && done.outcome !== 'landed' && !done.stale) return;
+    st.busy = false;
+    await afterWrite();
+  };
+
+  const discard = async () => {
+    const view = teamView(st.team);
     const answer = await ctx.ask({
-      title: t(land ? 'agentsStudio.teams.landTitle' : 'agentsStudio.teams.discardTitle', { name: view.title || view.id }),
-      lines: land
-        ? [t('agentsStudio.teams.landAsk', { branch: view.landing.targetBranch || view.baseBranch || t('agentsStudio.teams.yourBranch') }), t('agentsStudio.teams.landRefuses')]
-        : [t('agentsStudio.teams.discardAsk'), t('agentsStudio.teams.discardKeeps')],
+      title: t('agentsStudio.teams.discardTitle', { name: view.title || view.id }),
+      lines: [t('agentsStudio.teams.discardAsk'), t('agentsStudio.teams.discardKeeps')],
       className: 'ax-dlg',
-      buttons: [{ id: 'cancel', label: t('agentsStudio.action.cancel') }, { id: 'go', label: t(land ? 'agentsStudio.teams.land' : 'agentsStudio.teams.discard'), kind: land ? 'primary' : 'danger' }],
+      buttons: [{ id: 'cancel', label: t('agentsStudio.action.cancel') }, { id: 'go', label: t('agentsStudio.teams.discard'), kind: 'danger' }],
       focus: 'cancel',
     });
     if (answer !== 'go') return;
     st.busy = true;
     ctx.render({ keepFocus: true });
     try {
-      if (land) {
-        await ctx.api.landTeam(view.id, {});
-        ctx.toast(t('agentsStudio.teams.landedToast'));
-      } else {
-        const out = await ctx.api.discardTeam(view.id, {});
-        const kept = Array.isArray(out?.kept) ? out.kept.length : 0;
-        // What holds work is kept: say so, and where it can be deleted.
-        ctx.toast(kept ? ctx.tp('agentsStudio.teams.discardKeptToast', kept) : t('agentsStudio.teams.discardedToast'));
-      }
+      const out = await ctx.api.discardTeam(view.id, {});
+      const kept = Array.isArray(out?.kept) ? out.kept.length : 0;
+      // What holds work is kept: say so, and where it can be deleted.
+      ctx.toast(kept ? ctx.tp('agentsStudio.teams.discardKeptToast', kept) : t('agentsStudio.teams.discardedToast'));
     } catch (error) {
-      ctx.toast(t(land ? 'agentsStudio.teams.landFailed' : 'agentsStudio.teams.discardFailed', { error: errorText(t, error) }), 'error');
+      ctx.toast(t('agentsStudio.teams.discardFailed', { error: errorText(t, error) }), 'error');
     }
     st.busy = false;
-    await reload();
+    await afterWrite();
   };
 
   /** The things a question lists: at most ten, then how many more. */
@@ -427,7 +524,7 @@ export function renderTeams(main, ctx, st) {
         st.rows = (st.rows || []).filter((row) => row.id !== view.id);
         st.team = null;
         ctx.go({ type: 'back' });
-        await reload();
+        await afterWrite();
         return;
       }
     } catch (error) {
@@ -435,7 +532,7 @@ export function renderTeams(main, ctx, st) {
       ctx.toast(t(key, { error: errorText(t, error) }), 'error');
     }
     st.busy = false;
-    await reload();
+    await afterWrite();
   };
 
   /** A team that left the list: drawn without it now (the reload confirms), and its detail closed when it was open. */
@@ -469,7 +566,7 @@ export function renderTeams(main, ctx, st) {
       ctx.toast(t('agentsStudio.teams.cleanupMergedFailed', { error: errorText(t, error) }), 'error');
     }
     st.busy = false;
-    await reload();
+    await afterWrite();
   };
 
   /**
@@ -502,7 +599,7 @@ export function renderTeams(main, ctx, st) {
       ctx.toast(t('agentsStudio.teams.discardFailed', { error: errorText(t, error) }), 'error');
     }
     st.busy = false;
-    await reload();
+    await afterWrite();
   };
 
   /** Clear finished: every finished team with nothing left goes; the rest stay, and the toast says how many. */
@@ -529,7 +626,7 @@ export function renderTeams(main, ctx, st) {
       ctx.toast(t('agentsStudio.teams.clearFailed', { error: errorText(t, error) }), 'error');
     }
     st.busy = false;
-    await reload();
+    await afterWrite();
   };
 
   main.addEventListener('click', (e) => {
@@ -540,7 +637,8 @@ export function renderTeams(main, ctx, st) {
     else if (act === 'back') ctx.go({ type: 'back' });
     else if (act === 'refresh' || act === 'retry') { st.error = null; st.detailError = null; reload(); }
     else if (act === 'focus-run') ctx.focusRun(el.dataset.run);
-    else if (act === 'land' || act === 'discard') decide(act);
+    else if (act === 'land' || act === 'land-untested') land(act === 'land-untested');
+    else if (act === 'discard') discard();
     else if (act === 'cleanup' || act === 'force-discard' || act === 'remove') finish(act);
     else if (act === 'clear-finished') clearFinished();
     else if (act === 'quick') {

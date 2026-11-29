@@ -151,6 +151,10 @@ export function createUserContextStore({
     return ensured;
   }
 
+  // The reads below say `+trashed_at IS NULL`: the plus keeps SQLite from choosing the index on `trashed_at` (it has
+  // no statistics, and that index names every live memory: 36,868 rows read whole to find 217, 30 ms on an idle
+  // machine and 1-3.8 s on a busy one, on the server's thread, 27 times in a day's stall log). With it the category's
+  // index is used: the same rows in under 2 ms.
   /** Every live, not superseded memory of the knowledge categories, parsed, newest first. Cached for 5 s. */
   function listKnowledge({ fresh = false } = {}) {
     if (!fresh && cache && Date.now() - cache.at < CACHE_MS) return cache.rows;
@@ -162,13 +166,13 @@ export function createUserContextStore({
         rows = db.prepare(`SELECT m.id, m.content, m.category, m.subcategory, m.project, m.importance, m.created_at, m.updated_at, m.related_memory_ids,
             md.kind, md.source_ref, (SELECT MAX(r.revision) FROM memory_revisions r WHERE r.memory_id = m.id) AS revision
           FROM memories m LEFT JOIN memory_metadata md ON md.memory_id = m.id
-          WHERE m.trashed_at IS NULL AND m.category IN (${marks(names.length)})
+          WHERE +m.trashed_at IS NULL AND m.category IN (${marks(names.length)})
             AND NOT EXISTS (SELECT 1 FROM memory_relations s WHERE s.kind = 'supersedes' AND s.active = 1 AND s.to_id = m.id)
           ORDER BY m.updated_at DESC LIMIT ?`).all(...names, DIGEST.readLimit);
       } catch {
         // A store without the v2 tables: the memories alone.
         rows = db.prepare(`SELECT id, content, category, subcategory, project, importance, created_at, updated_at, related_memory_ids
-          FROM memories WHERE trashed_at IS NULL AND category IN (${marks(names.length)}) ORDER BY updated_at DESC LIMIT ?`).all(...names, DIGEST.readLimit);
+          FROM memories WHERE +trashed_at IS NULL AND category IN (${marks(names.length)}) ORDER BY updated_at DESC LIMIT ?`).all(...names, DIGEST.readLimit);
       }
     } catch (error) { log('user-context:read-error', error?.message || String(error)); rows = []; }
     const parsed = rows.map((row) => parseKnowledge(row)).filter((item) => item.id && item.statement);
@@ -196,7 +200,7 @@ export function createUserContextStore({
     const names = categories();
     let vectors = [];
     try {
-      vectors = getDb().prepare(`SELECT id, vector FROM memories WHERE trashed_at IS NULL AND category IN (${marks(names.length)}) ORDER BY updated_at DESC LIMIT ?`).all(...names, DIGEST.readLimit);
+      vectors = getDb().prepare(`SELECT id, vector FROM memories WHERE +trashed_at IS NULL AND category IN (${marks(names.length)}) ORDER BY updated_at DESC LIMIT ?`).all(...names, DIGEST.readLimit);
     } catch (error) { log('user-context:read-error', error?.message || String(error)); return []; }
     let query = null;
     try { query = await embed(String(text ?? '').slice(0, LEARN.messageClip)); } catch (error) { log('user-context:embed-error', error?.message || String(error)); return []; }

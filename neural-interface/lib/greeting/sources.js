@@ -114,11 +114,15 @@ export function createGreetingSources({
     return out.sort((a, b) => (ms(b.endedAt) ?? 0) - (ms(a.endedAt) ?? 0)).slice(0, FACTS.threads);
   }
 
+  // Three reads below say `+trashed_at IS NULL` and `+lower(project) = lower(?)`: the plus keeps SQLite, which has no
+  // statistics here, from choosing the index of a whole project or of every live memory (13-21,000 rows read whole,
+  // 26-29 ms on an idle machine and up to 1.6 s on a busy one, on the server's thread). The category's index or the
+  // creation time's is used instead: the same rows in about a millisecond.
   function summaryRows(project) {
     const categories = [...new Set(safe(() => sessionCategories(), ['conversations']).map(String).filter((name) => name && name !== CATEGORIES.threads))];
     if (!categories.length) return [];
     const rows = safe(() => getDb().prepare(`SELECT id, content, created_at FROM memories
-      WHERE trashed_at IS NULL AND category IN (${marks(categories.length)}) AND lower(project) = lower(?) ORDER BY created_at DESC LIMIT ?`).all(...categories, project, FACTS.sessions * 3), []);
+      WHERE +trashed_at IS NULL AND category IN (${marks(categories.length)}) AND +lower(project) = lower(?) ORDER BY created_at DESC LIMIT ?`).all(...categories, project, FACTS.sessions * 3), []);
     const out = [];
     for (const row of rows) {
       const parsed = parseSessionSummary(row.content);
@@ -134,7 +138,7 @@ export function createGreetingSources({
     if (from == null) return [];
     const skip = [...new Set([CATEGORIES.threads, CATEGORIES.knowledge, CATEGORIES.knowledgeParent, ...exclude])];
     const rows = safe(() => getDb().prepare(`SELECT id, content, category, importance, created_at FROM memories
-      WHERE trashed_at IS NULL AND lower(project) = lower(?) AND importance >= ? AND created_at >= ? AND created_at <= ?
+      WHERE +trashed_at IS NULL AND +lower(project) = lower(?) AND importance >= ? AND created_at >= ? AND created_at <= ?
         AND category NOT IN (${marks(skip.length)}) ORDER BY importance DESC, created_at DESC LIMIT ?`)
       .all(project, FACTS.memoryImportance, new Date(from).toISOString(), new Date(to).toISOString(), ...skip, FACTS.memories), []);
     return rows.map((row) => ({ id: String(row.id), title: firstLine(row.content).replace(/^#+\s*/, ''), excerpt: String(row.content || '').replace(/^#+\s*/gm, ''), category: row.category, importance: row.importance, at: row.created_at }));
@@ -242,7 +246,7 @@ export function createGreetingSources({
   function recentProjects({ limit = 6 } = {}) {
     const categories = [...new Set([CATEGORIES.threads, ...safe(() => sessionCategories(), ['conversations'])])];
     const rows = safe(() => getDb().prepare(`SELECT lower(project) AS project, MAX(updated_at) AS at FROM memories
-      WHERE trashed_at IS NULL AND category IN (${marks(categories.length)}) GROUP BY lower(project) ORDER BY at DESC LIMIT ?`).all(...categories, limit), []);
+      WHERE +trashed_at IS NULL AND category IN (${marks(categories.length)}) GROUP BY lower(project) ORDER BY at DESC LIMIT ?`).all(...categories, limit), []);
     return rows.map((row) => String(row.project || 'global')).filter(Boolean);
   }
 

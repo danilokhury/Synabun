@@ -21,7 +21,7 @@
 import { scanStatus, scanText, scanFindingText } from './sx-scan.js';
 import { studioErrorText } from './sx-errors.js';
 import { dropdownHTML, wireDropdowns } from '../../cc-dropdown.js';
-import { html, raw, setHTML, ICONS, relativeTime, listText } from './sx-dom.js';
+import { html, raw, attr, setHTML, ICONS, relativeTime, listText } from './sx-dom.js';
 import { installTargets, targetState, wholeTarget, sameAsk } from './sx-subject.js';
 import { verifyFacts, needsConfirmation, newPublishState, clearPlan, choosePublishRevision, planModel } from './sx-plan.js';
 import { defaultSelection, scopeOf, simplePicker, moveScope, defaultRevisionId, plainLabel, planLines, installButton, installStatus, whereOf } from './sx-install.js';
@@ -326,7 +326,9 @@ function outcomeHTML(ctx, results) {
 function installRowHTML(ctx, ws, i, revisionId, owner) {
   const { t } = ctx;
   const current = revisionId ? i.sourceRevisionId === revisionId : !i.updateAvailable;
-  const facts = ws.pub.verify[i.installationId] || null;
+  // What Verify just found, else what SynaBun's own check after the install stored (a server from before sends no state).
+  const stored = i.state ? verifyFacts(i) : null;
+  const facts = ws.pub.verify[i.installationId] || (stored && (stored.checked || stored.checkError !== null) ? stored : null);
   return html`<li class="sx-install-row">
     <span class="sx-install-where">${targetWords(ctx, whereOf(i))}</span>
     <span class="sx-mono sx-dim sx-path" title="${i.destination || ''}">${shortPath(i.destination || '')}</span>
@@ -343,10 +345,24 @@ function factsHTML(t, f) {
   return html`<ul class="sx-facts sx-install-facts">
     <li>${t(`skillsStudio.publish.fact.written.${f.written === 'verified' ? 'ok' : f.written === 'missing' ? 'missing' : f.written === 'changed' ? 'changed' : 'unknown'}`)}</li>
     <li>${t(`skillsStudio.publish.fact.discoverable.${f.discoverable}`)}</li>
-    <li>${t(`skillsStudio.publish.fact.eligibility.${f.eligibility}`)}</li>
-    ${f.discovered.map((d) => html`<li>${t(`skillsStudio.publish.fact.discovered.${d.discovered === true ? 'yes' : d.discovered === false ? 'no' : d.code || 'unknown'}`, { runtime: t(`skillsStudio.runtime.${d.runtime}`) })}</li>`)}
+    ${(f.eligibilityByRuntime || []).length
+      ? f.eligibilityByRuntime.map((e) => html`<li${attr('class', e.state === 'disabled' ? 'sx-warn-text' : null)}>${t(`skillsStudio.publish.fact.eligibilityRuntime.${e.state}`, { runtime: t(`skillsStudio.runtime.${e.runtime}`) })}</li>`)
+      : html`<li>${t(`skillsStudio.publish.fact.eligibility.${f.eligibility}`)}</li>`}
+    ${(f.probes || []).length ? f.probes.map((p) => html`<li>${probeLine(t, p)}</li>`)
+      : f.discovered.map((d) => html`<li>${t(`skillsStudio.publish.fact.discovered.${d.discovered === true ? 'yes' : d.discovered === false ? 'no' : d.code || 'unknown'}`, { runtime: t(`skillsStudio.runtime.${d.runtime}`) })}</li>`)}
+    ${f.checkError !== null && f.checkError !== undefined ? html`<li class="sx-warn-text">${t('skillsStudio.publish.fact.checkFailed', { error: f.checkError })}</li>` : ''}
     ${f.checks.filter((c) => !c.ok).map((c) => html`<li class="sx-warn-text">${c.message}</li>`)}
   </ul>`;
+}
+
+/** One runtime: what asking it said, "cannot be asked" (no listing: Claude Code, Antigravity), or "not asked yet". */
+function probeLine(t, p) {
+  const runtime = t(`skillsStudio.runtime.${p.runtime}`);
+  if (p.state === 'found') return t('skillsStudio.publish.fact.discovered.yes', { runtime });
+  if (p.state === 'not-found') return t('skillsStudio.publish.fact.discovered.no', { runtime });
+  if (p.state === 'cannot-probe') return t(p.code === 'terminal-only' ? 'skillsStudio.publish.fact.discovered.terminal-only' : 'skillsStudio.publish.fact.probe.cannot-probe', { runtime });
+  if (p.state === 'not-probed') return t('skillsStudio.publish.fact.probe.not-probed', { runtime });
+  return t(`skillsStudio.publish.fact.discovered.${p.code || 'unknown'}`, { runtime });
 }
 
 /** The foot of the tab: what is picked, and the one button. */

@@ -363,7 +363,12 @@ const server = new McpServer(
   { instructions: buildServerInstructions(mainToolRuntime) }
 );
 
-const { rememberTool, recallTool, reflectTool, memoriesTool } = registerTools(server, mainToolRuntime);
+const mainToolRefs = registerTools(server, mainToolRuntime);
+const { rememberTool, recallTool, reflectTool, memoriesTool } = mainToolRefs;
+// The stdio server is a server of its own runtime like every HTTP session's: bindTeamContext (main) and
+// setServerCapabilities find its runtime here. Without it a stdio child (a Codex, OpenCode or Antigravity worker)
+// never asked for its team context and never had the `team` tool (2026-11-28).
+serverToolRefs.set(server, mainToolRefs);
 
 // ── Wire tool usage tracking into low-level server ──
 // Intercept tool call notifications to count usage per tool name.

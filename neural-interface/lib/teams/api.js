@@ -53,6 +53,15 @@ export function teamAnswerBody(answer) {
 }
 
 const send = (res, answer) => res.status(teamAnswerStatus(answer)).json(teamAnswerBody(answer));
+/**
+ * Where the two branches were when a landing was confirmed (the `landing.preview` the caller read), as a land
+ * request names them: `expectedTargetHead`, `expectedIntegrationHead` (the tool: `expected_target_head`,
+ * `expected_integration_head`). Optional; the landing answers LANDING_PREVIEW_STALE when one is elsewhere now.
+ */
+const expectedHeads = (body) => ({
+  expectedTargetHead: body.expectedTargetHead ?? body.expected_target_head ?? null,
+  expectedIntegrationHead: body.expectedIntegrationHead ?? body.expected_integration_head ?? null,
+});
 const fail = (res, error) => {
   const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 600 ? error.status : 500;
   res.status(status).json({ ok: false, code: typeof error?.code === 'string' ? error.code : 'TEAM_FAILED', error: error?.message || String(error) });
@@ -125,13 +134,14 @@ export function registerAssistantTeamRoutes(router, { scheduler, orchestrationGu
   }));
   router.get('/teams/:id', orchestrationGuard, run(async (req, res, teams) => {
     if (refuseOthers(req, res, teams, req.params.id)) return;
-    send(res, await teams.status(req.params.id));
+    // `landing.preview` is the landing as the one who asks would be told (an Assistant never lands on a branch that moved).
+    send(res, await teams.status(req.params.id, { by: by(req) }));
   }));
   router.post('/teams/:id/integrate', orchestrationGuard, run(async (req, res, teams) => {
     if (refuseOthers(req, res, teams, req.params.id)) return;
     if (refusePlanning(req, res, 'send the team back to work')) return;
     const body = req.body || {};
-    send(res, await teams.integrate(req.params.id, { sliceId: body.sliceId || body.slice_id || body.slice || null }));
+    send(res, await teams.integrate(req.params.id, { sliceId: body.sliceId || body.slice_id || body.slice || null, by: by(req) }));
   }));
   router.post('/teams/:id/assign', orchestrationGuard, run(async (req, res, teams) => {
     if (refuseOthers(req, res, teams, req.params.id) || refusePlanning(req, res, 'assign paths to a slice')) return;
@@ -151,6 +161,7 @@ export function registerAssistantTeamRoutes(router, { scheduler, orchestrationGu
     const who = by(req);
     send(res, await teams.land(req.params.id, {
       targetBranch: body.targetBranch || body.target_branch || null, mode, by: who,
+      ...expectedHeads(body),
       // Landing untested or partial work is the owner's word, never an agent's.
       allowUntested: who.kind === 'owner' && body.allowUntested === true, allowPartial: who.kind === 'owner' && body.allowPartial === true,
     }));
@@ -329,7 +340,7 @@ export function registerTeamStudioRoutes({ route, reader, owner, json, scheduler
   route('get', '/teams/:id', reader, teamReader, idCheck, run(async (req, res, teams) => {
     const session = sessionOf(req);
     if (session !== null && teams.get(req.params.id) && !teams.ownedBy(req.params.id, session)) return send(res, { ok: false, code: 'TEAM_FORBIDDEN', message: 'That team belongs to another Assistant session.' });
-    const answer = await teams.status(req.params.id, { timeline: 100 });
+    const answer = await teams.status(req.params.id, { timeline: 100, by: session !== null ? { kind: 'assistant', sessionId: session } : { kind: 'owner' } });
     if (!answer.ok) return send(res, answer);
     res.json(teamDetail(answer));
   }));
@@ -337,7 +348,7 @@ export function registerTeamStudioRoutes({ route, reader, owner, json, scheduler
     const body = req.body || {};
     const mode = String(body.mode || 'ff');
     if (!LANDING_MODES.includes(mode)) return send(res, { ok: false, code: 'INVALID_MODE', message: `mode is one of ${LANDING_MODES.join(', ')}.` });
-    send(res, await teams.land(req.params.id, { targetBranch: body.targetBranch || body.target_branch || null, mode, by: { kind: 'owner' }, allowUntested: body.allowUntested === true, allowPartial: body.allowPartial === true }));
+    send(res, await teams.land(req.params.id, { targetBranch: body.targetBranch || body.target_branch || null, mode, by: { kind: 'owner' }, ...expectedHeads(body), allowUntested: body.allowUntested === true, allowPartial: body.allowPartial === true }));
   }));
   route('post', '/teams/:id/discard', json, owner, idCheck, run(async (req, res, teams) => {
     const body = req.body || {};

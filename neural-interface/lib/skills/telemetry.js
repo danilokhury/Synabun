@@ -1,7 +1,6 @@
 // Minimal local evidence, from trusted runtime events only. No prompts, commands, paths, or outputs are stored.
 import { createHash } from 'node:crypto';
 import { join, resolve, sep } from 'node:path';
-import { readManifest } from './digest.js';
 import { toolCallsOf, initOf } from './eval-trace.js';
 import { localRecord } from './local-store.js';
 
@@ -32,7 +31,8 @@ export function createSkillTelemetry({ dataDir, deployer, settings, now = Date.n
     const events = read();
     if (events.some((e) => e.key === key)) return;
     // Only attribute bytes that still match the installed export. Drift is health evidence, not approved usage.
-    if (readManifest(inst.destination.path).digest !== inst.export.artifactDigest) return;
+    // (deploy.js installedDigest: where files keep no executable bit, Windows, the bit is the installation's.)
+    if (deployer.installedDigest(inst) !== inst.export.artifactDigest) return;
     events.push({ key, at: now(), turn: turnOf(run), runRef: hash(String(run.runId)), installationId: inst.installationId,
       skillId: inst.skillId, revisionId: inst.sourceRevisionId, exportDigest: inst.export.artifactDigest,
       runtime, kind, method, strength, outcome: null, costUsd: null });

@@ -25,7 +25,7 @@
 <link rel="preload" href="/synabun.png?v=2" as="image">
 <link rel="stylesheet" href="/shared/styles.css">
 <!-- three.js is vendored (scripts/build-vendor.mjs); only the map renderer imports it.
-     The import map must come before any module load, the preload included. -->
+     The import map must come before any module load. -->
 <script type="importmap">
 {
   "imports": {
@@ -33,32 +33,43 @@
   }
 }
 </script>
-<!-- What the first frame (the loading overlay) needs: variant/3d/main.js and every module it imports, asked for at
-     once instead of one import level after another. The rest of the app (variant/3d/app.js) is imported by main.js
-     once the overlay shows. tests/boot-critical-path.test.mjs keeps this list equal to main.js's imports. -->
-<link rel="modulepreload" href="/shared/page-session.js">
-<link rel="modulepreload" href="/variant/3d/main.js">
-<link rel="modulepreload" href="/shared/storage.js">
-<link rel="modulepreload" href="/shared/registry.js">
-<link rel="modulepreload" href="/shared/html-shell.js">
-<link rel="modulepreload" href="/shared/view-variant.js">
-<link rel="modulepreload" href="/shared/i18n.js">
-<link rel="modulepreload" href="/shared/ui-loading.js">
-<link rel="modulepreload" href="/shared/memory-list.js">
-<link rel="modulepreload" href="/shared/ui-sidepanel-runtime.js">
-<link rel="modulepreload" href="/shared/storage-retry.js">
-<link rel="modulepreload" href="/shared/app-frame.js">
-<link rel="modulepreload" href="/shared/constants.js">
-<link rel="modulepreload" href="/shared/api.js">
-<link rel="modulepreload" href="/shared/state.js">
-<link rel="modulepreload" href="/shared/loading-teardown.js">
-<link rel="modulepreload" href="/shared/start-bridge.js">
-<link rel="modulepreload" href="/shared/server-presence.js">
-<link rel="modulepreload" href="/shared/synabun-mascot.js">
-<link rel="modulepreload" href="/shared/desktop-bridge.js">
-<link rel="modulepreload" href="/shared/synabun-ticker.js">
-<link rel="modulepreload" href="/shared/synabun-mascot-assets.js">
-<link rel="modulepreload" href="/vendor/three/three-0.169.0.min.js">
+<!-- What the first frame (the loading overlay) needs: variant/3d/main.js and every module it imports. The rest of
+     the app (variant/3d/app.js) is imported by main.js once the overlay shows.
+     No modulepreload hints, on purpose. They were here from 2026-11-15 to 2026-11-28 ("asked for at once instead of
+     one import level after another"). In WebKit (the owner's Safari web app) a hinted module whose load fails once,
+     because the server was away or a connection dropped, is kept as failed in memory: the next loads of the page
+     replay that failure without asking the server, reload after reload, with or without the hints in the later
+     documents, while every module answers a plain fetch (tests/startup-recovery.browser.mjs: without the hints the
+     very next reload loads). On a local server the hints saved nothing that could be measured (66 against 67 ms to
+     the first frame in WebKit, 33 against 35 in Chromium).
+     The list below is data, not a hint: what index.html asks for again, plainly, when the first frame's modules
+     failed (the probe in startup-recovery). tests/boot-critical-path.test.mjs keeps it equal to main.js's imports. -->
+<script type="application/json" id="first-frame-modules">
+[
+  "/shared/page-session.js",
+  "/variant/3d/main.js",
+  "/shared/storage.js",
+  "/shared/registry.js",
+  "/shared/html-shell.js",
+  "/shared/view-variant.js",
+  "/shared/i18n.js",
+  "/shared/ui-loading.js",
+  "/shared/memory-list.js",
+  "/shared/ui-sidepanel-runtime.js",
+  "/shared/storage-retry.js",
+  "/shared/app-frame.js",
+  "/shared/constants.js",
+  "/shared/api.js",
+  "/shared/state.js",
+  "/shared/loading-teardown.js",
+  "/shared/start-bridge.js",
+  "/shared/server-presence.js",
+  "/shared/synabun-mascot.js",
+  "/shared/desktop-bridge.js",
+  "/shared/synabun-ticker.js",
+  "/shared/synabun-mascot-assets.js"
+]
+</script>
 <style>
   /* ═══════════════════════════════════════════
      3D VARIANT — Memory map
@@ -268,10 +279,47 @@
     let sawOffline = false;
     let entryFailed = false;
     let reloadScheduled = false;
+    let retryTimer = null;
+    let appFailed = false;
     let lastStatus = '';
     function reportStatus(reason) {
       if (lastStatus !== reason) globalThis.synabunLoadingDiagnostics?.record('startup-status', { reason });
       lastStatus = reason;
+    }
+    // What failed, for the log: every module of the first frame is asked for once more, plainly, and the answer is
+    // recorded as counts and one of SynaBun's own file names (shared/loading-diagnostic-entry.js). On 2026-11-28 the
+    // owner's web app failed this graph load after load against a healthy server, and nothing said which request.
+    let probed = false;
+    async function probeEntry() {
+      if (probed) return;
+      probed = true;
+      try {
+        const asked = JSON.parse(document.getElementById('first-frame-modules').textContent)
+          .filter(href => typeof href === 'string' && /^\/[^/\\]/.test(href)).slice(0, 40);
+        const answers = await Promise.all(asked.map(async href => {
+          try {
+            const response = await fetch(href, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+            if (!response.ok) return { href, reason: 'status', status: response.status };
+            if (!/javascript/i.test(response.headers.get('Content-Type') || '')) return { href, reason: 'type', status: response.status };
+            await response.arrayBuffer(); // a body cut short is a failure too
+            return null;
+          } catch (error) {
+            return { href, reason: error?.name === 'TimeoutError' ? 'timeout' : 'network', status: 0 };
+          }
+        }));
+        const failed = answers.filter(Boolean);
+        const name = failed[0] ? failed[0].href.split('/').pop() : '';
+        const navigation = performance.getEntriesByType('navigation')[0];
+        record('import-probe', {
+          module: 'entry',
+          navigation: ['navigate', 'reload', 'back_forward', 'prerender'].includes(navigation?.type) ? navigation.type : 'unknown',
+          document: !Number.isFinite(navigation?.transferSize) ? 'unknown' : navigation.transferSize > 0 ? 'network' : 'cache',
+          worker: !('serviceWorker' in navigator) ? 'unsupported' : navigator.serviceWorker.controller ? 'controlled' : 'none',
+          asked: asked.length, failed: failed.length,
+          first: /^[a-z0-9][a-z0-9.-]{0,47}\.js$/.test(name) ? name : '',
+          reason: failed[0]?.reason || 'none', status: failed[0]?.status || 0,
+        });
+      } catch { /* Observation must not interrupt recovery. */ }
     }
     // A module graph that failed to load stays failed in this document, even if
     // the server has already recovered by the time the first probe runs.
@@ -279,14 +327,22 @@
       if (event.target?.getAttribute?.('src') === '/variant/3d/main.js') {
         entryFailed = true;
         globalThis.synabunLoadingDiagnostics?.record('import-failed', { module: 'entry' });
+        probeEntry();
+        // Nothing of this document's graph is still on its way: the server is asked now, not in twelve seconds.
+        if (!adopted && !settled && checkTimer !== null) {
+          clearTimeout(checkTimer);
+          checkTimer = setTimeout(checkStartup, 1500);
+        }
       }
     }, true);
-    // Both graphs share one retry across the failed reload chain. A completed boot
-    // releases it immediately. After five minutes a fresh load can also retry.
+    // Both graphs share one chain of automatic reloads. A completed boot ends it
+    // immediately. Five minutes after its last reload a fresh load starts another.
     addEventListener('synabun:boot-complete', () => {
+      clearTimeout(retryTimer);
+      retryTimer = null;
       try {
-        if (history.state?.startupRetried) {
-          const { startupRetried, ...state } = history.state;
+        if (history.state?.startupRetried || history.state?.startupRetries) {
+          const { startupRetried, startupRetries, ...state } = history.state;
           history.replaceState(state, '');
         }
       } catch {}
@@ -305,25 +361,49 @@
       }
       record('boot-cleanup', { adopted, removed, hidden, aborted });
     });
+    // A failed module graph against a healthy server is reloaded by itself, a few times and further apart each time,
+    // before the person is asked: on 2026-11-28 the owner's web app failed three loads in a row and loaded on the
+    // fourth, forty seconds after the first, and one automatic reload had left a "connection failed" screen over a
+    // server that was answering. RETRY_GAPS[n] is the least time since the chain's last reload before its reload
+    // n + 1. The chain is kept in the history state: `startupRetried` (when it last reloaded) and `startupRetries`
+    // (how often); a legacy boolean, a clock that went back or five quiet minutes start a new one.
+    const RETRY_GAPS = [0, 5000, 15000, 30000];
+    const RETRY_CHAIN_MS = 300000;
+    function retryChain(now) {
+      const last = history.state?.startupRetried;
+      if (!Number.isFinite(last) || now < last || now - last >= RETRY_CHAIN_MS) return { count: 0, last: 0 };
+      const count = history.state?.startupRetries;
+      return { count: Number.isInteger(count) && count > 0 ? count : 1, last };
+    }
     function retryHealthyStartup() {
-      if (reloadScheduled) return;
+      retryTimer = null;
+      // A shell that took the overlay while this waited is booting, unless it said its own module failed.
+      if (reloadScheduled || settled || (adopted && !appFailed)) return;
       try {
-        const last = history.state?.startupRetried;
         const now = Date.now();
-        if (!Number.isFinite(last) || now < last || now - last >= 300000) {
-          history.replaceState({ ...history.state, startupRetried: now }, '');
+        const { count, last } = retryChain(now);
+        if (count < RETRY_GAPS.length) {
+          const wait = last + RETRY_GAPS[count] - now;
+          if (wait > 0) {
+            // Too soon after the last reload: it says that it is still trying, and comes back. Retry stays in reach.
+            reportStatus('loading');
+            render('connecting', 'connectedLoading', true);
+            retryTimer = setTimeout(retryHealthyStartup, Math.min(wait, 1000));
+            return;
+          }
+          history.replaceState({ ...history.state, startupRetried: now, startupRetries: count + 1 }, '');
           if (entryFailed) globalThis.synabunLoadingDiagnostics?.record('import-retry', { module: 'entry' });
           globalThis.synabunLoadingDiagnostics?.record('reload-scheduled', { reason: 'startup' });
           reloadScheduled = true;
           location.reload();
           return;
         }
-      } catch { /* Manual retry is still available if the guard cannot be saved. */ }
+      } catch { /* Manual retry is still available if the chain cannot be saved. */ }
       entryFailed = true;
       reportStatus('manual-retry');
       render('connectionFailed', 'somethingWrong', true);
     }
-    addEventListener('synabun:startup-module-failed', retryHealthyStartup);
+    addEventListener('synabun:startup-module-failed', () => { appFailed = true; retryHealthyStartup(); });
     async function checkStartup() {
       checkTimer = null;
       if (adopted || settled) return;

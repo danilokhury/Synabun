@@ -51,6 +51,7 @@ import { createProfileFailureStore, namesFailedProfile, profileSwitchBarError, p
 import { scheduleReview, templateReview, sameDigest, scheduleMarked, templateMarked, clearScheduleMark, clearTemplateMark, markRecordsUnreviewed, REVIEW_CHANGED, UNREVIEWED_SOURCES } from './lib/automation-approval.js';
 import { AGENT_PROFILES_KEY, PROFILE_NOT_ALLOWED, normalizeAgentProfiles, agentProfileAllowed, withAgentProfile, profileNotAllowedError, pinUseRefusal, scheduleProfileAuthority, scheduleProfileRefusalText, describeProfile, profileKindLabel } from './lib/morelogin-agent-profiles.js';
 import { createTerminalTokenRegistry, TERMINAL_TOKEN_ENV, TERMINAL_TOKEN_HEADER, BRAIN_CREDENTIAL_HEADER, redactTerminalSecrets, logIdOf } from './lib/terminal-tokens.js';
+import { knownSecretCount } from './lib/terminal-token-redaction.js';
 import { decideFailedTabRecovery } from './lib/browser-wedge-retire.js';
 import { createSocialWritePacer, socialPaceAccountKey, socialPaceRequest, socialPacingBlock, SOCIAL_PACE_LIMITS, SOCIAL_WRITE_GAPS } from './lib/social-write-pacing.js';
 import { describeLocatorMatches, healLocatorByText, validNthMatch, captureTargetIdentity, matchesTargetIdentity } from './lib/browser-targets.js';
@@ -143,6 +144,7 @@ import { createRequire } from 'module';
 import { Readable } from 'stream';
 import { createConnection as netConnect } from 'net';
 import { DatabaseSync } from 'node:sqlite';
+import { StringDecoder } from 'node:string_decoder';
 import { WebSocketServer } from 'ws';
 import { Agent as UndiciAgent, fetch as undiciFetch } from 'undici';
 import os from 'node:os';
@@ -366,7 +368,7 @@ import {
   retireCodexChildProcess,
   shouldReleaseCodexWriter,
 } from './lib/codex-writer-lifecycle.js';
-import { hydrateCodexThreadHistory, revertCodexThreadHistory } from './lib/codex-thread-history.js';
+import { deferCodexInlineImage, hydrateCodexThreadHistory, readCodexThreadItem, revertCodexThreadHistory } from './lib/codex-thread-history.js';
 import {
   buildCodexConfigEdits,
   buildCodexMcpServerApprovalEdit,
@@ -468,6 +470,7 @@ import { checkRuntimeDependencies, fallbackInstallArgs, fallbackInstallEnv, find
 import { buildMcpServerSafelyAsync, mcpBuildNeeded, mcpDistWhole } from '../lib/mcp-build.js';
 import { STOP_MARKER_NAME, STOP_TOKEN_ENV, stopAnnouncement, writeStopMarker } from '../lib/server-exit.js';
 import { redactDeep, redactSecrets } from '../lib/log-redact.js';
+import { claudeGlobalConfigRefusal, updateClaudeGlobalConfig } from '../lib/claude-global-config.js';
 import { applyPackagedChildPath, durableEntry, mcpStdioCommand, npmGlobalBinFor, packagedNpmPrefix, packagedPathFolders, packagedRuntime } from '../lib/packaged-runtime.js';
 import { dataHomeId } from '../lib/desktop-app.js';
 import { pruneExternalTools } from '../lib/external-tools.js';
@@ -478,7 +481,7 @@ import { parseMemoryPage, pageEtagPart, describePage, isLastPage } from './lib/m
 import {
   getDb, closeDb, getDbPath, getEmbedding, getEmbeddingBatch, getEmbeddingDims, warmupEmbeddings,
   encodeVector, decodeVector, cosineSimilarity,
-  searchMemories as dbSearchMemories, getAllMemories, getMemoriesPage, getAllMemoriesWithVectors,
+  searchMemories as dbSearchMemories, getAllMemories, readAllMemories, readMemoriesPage, getAllMemoriesWithVectors,
   getMemoryById, getMemoryWithVector, updateMemoryPayload,
   softDeleteMemory, hardDeleteMemory, restoreMemory as dbRestoreMemory,
   getTrashedMemories, purgeTrash, countMemories, getMemoryStats,
@@ -491,7 +494,8 @@ import {
   getFbActionBudget, getFbEngagementTier, FB_ACTION_TYPES,
 } from './lib/db.js';
 import { drainSessionJobs, runSessionJob, setSessionJobStoreGate } from './lib/session-cache-worker.js';
-import { beginActivity, instrumentSqlite, markActivity, startLoopStallMonitor } from './lib/loop-stall.js';
+import { beginActivity, beginBlockingWork, instrumentSqlite, markActivity, sizedLabel, startLoopStallMonitor, timeBlockingWork } from './lib/loop-stall.js';
+import { createLineBuffer } from './lib/line-buffer.js';
 import { createHealthCount } from './lib/health-count.js';
 import { createRecallImpact } from './lib/recall-impact.js';
 import { installMemoryStoreGate, isMemoryStoreRefusal, noteMemoryStoreRefusal } from './lib/memory-store-gate.js';
@@ -500,7 +504,9 @@ import { installMemoryStoreGate, isMemoryStoreRefusal, noteMemoryStoreRefusal } 
 const memoryStoreGate = installMemoryStoreGate();
 setSessionJobStoreGate(() => (memoryStoreGate.open() ? null : memoryStoreGate.forJobs()));
 
-startLoopStallMonitor();
+// A stall of 3 s or more also says how many secrets the scrubbers look for: their cost once grew with that number
+// (lib/terminal-token-redaction.js), and a count that only grows is a leak worth seeing in the same line.
+startLoopStallMonitor({ detail: () => `known secrets ${knownSecretCount()}` });
 // A stall line names the slowest synchronous SQLite statement it held (off: SYNABUN_LOOP_STALL_SQL=off).
 instrumentSqlite();
 import {
@@ -1141,10 +1147,20 @@ app.get(['/', '/index.html', '/index2d.html'], (req, res, next) => {
   if (target !== req.originalUrl) return res.redirect(target);
   next();
 });
+// Scripts and styles are kept by the browser and asked about on every load (`no-cache` + a validator). A page is
+// never kept (`no-store`, and always answered whole, never 304: a 304 would keep the browser's copy). A kept page is
+// what a browser shows for a history-style load while the server is away: on 2026-11-28 the owner's Safari web app
+// reopened a copy of index.html from before a fix, ran it without its server, and the module loads that failed there
+// stayed failed in WebKit's memory for the pages loaded after it. Without a copy that load reaches the service
+// worker's offline page, which has the Start Server button.
 app.use(express.static(join(__dirname, 'public'), {
   etag: true,
   lastModified: true,
-  setHeaders: (res) => res.setHeader('Cache-Control', 'no-cache'),
+  setHeaders: (res, path) => {
+    if (!/\.html?$/i.test(path)) { res.setHeader('Cache-Control', 'no-cache'); return; }
+    res.setHeader('Cache-Control', 'no-store');
+    if (res.req) { delete res.req.headers['if-none-match']; delete res.req.headers['if-modified-since']; }
+  },
 }));
 
 // --- Helpers ---
@@ -1527,10 +1543,10 @@ app.get('/api/memories', async (req, res) => {
     // so before a row is read (lib/memory-list-stamp.js). 32 MB were read, built and serialised on every
     // load only to find out, from the finished body, that nothing had changed.
     let listVersion = null;
+    let listStamp = null;
     if (!includeLinks) {
       const ocBridgeNow = loadBridgeConfig('openclaw');
       if (_openclawNodes !== _openclawNodesSeen) { _openclawNodesSeen = _openclawNodes; _openclawNodesRev += 1; }
-      let listStamp = null;
       try { listStamp = memoryListStamp(getDb()); } catch { /* no stamp: the full answer, as before */ }
       const listParts = [
         listStamp, slim ? 'graph' : 'full', SLIM_CONTENT_CHARS,
@@ -1548,9 +1564,11 @@ app.get('/api/memories', async (req, res) => {
 
     const cachedLinks = includeLinks ? getValidLinkCache() : null;
     const needVectors = includeLinks && !cachedLinks;
-    // A page reads its own rows only (and how many there are); the whole list reads them all.
-    const pageRead = page ? getMemoriesPage(page) : null;
-    const allPoints = pageRead ? pageRead.rows : (needVectors ? getAllMemoriesWithVectors() : getAllMemories());
+    // A page reads its own rows only (and how many there are); the whole list reads them all. Both are read off this
+    // thread (lib/memory-list-read.js): on a busy store one page held it for seconds, right when the page that asked
+    // also wants its modules. Only the vectors for a link computation are still read here.
+    const pageRead = page ? await readMemoriesPage(page, { stamp: listStamp }) : null;
+    const allPoints = pageRead ? pageRead.rows : (needVectors ? getAllMemoriesWithVectors() : await readAllMemories({ stamp: listStamp }));
 
     // Build nodes
     const nodes = allPoints.map(p => ({
@@ -4699,6 +4717,10 @@ function codexAccountInUse(accountId, { except = null } = {}) {
   return '';
 }
 
+// How a thread's history is read for a page (lib/codex-thread-history.js hydrateCodexThreadHistory): generated
+// images' inline data is left out of each item as its page arrives, and fetched when the item is opened.
+const CODEX_HISTORY_FOR_PAGE = Object.freeze({ transformItem: deferCodexInlineImage });
+
 function handleCodexSkinWebSocket(ws) {
   // In API-key mode with a key SynaBun holds, the app-server starts with an ephemeral
   // credential store and this key is its first request over stdin (lib/codex-accounts.js).
@@ -4723,7 +4745,10 @@ CRITICAL — When you need clarification during planning:
 6. The sidepanel will ask the user whether to Edit plan, Compact context, or Continue with implementation.`,
   ];
   let child = null;
-  let childStdoutBuf = '';
+  // The app-server's stdout, cut into lines in time linear in what arrives (lib/line-buffer.js).
+  const childStdoutLines = createLineBuffer({
+    onOverflow: (chars) => console.warn(`[codex-skin] Dropped an app-server line of over ${Math.round(chars / 1048576)} MB (longer than a string can be)`),
+  });
   let initialized = false;
   let bootPromise = null;
   let nextRequestId = 1;
@@ -4960,7 +4985,7 @@ CRITICAL — When you need clarification during planning:
         try { clearTimeout(entry.timer); entry.reject(new Error('Codex account sign-in changed')); } catch {}
       }
       pending.clear();
-      childStdoutBuf = '';
+      childStdoutLines.clear();
       unregisterCodexToolsRuntime();
       child = null;
       childCredential = null;
@@ -5668,11 +5693,26 @@ CRITICAL — When you need clarification during planning:
     const readResult = await request('thread/read', getDefaultReadParams(threadId), 15000);
     const thread = extractCodexThread(readResult);
     if (!thread) return null;
-    const history = await hydrateCodexThreadHistory(request, thread.id || threadId);
+    // Read in pages sized by what they weigh, and a generated image's inline data is left out as each page arrives
+    // (lib/codex-thread-history.js): the page asks for it when its item is opened (thread_item_payload). A thread of
+    // generated images used to come back as one reply of 171 MB, parsed, redacted and sent on in one go.
+    const history = await hydrateCodexThreadHistory(request, thread.id || threadId, CODEX_HISTORY_FOR_PAGE);
     if (history.source === 'turns-full-fallback') {
       console.log(`[codex-history] thread/items/list unavailable; restored full turns thread=${thread.id || threadId}`);
     }
     return { ...thread, turns: history.turns };
+  }
+
+  // One item of the thread this tab shows, whole: the data a history left out of it (a generated image).
+  async function readThreadItemPayload(msg) {
+    const threadId = String(msg.threadId || '');
+    const shown = [displayedThreadId, activeThreadId].filter(Boolean).map(String);
+    if (!threadId || !shown.includes(threadId)) throw new Error('This item belongs to another thread.');
+    if (typeof msg.turnId !== 'string' || !msg.turnId || typeof msg.itemId !== 'string' || !msg.itemId) throw new Error('A turn and an item are required.');
+    await ensureInitialized();
+    const item = await readCodexThreadItem(request, threadId, msg.turnId, msg.itemId);
+    if (!item) throw new Error('Codex no longer has this item.');
+    return sanitizeCodexHistoryItem(item);
   }
 
   function tryParseJson(value) {
@@ -6069,12 +6109,20 @@ CRITICAL — When you need clarification during planning:
     if (!codexTerminalToken) delete env[TERMINAL_TOKEN_ENV];
     delete env.FORCE_COLOR;
     delete env.CLICOLOR_FORCE;
-    const proc = spawn(shellCommand(codexBin, useShell, { isFile: existsSync }), args, {
-      cwd: PACKAGE_ROOT,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: useShell,
-    });
+    let proc;
+    try {
+      proc = spawn(shellCommand(codexBin, useShell, { isFile: existsSync }), args, {
+        cwd: PACKAGE_ROOT,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        shell: useShell,
+      });
+    } catch (error) {
+      // No process, so no 'close' that would end its proof: the token minted for it above is revoked here (the
+      // scrubbers forget it), or every failed start would leave one known secret behind for as long as the server runs.
+      _terminalTokens.revoke(codexMcpRuntimeId);
+      throw error;
+    }
     child = proc;
     childApiKeyLogin = launch.apiKey || null;
     childUsesHeldKey = !!launch.apiKey;
@@ -6086,197 +6134,201 @@ CRITICAL — When you need clarification during planning:
     registerCodexToolsRuntime();
     console.log(`[codex-skin] Spawned app-server pid ${proc.pid || '?'} account=${activeAccountId} mode=${launch.mode || 'none'} windowsSandbox=${launch.windowsSandbox} runtime=${codexMcpRuntimeId} CODEX_HOME=${activeCodexHome}`);
     proc.stdout.setEncoding('utf-8');
-    proc.stdout.on('data', (chunk) => {
-      if (child !== proc) return; // stale process from a previous account
-      childStdoutBuf += chunk;
-      const lines = childStdoutBuf.split('\n');
-      childStdoutBuf = lines.pop() || '';
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        let msg;
-        try {
-          msg = redactProviderSecrets(JSON.parse(line));
-        } catch (err) {
-          console.warn('[codex-skin] Invalid JSON from app-server');
-          continue;
+    // One line of the app-server's stdout: a JSON-RPC reply, request or notification. Parsed, redacted and handed
+    // on here, on the server's own thread: timed by name where it is called (below), so a stall names it.
+    const handleStdoutLine = (line) => {
+      let msg;
+      try {
+        msg = redactProviderSecrets(JSON.parse(line));
+      } catch (err) {
+        console.warn('[codex-skin] Invalid JSON from app-server');
+        return;
+      }
+
+      if (msg.id !== undefined && !msg.method) {
+        const entry = clearPendingRequest(msg.id);
+        if (!entry) return;
+        if (msg.error) {
+          const err = new Error(msg.error.message || `Codex request ${msg.id} failed`);
+          err.code = msg.error.code;
+          err.data = msg.error.data;
+          const unsupported = isCodexUnsupportedMethod(err);
+          const capabilityChanged = codexCapabilities.observe(entry.method, err);
+          if (capabilityChanged && unsupported) {
+            sendToClient({ type: 'capabilities', ...codexCapabilitySnapshot() });
+          }
+          entry.reject(err);
+        } else {
+          codexCapabilities.observe(entry.method);
+          entry.resolve(msg.result);
         }
+        return;
+      }
 
-        if (msg.id !== undefined && !msg.method) {
-          const entry = clearPendingRequest(msg.id);
-          if (!entry) continue;
-          if (msg.error) {
-            const err = new Error(msg.error.message || `Codex request ${msg.id} failed`);
-            err.code = msg.error.code;
-            err.data = msg.error.data;
-            const unsupported = isCodexUnsupportedMethod(err);
-            const capabilityChanged = codexCapabilities.observe(entry.method, err);
-            if (capabilityChanged && unsupported) {
-              sendToClient({ type: 'capabilities', ...codexCapabilitySnapshot() });
-            }
-            entry.reject(err);
-          } else {
-            codexCapabilities.observe(entry.method);
-            entry.resolve(msg.result);
-          }
-          continue;
-        }
-
-        if (msg.id !== undefined && msg.method) {
-          const requestId = msg.id;
-          const automatic = automaticCodexServerReply(msg.method, msg.params, Date.now(), { userVerification: supportsUserVerification && codexRole !== 'assistant' && ws.readyState === 1 });
-          if (automatic) {
-            try { writeRpc({ jsonrpc: '2.0', id: requestId, ...automatic }); } catch {}
-            if (automatic.error) sendToClient({
-              type: 'server_request', requestId, method: msg.method, params: codexVerificationCardParams(msg.params || {}), resolved: true,
-              threadId: msg.params?.threadId || activeThreadId || null,
-              turnId: msg.params?.turnId || activeTurnId || null,
-            });
-            continue;
-          }
-
-          // Auto-accept MCP tool approvals under this turn's mode, independently
-          // of Claude's settings. Native Codex can omit tool_name altogether.
-          // Assistant requests always reach the brain: it applies the current
-          // mode and the plan/read-only policy before answering automatically.
-          if (msg.method === 'mcpServer/elicitation/request'
-            && codexRole !== 'assistant'
-            && shouldAutoAcceptCodexMcpToolApproval(msg.params, { autoAccept: activeTurnAutoAccept })
-            && serverRequestThreadIsOwned(msg.params?.threadId || activeThreadId)) {
-            try { writeRpc({ jsonrpc: '2.0', id: requestId, result: { action: 'accept', content: {}, _meta: {} } }); } catch {}
-            continue;
-          }
-
-          const requestParams = msg.params || {};
-          const requestInfo = {
-            // The JSON-RPC id exactly as the app-server sent it (a number): the
-            // reply must carry the same value, and clients may echo it as a string.
-            rpcId: requestId,
-            method: msg.method,
-            params: codexVerificationCardParams(requestParams),
-            threadId: requestParams.threadId || activeThreadId || null,
-            turnId: requestParams.turnId || activeTurnId || null,
-            toolCallId: requestParams.toolCallId || requestParams.callId || requestParams.itemId || null,
-          };
-          if (!serverRequestThreadIsOwned(requestInfo.threadId)) {
-            recordCodexIsolationDecision('foreign_server_request');
-            try {
-              writeRpc({
-                jsonrpc: '2.0',
-                id: requestId,
-                error: { code: -32001, message: 'Request does not belong to this Codex sidepanel thread.' },
-              });
-            } catch {}
-            continue;
-          }
-          const correlation = requestCorrelation(requestId, requestInfo);
-          const registered = runCodexJournalOperation('register', correlation, () => (
-            codexRequestJournal.register(correlation, { method: msg.method })
-          ));
-          if (!registered.ok) {
-            const code = registered.error.code;
-            const message = code === 'ENOSPC'
-              ? 'SynaBun cannot persist this Codex request because the disk is full. Free disk space and retry.'
-              : 'SynaBun cannot persist this Codex request. Resolve the storage error and retry.';
-            sendRpcError(requestId, message, -32070, {
-              code,
-              retryable: true,
-            });
-            continue;
-          }
-          if (requestParams.mode === 'openai/userVerification') requestInfo.verification = new CodexVerificationOperation();
-          pendingServerRequests.set(String(requestId), requestInfo);
-          logRequestLifecycle('render', correlation, {
-            method: msg.method,
+      if (msg.id !== undefined && msg.method) {
+        const requestId = msg.id;
+        const automatic = automaticCodexServerReply(msg.method, msg.params, Date.now(), { userVerification: supportsUserVerification && codexRole !== 'assistant' && ws.readyState === 1 });
+        if (automatic) {
+          try { writeRpc({ jsonrpc: '2.0', id: requestId, ...automatic }); } catch {}
+          if (automatic.error) sendToClient({
+            type: 'server_request', requestId, method: msg.method, params: codexVerificationCardParams(msg.params || {}), resolved: true,
+            threadId: msg.params?.threadId || activeThreadId || null,
+            turnId: msg.params?.turnId || activeTurnId || null,
           });
-          sendToClient({
-            type: 'server_request',
-            requestId,
-            method: msg.method,
-            params: codexVerificationCardParams(requestParams),
-            threadId: requestParams.threadId || activeThreadId || null,
-            turnId: requestParams.turnId || activeTurnId || null,
-          });
-          continue;
+          return;
         }
 
-        if (msg.method) {
-          const method = msg.method;
-          const params = msg.params || {};
-          if (method === 'account/rateLimits/updated') _assistantAccountUsage?.note('codex', activeAccountId, params);
-          if (method === 'account/login/completed') void panelAuth.complete(params);
-          if (method === 'account/updated' && params.authMode === null && !panelAuth.active()) panelAuth.reset();
-          const scopedThreadId = notificationThreadId(method, params);
-          const scopedTurnId = notificationTurnId(method, params);
-          const expectedThreadId = displayedThreadId;
-          const expectedTurnId = activeTurnId;
-          rememberCodexNotificationOwnership(params, scopedThreadId, scopedTurnId);
-          const rejectionReason = codexNotificationRejectionReason(
-            method,
-            scopedThreadId,
-            scopedTurnId,
-            expectedThreadId,
-            expectedTurnId,
-          );
-          if (method === 'thread/started' && params.thread?.id) {
-            rememberThreadSubscription(params.thread);
-          } else if (method === 'turn/started' && params.turn?.id
-            && (!scopedThreadId || !activeThreadId || scopedThreadId === String(activeThreadId))) {
-            activeTurnId = params.turn.id;
-          } else if (method === 'turn/completed'
-            && (!scopedThreadId || !activeThreadId || scopedThreadId === String(activeThreadId))
-            && (!activeTurnId || !scopedTurnId || scopedTurnId === String(activeTurnId))) {
-            finishPendingServerRequests(params.turn?.error ? 'turn_canceled' : 'dismissed', params.turn?.error?.message || '');
+        // Auto-accept MCP tool approvals under this turn's mode, independently
+        // of Claude's settings. Native Codex can omit tool_name altogether.
+        // Assistant requests always reach the brain: it applies the current
+        // mode and the plan/read-only policy before answering automatically.
+        if (msg.method === 'mcpServer/elicitation/request'
+          && codexRole !== 'assistant'
+          && shouldAutoAcceptCodexMcpToolApproval(msg.params, { autoAccept: activeTurnAutoAccept })
+          && serverRequestThreadIsOwned(msg.params?.threadId || activeThreadId)) {
+          try { writeRpc({ jsonrpc: '2.0', id: requestId, result: { action: 'accept', content: {}, _meta: {} } }); } catch {}
+          return;
+        }
+
+        const requestParams = msg.params || {};
+        const requestInfo = {
+          // The JSON-RPC id exactly as the app-server sent it (a number): the
+          // reply must carry the same value, and clients may echo it as a string.
+          rpcId: requestId,
+          method: msg.method,
+          params: codexVerificationCardParams(requestParams),
+          threadId: requestParams.threadId || activeThreadId || null,
+          turnId: requestParams.turnId || activeTurnId || null,
+          toolCallId: requestParams.toolCallId || requestParams.callId || requestParams.itemId || null,
+        };
+        if (!serverRequestThreadIsOwned(requestInfo.threadId)) {
+          recordCodexIsolationDecision('foreign_server_request');
+          try {
+            writeRpc({
+              jsonrpc: '2.0',
+              id: requestId,
+              error: { code: -32001, message: 'Request does not belong to this Codex sidepanel thread.' },
+            });
+          } catch {}
+          return;
+        }
+        const correlation = requestCorrelation(requestId, requestInfo);
+        const registered = runCodexJournalOperation('register', correlation, () => (
+          codexRequestJournal.register(correlation, { method: msg.method })
+        ));
+        if (!registered.ok) {
+          const code = registered.error.code;
+          const message = code === 'ENOSPC'
+            ? 'SynaBun cannot persist this Codex request because the disk is full. Free disk space and retry.'
+            : 'SynaBun cannot persist this Codex request. Resolve the storage error and retry.';
+          sendRpcError(requestId, message, -32070, {
+            code,
+            retryable: true,
+          });
+          return;
+        }
+        if (requestParams.mode === 'openai/userVerification') requestInfo.verification = new CodexVerificationOperation();
+        pendingServerRequests.set(String(requestId), requestInfo);
+        logRequestLifecycle('render', correlation, {
+          method: msg.method,
+        });
+        sendToClient({
+          type: 'server_request',
+          requestId,
+          method: msg.method,
+          params: codexVerificationCardParams(requestParams),
+          threadId: requestParams.threadId || activeThreadId || null,
+          turnId: requestParams.turnId || activeTurnId || null,
+        });
+        return;
+      }
+
+      if (msg.method) {
+        const method = msg.method;
+        const params = msg.params || {};
+        if (method === 'account/rateLimits/updated') _assistantAccountUsage?.note('codex', activeAccountId, params);
+        if (method === 'account/login/completed') void panelAuth.complete(params);
+        if (method === 'account/updated' && params.authMode === null && !panelAuth.active()) panelAuth.reset();
+        const scopedThreadId = notificationThreadId(method, params);
+        const scopedTurnId = notificationTurnId(method, params);
+        const expectedThreadId = displayedThreadId;
+        const expectedTurnId = activeTurnId;
+        rememberCodexNotificationOwnership(params, scopedThreadId, scopedTurnId);
+        const rejectionReason = codexNotificationRejectionReason(
+          method,
+          scopedThreadId,
+          scopedTurnId,
+          expectedThreadId,
+          expectedTurnId,
+        );
+        if (method === 'thread/started' && params.thread?.id) {
+          rememberThreadSubscription(params.thread);
+        } else if (method === 'turn/started' && params.turn?.id
+          && (!scopedThreadId || !activeThreadId || scopedThreadId === String(activeThreadId))) {
+          activeTurnId = params.turn.id;
+        } else if (method === 'turn/completed'
+          && (!scopedThreadId || !activeThreadId || scopedThreadId === String(activeThreadId))
+          && (!activeTurnId || !scopedTurnId || scopedTurnId === String(activeTurnId))) {
+          finishPendingServerRequests(params.turn?.error ? 'turn_canceled' : 'dismissed', params.turn?.error?.message || '');
+          activeTurnId = null;
+          activeTurnAutoAccept = false;
+          lastTurnLocalImages = [];
+        } else if (method === 'thread/closed' && params.threadId) {
+          const closedThreadId = String(params.threadId);
+          subscribedThreadIds.delete(closedThreadId);
+          threadOwnerRoots.delete(closedThreadId);
+          if (closedThreadId === String(activeThreadId || '')) {
+            activeThreadId = null;
+            appBoundary.invalidate();
             activeTurnId = null;
             activeTurnAutoAccept = false;
-            lastTurnLocalImages = [];
-          } else if (method === 'thread/closed' && params.threadId) {
-            const closedThreadId = String(params.threadId);
-            subscribedThreadIds.delete(closedThreadId);
-            threadOwnerRoots.delete(closedThreadId);
-            if (closedThreadId === String(activeThreadId || '')) {
-              activeThreadId = null;
-              appBoundary.invalidate();
-              activeTurnId = null;
-              activeTurnAutoAccept = false;
-              activeThreadRuntimeFingerprint = null;
-            }
-            if (closedThreadId === String(displayedThreadId || '')) displayedThreadId = null;
+            activeThreadRuntimeFingerprint = null;
           }
-          if (method === 'serverRequest/resolved' && params.requestId != null) {
-            const resolvedRequest = pendingServerRequests.get(String(params.requestId));
-            if (resolvedRequest?.verification) {
-              params.status = 'cancelled';
-              const settled = resolvedRequest.verification.finish('cancel');
-              if (settled?.cancelId != null) void request('userVerification/cancel', { requestId: settled.cancelId }, 10000).catch(() => {});
-            }
-            if (resolvedRequest) {
-              const correlation = requestCorrelation(params.requestId, resolvedRequest);
-              runCodexJournalOperation('finish', correlation, () => (
-                codexRequestJournal.finish(
-                  correlation,
-                  'dismissed',
-                  'Resolved without a submitted sidepanel answer',
-                )
-              ));
-            }
-            pendingServerRequests.delete(String(params.requestId));
-          }
-          const sanitizedParams = sanitizeCodexNotifyParams(method, params);
-          if (method === 'configWarning') {
-            console.warn('[codex-config] app-server warning:', JSON.stringify(sanitizedParams));
-          }
-          recordCodexIsolationDecision(rejectionReason);
-          if (!rejectionReason) {
-            sendToClient({
-              type: 'notify',
-              method,
-              params: sanitizedParams,
-              threadId: scopedThreadId,
-              turnId: scopedTurnId,
-            });
-          }
+          if (closedThreadId === String(displayedThreadId || '')) displayedThreadId = null;
         }
+        if (method === 'serverRequest/resolved' && params.requestId != null) {
+          const resolvedRequest = pendingServerRequests.get(String(params.requestId));
+          if (resolvedRequest?.verification) {
+            params.status = 'cancelled';
+            const settled = resolvedRequest.verification.finish('cancel');
+            if (settled?.cancelId != null) void request('userVerification/cancel', { requestId: settled.cancelId }, 10000).catch(() => {});
+          }
+          if (resolvedRequest) {
+            const correlation = requestCorrelation(params.requestId, resolvedRequest);
+            runCodexJournalOperation('finish', correlation, () => (
+              codexRequestJournal.finish(
+                correlation,
+                'dismissed',
+                'Resolved without a submitted sidepanel answer',
+              )
+            ));
+          }
+          pendingServerRequests.delete(String(params.requestId));
+        }
+        const sanitizedParams = sanitizeCodexNotifyParams(method, params);
+        if (method === 'configWarning') {
+          console.warn('[codex-config] app-server warning:', JSON.stringify(sanitizedParams));
+        }
+        recordCodexIsolationDecision(rejectionReason);
+        if (!rejectionReason) {
+          sendToClient({
+            type: 'notify',
+            method,
+            params: sanitizedParams,
+            threadId: scopedThreadId,
+            turnId: scopedTurnId,
+          });
+        }
+      }
+    };
+    proc.stdout.on('data', (chunk) => {
+      if (child !== proc) return; // stale process from a previous account
+      // Each chunk is searched once and a long line joined once (lib/line-buffer.js): a reply of one 171 MB line
+      // used to be copied and searched again from its start for every 64 KiB of it.
+      for (const rawLine of childStdoutLines.push(chunk)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        timeBlockingWork(sizedLabel('codex:stdout-line', line.length), () => handleStdoutLine(line));
       }
     });
     // A write that reaches an app-server as it exits fails on the pipe (EPIPE)
@@ -6312,10 +6364,8 @@ CRITICAL — When you need clarification during planning:
       activeTurnId = null;
       activeTurnAutoAccept = false;
       activeThreadRuntimeFingerprint = null;
-      if (childStdoutBuf.trim()) {
-        console.log('[codex-skin] trailing stdout:', childStdoutBuf.trim().slice(0, 200));
-      }
-      childStdoutBuf = '';
+      const trailingStdout = childStdoutLines.end().trim();
+      if (trailingStdout) console.log('[codex-skin] trailing stdout:', trailingStdout.slice(0, 200));
       for (const [id, entry] of pending.entries()) {
         clearTimeout(entry.timer);
         entry.reject(new Error(`Codex app-server exited before responding to request ${id}`));
@@ -6426,7 +6476,7 @@ CRITICAL — When you need clarification during planning:
       try { clearTimeout(entry.timer); entry.reject(new Error(reason)); } catch {}
     }
     pending.clear();
-    childStdoutBuf = '';
+    childStdoutLines.clear();
     unregisterCodexToolsRuntime();
     child = null;
     if (old) {
@@ -6478,7 +6528,7 @@ CRITICAL — When you need clarification during planning:
     }
     pending.clear();
     pendingServerRequests.clear();
-    childStdoutBuf = ''; // drop any partial line from the outgoing process
+    childStdoutLines.clear(); // drop any partial line from the outgoing process
     unregisterCodexToolsRuntime();
     child = null; // detach so old.on('close') sees child !== old and bails
     if (old) {
@@ -7204,6 +7254,15 @@ CRITICAL — When you need clarification during planning:
         withWriterOperation: withCodexWriterOperation,
         beforeRequest: beforeCodexCompatRequest, afterRequest: afterCodexCompatRequest,
       })) return;
+      if (msg.type === 'thread_item_payload') {
+        try {
+          const item = await readThreadItemPayload(msg);
+          sendToClient({ type: 'thread_item_payload', requestId: msg.requestId || null, threadId: String(msg.threadId), turnId: msg.turnId, itemId: msg.itemId, item });
+        } catch (err) {
+          sendToClient({ type: 'error', requestId: msg.requestId || null, ...classifyCodexRpcError(err), message: `Could not load this item's data. ${err.message}` });
+        }
+        return;
+      }
       if (msg.type === 'thread_list') {
         try {
           const result = await listThreads({
@@ -7725,7 +7784,7 @@ CRITICAL — When you need clarification during planning:
           let result;
           try {
             result = await withCodexWriterOperation('thread_revert', () => revertCodexThreadHistory(request, threadId, {
-              numTurns: msg.numTurns ?? 1, beforeTurnId: msg.beforeTurnId,
+              numTurns: msg.numTurns ?? 1, beforeTurnId: msg.beforeTurnId, history: CODEX_HISTORY_FOR_PAGE,
             }));
           } finally { appBoundary.invalidate(); }
           sendToClient({ type: 'thread_rolled_back', requestId: msg.requestId || null, thread: sanitizeCodexThreadForClient(result?.thread || result || null) });
@@ -8283,7 +8342,7 @@ async function queryCodexAppServerModels(codexHome = CODEX_DEFAULT_HOME, launch 
       shell: useShell,
     });
     let nextId = 1;
-    let stdoutBuf = '';
+    const stdoutLines = createLineBuffer();
     let stderrBuf = '';
     const pending = new Map();
     const cleanup = () => {
@@ -8331,10 +8390,7 @@ async function queryCodexAppServerModels(codexHome = CODEX_DEFAULT_HOME, launch 
       }
     });
     child.stdout.on('data', (chunk) => {
-      stdoutBuf += chunk;
-      const lines = stdoutBuf.split('\n');
-      stdoutBuf = lines.pop() || '';
-      for (const rawLine of lines) {
+      for (const rawLine of stdoutLines.push(chunk)) {
         const line = rawLine.trim();
         if (!line) continue;
         let msg;
@@ -8713,7 +8769,8 @@ function broadcastToOpencodeV2Clients(data, { nativeRunId = null } = {}) {
     : data;
   // An OpenCode panel's, brain's or run's output never carries a SynaBun run secret an agent printed (its serve's
   // environment holds the panel's token or the brain's credential): lib/terminal-token-redaction.js.
-  const payload = JSON.stringify(redactTerminalSecrets(wireData));
+  // The scrub and the serialisation of one event, on the server's own thread: timed by name, so a stall names it.
+  const payload = timeBlockingWork('opencode:event', () => JSON.stringify(redactTerminalSecrets(wireData)));
   for (const ws of _ocpV2WsClients) {
     if (nativeRun && !opencodeV2ClientOwnsRun(ws, nativeRun)) continue;
     if (ws.readyState === 1) {
@@ -18126,16 +18183,17 @@ function spawnAgentProcess(agent, prompt, extraEnv = {}) {
 
     agent.process = child;
     agent._lineBuffer = '';
+    // The CLI's stdout cut into lines in time linear in what arrives (lib/line-buffer.js); bytes cut in the middle
+    // of a character are completed by the decoder.
+    const stdoutLines = createLineBuffer();
+    const stdoutDecoder = new StringDecoder('utf8');
     let stderrBuf = '';
     let stderrLineBuffer = '';
 
     child.stdout.on('data', (chunk) => {
-      agent._lineBuffer += chunk.toString();
-      const lines = agent._lineBuffer.split('\n');
-      agent._lineBuffer = lines.pop();
-
-      for (const line of lines) {
+      for (const line of stdoutLines.push(typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk))) {
         if (!line.trim()) continue;
+        const endLineWork = beginBlockingWork(sizedLabel('agent:stdout-line', line.length));
         try {
           const event = redactMcpValues(JSON.parse(line), mcpValues);
           agent.output.push(event);
@@ -18156,7 +18214,7 @@ function spawnAgentProcess(agent, prompt, extraEnv = {}) {
             if (event.total_cost_usd != null) agent.costUsd = event.total_cost_usd;
           }
           broadcastSync({ type: 'agent:output', agentId: agent.id, event });
-        } catch { /* partial JSON */ }
+        } catch { /* partial JSON */ } finally { endLineWork(); }
       }
     });
 
@@ -18182,9 +18240,10 @@ function spawnAgentProcess(agent, prompt, extraEnv = {}) {
     });
 
     child.on('close', (code) => {
-      if (agent._lineBuffer.trim()) {
+      const lastLine = stdoutLines.push(stdoutDecoder.end()).join('\n') + stdoutLines.end();
+      if (lastLine.trim()) {
         try {
-          const event = redactMcpValues(JSON.parse(agent._lineBuffer), mcpValues);
+          const event = redactMcpValues(JSON.parse(lastLine), mcpValues);
           agent.output.push(event);
           if (event.type === 'result') {
             if (event.cost_usd != null) agent.costUsd = (agent.costUsd || 0) + event.cost_usd;
@@ -21454,16 +21513,15 @@ function writeAntigravityMcpConfig(data) {
 function _writeMoreLoginMcpToAgents(entry) {
   const targets = [];
   const home = getHomePath();
-  try { // Claude Code (~/.claude.json)
+  try { // Claude Code (~/.claude.json, its own file: only through lib/claude-global-config.js)
     const p = join(home, '.claude.json');
     if (existsSync(p)) {
-      const data = JSON.parse(readFileSync(p, 'utf8') || '{}');
-      if (!data.mcpServers) data.mcpServers = {};
-      data.mcpServers[MORELOGIN_MCP_KEY] = entry.url
+      const moreLoginEntry = entry.url
         ? { type: entry.type || 'http', url: entry.url }
         : { command: entry.command, args: entry.args || [], ...(entry.env ? { env: entry.env } : {}) };
-      writeFileSync(p, JSON.stringify(data, null, 2), 'utf8');
-      targets.push('Claude Code');
+      const written = updateClaudeGlobalConfig(p, (data) => ({ ...data, mcpServers: { ...(data.mcpServers && typeof data.mcpServers === 'object' ? data.mcpServers : {}), [MORELOGIN_MCP_KEY]: moreLoginEntry } }));
+      if (written.ok) targets.push('Claude Code');
+      else console.warn('[morelogin] Claude register skipped:', claudeGlobalConfigRefusal(written.reason));
     }
   } catch (e) { console.warn('[morelogin] Claude register failed:', e.message); }
   try { // Antigravity (~/.gemini/config/mcp_config.json, the CLI's and the app's): only where Antigravity has run
@@ -21504,12 +21562,16 @@ function _removeMoreLoginMcpFromAgents() {
   try {
     const p = join(home, '.claude.json');
     if (existsSync(p)) {
-      const data = JSON.parse(readFileSync(p, 'utf8') || '{}');
-      if (data.mcpServers && data.mcpServers[MORELOGIN_MCP_KEY]) {
-        delete data.mcpServers[MORELOGIN_MCP_KEY];
-        writeFileSync(p, JSON.stringify(data, null, 2), 'utf8');
-        targets.push('Claude Code');
-      }
+      let had = false;
+      const written = updateClaudeGlobalConfig(p, (data) => {
+        if (!data.mcpServers || typeof data.mcpServers !== 'object' || !data.mcpServers[MORELOGIN_MCP_KEY]) return null;
+        had = true;
+        const mcpServers = { ...data.mcpServers };
+        delete mcpServers[MORELOGIN_MCP_KEY];
+        return { ...data, mcpServers };
+      });
+      if (written.ok && had) targets.push('Claude Code');
+      else if (!written.ok) console.warn('[morelogin] Claude unregister skipped:', claudeGlobalConfigRefusal(written.reason));
     }
   } catch {}
   try {
@@ -24659,10 +24721,10 @@ app.post('/api/claude-code/mcp', (req, res) => {
     const claudeJsonPath = join(home, '.claude.json');
     const mcpUrl = `http://localhost:${PORT}/mcp`;
 
-    let data = {};
-    try { data = JSON.parse(readFileSync(claudeJsonPath, 'utf-8')); } catch {}
-    data = mergeClaudeMcpConfig(data, mcpUrl);
-    writeFileSync(claudeJsonPath, JSON.stringify(data, null, 2), 'utf-8');
+    // Claude Code's own file (the sign-in's record, the flag that says where its login lives): a file it cannot read
+    // as JSON is never replaced (lib/claude-global-config.js).
+    const written = updateClaudeGlobalConfig(claudeJsonPath, (data) => mergeClaudeMcpConfig(data, mcpUrl), { create: true });
+    if (!written.ok) return res.status(409).json({ ok: false, code: 'CLAUDE_CONFIG_UNSAFE', reason: written.reason, error: claudeGlobalConfigRefusal(written.reason) });
 
     // Force-allow the 7 SynaBun memory tools so CLI/PTY sessions skip per-call
     // permission prompts. Writes to ~/.claude/settings.json if present, otherwise
@@ -24683,12 +24745,15 @@ app.delete('/api/claude-code/mcp', (req, res) => {
     const home = process.env.USERPROFILE || process.env.HOME || '';
     const claudeJsonPath = join(home, '.claude.json');
     if (!existsSync(claudeJsonPath)) return res.json({ ok: true, rules: syncRulesWithMcp('claude', 'remove') });
-    const data = JSON.parse(readFileSync(claudeJsonPath, 'utf-8'));
-    if (data.mcpServers && data.mcpServers.SynaBun) {
-      delete data.mcpServers.SynaBun;
-      if (Object.keys(data.mcpServers).length === 0) delete data.mcpServers;
-      writeFileSync(claudeJsonPath, JSON.stringify(data, null, 2), 'utf-8');
-    }
+    const written = updateClaudeGlobalConfig(claudeJsonPath, (data) => {
+      if (!data.mcpServers || typeof data.mcpServers !== 'object' || !data.mcpServers.SynaBun) return null;
+      const mcpServers = { ...data.mcpServers };
+      delete mcpServers.SynaBun;
+      const next = { ...data, mcpServers };
+      if (Object.keys(mcpServers).length === 0) delete next.mcpServers;
+      return next;
+    });
+    if (!written.ok && written.reason !== 'missing') return res.status(409).json({ ok: false, code: 'CLAUDE_CONFIG_UNSAFE', reason: written.reason, error: claudeGlobalConfigRefusal(written.reason) });
     res.json({ ok: true, message: 'SynaBun MCP removed from Claude.', rules: syncRulesWithMcp('claude', 'remove') });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -28235,12 +28300,9 @@ async function internalMcpSync({ name, config, platforms }) {
     try {
       if (p === 'claudeCode') {
         const claudeJsonPath = join(home, '.claude.json');
-        let data = {};
-        try { data = JSON.parse(readFileSync(claudeJsonPath, 'utf-8')); } catch {}
-        if (!data.mcpServers) data.mcpServers = {};
-        data.mcpServers[name] = buildClaudeMcpEntry(config);
-        writeFileSync(claudeJsonPath, JSON.stringify(data, null, 2), 'utf-8');
-        results.claudeCode = 'ok';
+        const claudeEntry = buildClaudeMcpEntry(config);
+        const written = updateClaudeGlobalConfig(claudeJsonPath, (data) => ({ ...data, mcpServers: { ...(data.mcpServers && typeof data.mcpServers === 'object' ? data.mcpServers : {}), [name]: claudeEntry } }), { create: true });
+        results.claudeCode = written.ok ? 'ok' : `error: ${claudeGlobalConfigRefusal(written.reason)}`;
       } else if (p === 'opencode') {
         persistMcpToOpencodeConfig(name, config);
         results.opencode = 'ok';
@@ -28291,15 +28353,15 @@ app.delete('/api/mcp/sync', (req, res) => {
     try {
       if (p === 'claudeCode') {
         const claudeJsonPath = join(home, '.claude.json');
-        if (existsSync(claudeJsonPath)) {
-          const data = JSON.parse(readFileSync(claudeJsonPath, 'utf-8'));
-          if (data.mcpServers?.[name]) {
-            delete data.mcpServers[name];
-            if (Object.keys(data.mcpServers).length === 0) delete data.mcpServers;
-            writeFileSync(claudeJsonPath, JSON.stringify(data, null, 2), 'utf-8');
-          }
-        }
-        results.claudeCode = 'ok';
+        const written = updateClaudeGlobalConfig(claudeJsonPath, (data) => {
+          if (!data.mcpServers || typeof data.mcpServers !== 'object' || !data.mcpServers[name]) return null;
+          const mcpServers = { ...data.mcpServers };
+          delete mcpServers[name];
+          const next = { ...data, mcpServers };
+          if (Object.keys(mcpServers).length === 0) delete next.mcpServers;
+          return next;
+        });
+        results.claudeCode = written.ok || written.reason === 'missing' ? 'ok' : `error: ${claudeGlobalConfigRefusal(written.reason)}`;
 
       } else if (p === 'opencode') {
         if (mcpServersOf(readOpencodeConfigDocument(getOpencodeConfigPath()).config)[name]) {
@@ -28750,7 +28812,9 @@ app.get('/api/diagnostics/event-loop', async (req, res) => {
   let ptyHost;
   try { ptyHost = await terminalHost.stats({ reset }); }
   catch (err) { ptyHost = { error: err.message, mode: terminalHost.mode, restarts: terminalHost.restarts }; }
-  res.json({ ok: true, main, ptyHost });
+  // How many secrets the scrubbers look for (lib/terminal-token-redaction.js) and what holds a live proof, by kind and
+  // by the family of its id: numbers only, never an id or a value. A count that only grows is a leak.
+  res.json({ ok: true, main, ptyHost, knownSecrets: knownSecretCount(), terminalTokens: { ..._terminalTokens.stats(), ..._terminalTokens.breakdown() } });
 });
 
 // ── CLI Config (custom CLI paths for terminal profiles) ──

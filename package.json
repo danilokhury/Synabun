@@ -1,6 +1,6 @@
 {
   "name": "synabun",
-  "version": "2.4.5",
+  "version": "2.4.6",
   "mcpName": "io.github.danilokhury/synabun",
   "description": "Local-first persistent vector memory, MCP tooling, and multi-agent workflows for AI assistants",
   "license": "Apache-2.0",
@@ -86,6 +86,7 @@
     "lib/package-processes.js",
     "npm-shrinkwrap.json",
     "lib/client-config-repair.js",
+    "lib/claude-global-config.js",
     "lib/claude-hooks.js",
     "lib/claude-usage-audit.js",
     "scripts/recover-user-config.mjs",

@@ -38,7 +38,6 @@ let batchInFlight = false;
 export function startGatedMemoryMaintenance({ intervalMs = 2000, runBatch = runMaintenanceBatch } = {}) {
   if (maintenanceTimer) return;
   maintenanceTimer = setInterval(() => {
-    markActivity('timer:memory-maintenance');
     if (batchInFlight) return;
     try {
       const d = getDb();
@@ -46,6 +45,10 @@ export function startGatedMemoryMaintenance({ intervalMs = 2000, runBatch = runM
     } catch {
       return;
     }
+    // Marked only when a batch really runs. Marking every tick made this timer, which fires every 2 s whether or
+    // not there is work, the `last:` of nearly every stall line: on 2026-11-29 a 71 s stall in the Codex panel's
+    // stdout handler was reported under this name although no job row had changed.
+    markActivity('timer:memory-maintenance');
     batchInFlight = true;
     const endActivity = beginActivity('memory:maintenance-batch');
     Promise.resolve()

@@ -317,6 +317,18 @@
           "firstDate": "2026-10-31"
         },
         {
+          "digest": "e10efa4c45bd185005d9fc613dd4f2da8b82db5567e99051e3e399284862e291",
+          "sep": "any",
+          "generators": [
+            "g3"
+          ],
+          "skillMd": [
+            "04520041e281"
+          ],
+          "firstCommit": "worktree",
+          "firstDate": null
+        },
+        {
           "digest": "4b619a432fc38e95310399f2d59a0f1501a3984b67007febd8ff92634afffa8f",
           "sep": "any",
           "generators": [

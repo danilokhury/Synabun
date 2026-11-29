@@ -13,7 +13,7 @@ import { html, setHTML, ICONS } from '../../skills/studio/sx-dom.js';
 import { reviewQueue } from './ax-library.js';
 import { keyOf, agentKeyText } from './ax-views.js';
 import { AX_ICONS } from './ax-icons.js';
-import { agentMark, scopeTag, timeTag, authorText, loadingHTML, errorHTML, emptyHTML, errorText, diffHTML, wordsOf } from './ax-ui.js';
+import { agentMark, scopeTag, timeTag, authorText, loadingHTML, errorHTML, emptyHTML, errorText, diffHTML, wordsOf, agentSections } from './ax-ui.js';
 import { confirmApproval } from './ax-agent-view.js';
 
 let life = null;
@@ -88,9 +88,10 @@ export function renderReview(main, ctx) {
     : html`<ul class="sx-cards ax-review-cards" aria-label="${t('agentsStudio.rail.review')}">${queue.map((agent) => cardHTML(ctx, agent))}</ul>`;
   setHTML(main, html`<section class="sx-place ax-place" aria-labelledby="ax-review-title">
     <header class="sx-place-head">
-      <h3 class="sx-place-title" id="ax-review-title" tabindex="-1" data-autofocus>${t('agentsStudio.rail.review')}</h3>
+      <h3 class="sx-place-title" id="ax-review-title" tabindex="-1" data-autofocus>${t('agentsStudio.rail.agents')}</h3>
       <p class="sx-place-sub">${queue.length ? ctx.tp('agentsStudio.review.waiting', queue.length) : t('agentsStudio.review.sub')}</p>
     </header>
+    ${agentSections(ctx)}
     ${ctx.awaitingDraft ? html`<div class="sx-place-notices"><div class="sx-notice sx-notice--info">${AX_ICONS.send}<span class="sx-notice-text">${t('agentsStudio.review.awaiting')}</span></div></div>` : ''}
     <div class="sx-place-scroll" id="ax-review-list">${body}</div>
   </section>`);

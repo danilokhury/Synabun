@@ -1,4 +1,4 @@
-import { scrubTokenText } from './terminal-token-redaction.js';
+import { BIG_STRING_CHARS, createScrubMemo, scrubTokenText } from './terminal-token-redaction.js';
 
 const API_KEY_ERRORS = {
   invalid_key: { status: 400, message: "That doesn't look like an API key for this provider." },
@@ -33,12 +33,39 @@ export function validateProviderApiKey(provider, key) {
 // (a terminal token, a brain's launch credential: lib/terminal-token-redaction.js), first, so a provider-key pattern
 // inside one never leaves a piece of it: the Claude Code panel's and brain's events and the Codex panel's messages
 // (and its app-server's output) pass here.
+//
+// A message passes here twice on its way to the page (where a Codex app-server's line is parsed, and where the packet
+// is sent): the long strings of a value this function returned (an inline image is megabytes) are remembered with
+// the object that holds them, and the second pass does not read them again (lib/terminal-token-redaction.js
+// createScrubMemo: only while that very object still holds that very string).
+const scrubMemo = createScrubMemo();
+const CREDENTIAL_FIELD_RE = /^(api_?key|access_?token|refresh_?token|id_?token|authorization)$/i;
+const redactText = (text) => scrubTokenText(text).replace(/sk-[A-Za-z0-9_-]{16,}/g, '[redacted]');
+
+/** `source[key]` redacted into `target[key]`; a long string only when `source` was not seen holding it redacted. */
+function redactHeld(source, key, item, target) {
+  if (typeof item !== 'string' || item.length < BIG_STRING_CHARS) return redactProviderSecrets(item);
+  const next = scrubMemo.seen(source, key, item) ? item : redactText(item);
+  scrubMemo.note(target, key, next);
+  return next;
+}
+
 export function redactProviderSecrets(value) {
-  if (typeof value === 'string') return scrubTokenText(value).replace(/sk-[A-Za-z0-9_-]{16,}/g, '[redacted]');
-  if (Array.isArray(value)) return value.map(redactProviderSecrets);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value)
-    .filter(([key]) => !/^(api_?key|access_?token|refresh_?token|id_?token|authorization)$/i.test(key))
-    .map(([key, item]) => [key, redactProviderSecrets(item)]));
+  if (typeof value === 'string') return redactText(value);
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i++) out[i] = redactHeld(value, i, value[i], out);
+    return out;
+  }
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (CREDENTIAL_FIELD_RE.test(key)) continue;
+      // defineProperty, as Object.fromEntries did: a key named `__proto__` stays a plain property.
+      Object.defineProperty(out, key, { value: redactHeld(value, key, item, out), writable: true, enumerable: true, configurable: true });
+    }
+    return out;
+  }
   return value;
 }
 

@@ -1,4 +1,5 @@
 import { redactProviderSecrets } from './provider-panel-api-key-auth.js';
+import { timeBlockingWork } from './loop-stall.js';
 import { applyClaudeLaunchEnv, CLAUDE_CREDENTIAL_ENV } from './claude-accounts.js';
 import { claudeStallSeconds } from './claude-stall-policy.js';
 import { detectProject as memoryProject } from '../../mcp-server/dist/config.js';
@@ -769,6 +770,10 @@ export class ClaudeSession {
       try { token = deps.terminalTokens.rotate(this.synabunOwnerKey) || null; } catch { token = null; }
       if (token) {
         this._terminalToken = token;
+        // The registry holds a proof for this tab from now on, whatever a later start does (one without the SynaBun
+        // server resets _terminalToken above and mints nothing): destroy() revokes by this, so that proof never
+        // outlives the tab as a secret the scrubbers keep looking for.
+        this._terminalTokenIssued = true;
         options.mcpServers.SynaBun.headers[TERMINAL_TOKEN_HEADER_NAME] = `\${${TERMINAL_TOKEN_ENV_NAME}}`;
         options.env = { ...options.env, [TERMINAL_TOKEN_ENV_NAME]: token };
       }
@@ -922,7 +927,9 @@ export class ClaudeSession {
         // client — its late results would corrupt the new query's turn accounting.
         if (this.q !== q) break;
         this.lastEventTime = Date.now();
-        try { this._translate(m); } catch (err) { log('translate error:', err.message); }
+        // One SDK message translated, redacted and sent on, on the server's own thread: timed by name, so a stall
+        // of the event loop names it (lib/loop-stall.js).
+        try { timeBlockingWork('claude:sdk-message', () => this._translate(m)); } catch (err) { log('translate error:', err.message); }
       }
       // Generator ended (input closed / process exit). If a turn was in flight
       // and this wasn't a deliberate teardown, surface it.
@@ -3360,7 +3367,11 @@ export class ClaudeSession {
     // grace-reap once no owners remain. Best-effort, in-process on the NI side.
     try { deps.releaseBrowserOwner?.(this.synabunOwnerKey); } catch {}
     // The tab's terminal token ends with its session (nothing may act as it from now on).
-    if (this.panel && this._terminalToken) { try { deps.terminalTokens?.revoke?.(this.synabunOwnerKey); } catch {} this._terminalToken = null; }
+    if (this.panel && (this._terminalToken || this._terminalTokenIssued)) {
+      try { deps.terminalTokens?.revoke?.(this.synabunOwnerKey); } catch {}
+      this._terminalToken = null;
+      this._terminalTokenIssued = false;
+    }
     _allSessions.delete(this);
   }
 }

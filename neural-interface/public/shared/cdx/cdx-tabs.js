@@ -2,6 +2,7 @@ import { sessionProjectItems } from '../session-project-items.js';
 import { answerWorkerQuestion } from '../worker-questions.js';
 import { cxpText, cxpSessionLabel } from './cdx-copy.js';
 import { codexWantsRolloutPreview, rolloutPreviewApplies } from './cdx-preview.js';
+import { deferredHeadlineText } from './cdx-deferred.js';
 import { mountCodexSettings } from './cdx-settings.js';
 import { t } from '../i18n.js';
 import { codexEffortDesc, codexEffortLabel, translatedEffortWord } from '../effort-i18n.js';
@@ -2065,7 +2066,7 @@ function itemHeadline(item) {
     case 'imageGeneration':
       return {
         title: 'Generating image',
-        detail: cleanPreview(item.revisedPrompt || item.result || 'Image generation'),
+        detail: cleanPreview(item.revisedPrompt || deferredHeadlineText(item, 'result') || 'Image generation'),
       };
     case 'imageView':
       return {

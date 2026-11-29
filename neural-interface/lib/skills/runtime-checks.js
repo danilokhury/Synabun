@@ -6,7 +6,9 @@
 //                "off", a deny rule on Skill(name)), OpenCode's opencode.json and opencode.jsonc (the last rule of
 //                action `skill` whose resource matches the name: OpenCode 2's `permissions`, an OpenCode 1
 //                `permission.skill` read as OpenCode reads it). 'enabled', 'disabled', or 'unknown' when the
-//                settings cannot be read (Antigravity's are not read: always 'unknown', with no reason).
+//                settings cannot be read. Antigravity's settings are not read at all: 'not-checked', with the
+//                reason `{ kind: 'not-read' }`, a state of its own so it never stands for "could not be read"
+//                (deploy.js leaves a runtime that was not checked out of an installation's aggregate).
 //   probe        asked of the runtime itself, only when the owner asks (Verify in the Studio): Codex lists its
 //                skills through `codex app-server` (skills/list, forceReload); OpenCode through SynaBun's own
 //                running serve. Claude Code and Antigravity have no listing to ask: they say null with the reason.
@@ -160,12 +162,13 @@ export function createSkillsRuntimeChecks({ codexHome, claudeHome, opencodeConfi
       if (decided?.effect !== 'deny') return { state: 'enabled', reason: null };
       return { state: 'disabled', reason: { kind: 'opencode-permission', file: decided.file, pattern: decided.resource, action: 'deny' } };
     }
-    // Antigravity: SynaBun reads none of its settings, so nothing is said of them (no reason: no "could not be read").
-    if (runtime === 'antigravity') return { state: 'unknown', reason: null };
+    // Antigravity: SynaBun reads none of its settings, so nothing is said of them: not checked (never 'unknown',
+    // which means "there, but could not be read").
+    if (runtime === 'antigravity') return { state: 'not-checked', reason: { kind: 'not-read', runtime: 'antigravity' } };
     return { state: 'unknown', reason: { kind: 'unknown-runtime' } };
   }
 
-  /** 'enabled' | 'disabled' | 'unknown' (eligibilityDetail's state). */
+  /** 'enabled' | 'disabled' | 'unknown' | 'not-checked' (eligibilityDetail's state). */
   function eligibility(o) { return eligibilityDetail(o).state; }
 
   /**
