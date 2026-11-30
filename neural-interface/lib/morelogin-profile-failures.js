@@ -29,6 +29,10 @@
  *
  * State: in memory and in DATA_HOME/data/morelogin-profile-failures.json (a restart resumes runs: a barred run must stay
  * barred), like the sessions' profile choices (lib/browser-profile-choices.js). Never throws.
+ *
+ * The same file also keeps one row per PROFILE (`profiles`, 2026-11-29): what lib/morelogin-launch-recovery.js records
+ * of the launches that failed on it in a row, of the restart SynaBun made to clear it and of the notice the owner was
+ * shown. One store writes the file, so neither part overwrites the other; a file from before has no `profiles`.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -124,14 +128,23 @@ export function profileSwitchBarError(failure, { label = null, targetLabel = nul
 export function createProfileFailureStore({ file = null, now = Date.now, log = () => {}, max = PROFILE_FAILURES_MAX, maxAgeMs = PROFILE_FAILURE_MAX_AGE_MS } = {}) {
   /** ownerKey → { envId, name, at, code, reason }, oldest first. */
   let rows = null;
+  /** envId → the profile's own row (lib/morelogin-launch-recovery.js decides what is in it; `at` is when it last changed). */
+  let profiles = new Map();
 
   const fresh = (row) => row && Number.isFinite(Number(row.at)) && now() - Number(row.at) < maxAgeMs;
 
   function read() {
     const out = new Map();
+    profiles = new Map();
     try {
       if (!file || !existsSync(file)) return out;
       const data = JSON.parse(readFileSync(file, 'utf-8'));
+      const perProfile = data && typeof data === 'object' && data.profiles && typeof data.profiles === 'object' && !Array.isArray(data.profiles) ? Object.entries(data.profiles) : [];
+      for (const [envId, row] of perProfile) {
+        if (cleanId(envId) !== envId || !row || typeof row !== 'object' || Array.isArray(row) || !fresh(row)) continue;
+        profiles.set(envId, JSON.parse(JSON.stringify(row)));
+        if (profiles.size >= max) break;
+      }
       const list = data && typeof data === 'object' && data.failures && typeof data.failures === 'object' ? Object.entries(data.failures) : [];
       for (const [owner, row] of list.filter(([owner, row]) => OWNER_RE.test(owner) && fresh(row)).sort((a, b) => Number(a[1].at) - Number(b[1].at))) {
         const envId = cleanId(row.envId);
@@ -149,7 +162,7 @@ export function createProfileFailureStore({ file = null, now = Date.now, log = (
     try {
       mkdirSync(dirname(file), { recursive: true });
       const temp = `${file}.${process.pid}.tmp`;
-      writeFileSync(temp, JSON.stringify({ version: 1, failures: Object.fromEntries(rows) }, null, 2), { mode: 0o600 });
+      writeFileSync(temp, JSON.stringify({ version: 1, failures: Object.fromEntries(rows), ...(profiles.size ? { profiles: Object.fromEntries(profiles) } : {}) }, null, 2), { mode: 0o600 });
       renameSync(temp, file);
     } catch (error) {
       log(`a run's failed browser profile was not saved (${error?.message || error}): it bars the run until the server restarts`);
@@ -201,6 +214,40 @@ export function createProfileFailureStore({ file = null, now = Date.now, log = (
     /** Every failure held now: [ownerKey, entry], oldest first. */
     entries() {
       return [...loaded()].filter(([, row]) => fresh(row)).map(([owner, row]) => [owner, copy(row)]);
+    },
+    /** The row kept for profile `envId` (a copy), or null. An expired one is dropped. */
+    profile(envId) {
+      loaded();
+      const id = cleanId(envId);
+      const row = id ? profiles.get(id) : null;
+      if (!row) return null;
+      if (!fresh(row)) { profiles.delete(id); write(); return null; }
+      return JSON.parse(JSON.stringify(row));
+    },
+    /**
+     * Keep `row` (a plain JSON object) for profile `envId`, stamped with the time of this change; null removes it.
+     * Returns what is kept now (a copy), or null.
+     */
+    setProfile(envId, row) {
+      loaded();
+      const id = cleanId(envId);
+      if (!id) return null;
+      if (!row || typeof row !== 'object' || Array.isArray(row)) {
+        if (profiles.delete(id)) write();
+        return null;
+      }
+      let kept;
+      try { kept = { ...JSON.parse(JSON.stringify(row)), at: now() }; } catch { return null; }
+      profiles.delete(id); // newest last
+      profiles.set(id, kept);
+      while (profiles.size > max) profiles.delete(profiles.keys().next().value);
+      write();
+      return JSON.parse(JSON.stringify(kept));
+    },
+    /** Every profile row held now: [envId, row], oldest first. */
+    profileEntries() {
+      loaded();
+      return [...profiles].filter(([, row]) => fresh(row)).map(([envId, row]) => [envId, JSON.parse(JSON.stringify(row))]);
     },
   };
 }

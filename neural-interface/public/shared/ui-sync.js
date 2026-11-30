@@ -196,6 +196,8 @@ const SYNC_HANDLERS = {
   'schedule:fired':     (msg) => emit('sync:schedule:fired', msg),
   'schedule:completed':       (msg) => emit('sync:schedule:completed', msg),
   'schedule:failed':          (msg) => emit('sync:schedule:failed', msg),
+  // Launches keep failing on a browser profile, or no longer do: the one notice per profile (ui-launch-block-notice.js)
+  'schedule:launch-blocked':  (msg) => emit('sync:schedule:launch-blocked', msg),
   'schedule:deferred':        (msg) => emit('sync:schedule:deferred', msg),
   'schedule:deferred-expired':(msg) => emit('sync:schedule:deferred-expired', msg),
   'schedule:timer-set':       (msg) => emit('sync:schedule:timer-set', msg),

@@ -41,6 +41,17 @@ function browserOf(browser, context) {
 
 // The pages this module opened behind the selected tab.
 const backgroundPages = new WeakSet();
+// Their DevTools target ids, as Target.createTarget answered them.
+const backgroundTargetIds = new WeakMap();
+
+/**
+ * The DevTools target id of a page: the one it was created with here, else asked of the browser (given up after
+ * `timeoutMs`; null when it does not answer). It is the browser's own name for the tab, and what a browser-level
+ * Target.closeTarget takes (lib/browser-own-targets.js).
+ */
+export async function pageTargetId(context, page, { timeoutMs = 2000 } = {}) {
+  return backgroundTargetIds.get(page) || targetIdOf(context, page, Date.now() + timeoutMs);
+}
 
 /** The CDP target id of a Playwright page, or null; given up at `until`, and a session that attaches later is detached. */
 async function targetIdOf(context, page, until) {
@@ -104,6 +115,7 @@ export async function openBackgroundPage(browser, context, { timeoutMs = 5000, b
     });
     if (!page) throw new Error('the tab did not appear');
     backgroundPages.add(page);
+    backgroundTargetIds.set(page, targetId);
     return page;
   } catch {
     if (cdp && targetId) {

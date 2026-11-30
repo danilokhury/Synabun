@@ -14254,6 +14254,24 @@
     "kindKilled": "ended by force",
     "kindInterrupted": "interrupted"
   },
+  "launchBlock": {
+    "label": "Runs keep failing to start in a browser profile",
+    "title": "Runs in {profile} keep failing to start.",
+    "countToday": "{count} launches in a row failed, the last at {time}.",
+    "countEarlier": "{count} launches in a row failed, the last on {date} at {time}.",
+    "launches": "Last affected: {names}.",
+    "errorTitle": "What the browser answered",
+    "restartedFailed": "SynaBun restarted the profile once at {time} and the next launch failed too.",
+    "restartFailed": "SynaBun tried to restart the profile at {time} and could not.",
+    "notRestarted": "SynaBun did not restart the profile.",
+    "fixTitle": "How to fix it",
+    "fixRestart": "Stop the profile and start it again, in MoreLogin or in Settings → Connected tools → MoreLogin. If the tab the error names opens again and freezes, close it.",
+    "fixStartLimit": "MoreLogin allows no more starts of this profile today. Wait for its daily reset, raise the plan, or keep the profile open so runs need no new start.",
+    "fixCheck": "Check the profile in MoreLogin or in Settings → Connected tools → MoreLogin: that it still exists, that MoreLogin is open, and that it starts.",
+    "profileNamed": "\"{name}\"",
+    "profileById": "profile {id}",
+    "dismiss": "Dismiss"
+  },
   "ownerAuthority": {
     "peerUnavailable": "SynaBun could not check which program sent this ({reason}), so it refused to act as the owner. Reload the page to try again. If it keeps happening, start SynaBun outside any sandbox, or turn this check off with SYNABUN_PEER_IDENTITY=off in ~/.synabun/.env and restart SynaBun.",
     "proxyRefused": "Your browser reaches SynaBun through {name} (pid {pid}), a proxy or relay, so SynaBun can't tell it is you and refused this. Let the browser connect directly: add localhost and 127.0.0.1 to the proxy's bypass list (macOS: System Settings › Network › your network › Details › Proxies › Bypass proxy settings for these Hosts & Domains; or the list in the proxy app or browser extension), or turn the proxy off for SynaBun, then reload."

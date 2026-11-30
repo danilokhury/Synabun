@@ -16,6 +16,23 @@
 // be installed stays paused and is retried; pages, frames, dedicated workers and
 // targets already running still fail closed for the whole context, and a faulted
 // context re-arms with a fresh attachment (recoverBrowserNetworkGuard).
+//
+// One exception to "never closes a target" (2026-11-29). A target that was already
+// running when this client attached and never answers (a worker in `while (true)`,
+// a frozen renderer) can never be protected, so it failed every later attachment to
+// the profile: on 2026-11-28 two nested workers of a TikTok Studio upload tab, left
+// behind by a retired session, failed every scheduled launch on that MoreLogin
+// profile for 40 hours. When such a target's top-level page is a tab SynaBun opened
+// that no live session works in (`pageOwner` answers 'orphan'), that page is closed
+// with the browser-level Target.closeTarget, which needs no answer from its renderer
+// and ends its frames and workers, and arming goes on. Every other page (a live
+// session's tab, the owner's own tab, one nobody can place) still fails closed; the
+// error then names the page and the kind of target, so the owner can find the tab.
+// Measured in Chromium 147 (tests/browser-network-guard-orphan.browser.mjs): a worker
+// in `while (true) {}`, in a synchronous request or in Atomics.wait never answers a
+// NEW client's Target.setAutoAttach, but answers at once while a client that turned
+// auto-attach on before it hung is still attached. So the session that opened the tab
+// never sees the fault; the first attachment after that session has gone does.
 import { connectGuardCdp } from './browser-guard-cdp.js';
 const guards = new WeakMap();
 const endpoints = new WeakMap();
@@ -32,13 +49,35 @@ const TIMING = {
   quarantineRetryMs: [1000, 5000, 15000, 60000], // the last delay repeats while the worker exists
   rearmBackoffMs: [2000, 5000, 15000, 30000, 60000], // after a failed re-arm; the last repeats
   recoverTimeoutMs: 10000, // the longest a caller waits for one re-arm
+  orphanCloseMs: 5000, // how long a closed orphan tab may take to leave the browser
 };
+// Whose a top-level page is, as `pageOwner` answers it. Only an 'orphan' is ever closed.
+const PAGE_OWNER_WORDS = {
+  live: 'a live SynaBun session works in that tab',
+  foreign: 'SynaBun did not open that tab (it is the owner\'s own)',
+  orphan: 'SynaBun opened that tab for a session that has ended',
+  unknown: 'SynaBun cannot tell whose tab that is',
+};
+/** A page address as an error and a log name it: no query and no fragment (they can carry tokens). */
+export function guardPageLabel(url) {
+  const text = typeof url === 'string' ? url : '';
+  try {
+    const parsed = new URL(text);
+    return (/^https?:$/.test(parsed.protocol) ? `${parsed.origin}${parsed.pathname}` : `${parsed.protocol}${parsed.pathname}`).slice(0, 200);
+  } catch { return text ? text.split(/[?#]/)[0].slice(0, 200) : 'an unnamed page'; }
+}
 export const NETWORK_GUARD_FAULT_EVENT = 'synabun-network-guard-fault';
 export const NETWORK_GUARD_RECOVERED_EVENT = 'synabun-network-guard-recovered';
 
-/** Register only externally owned Chromium contexts with an existing endpoint. */
-export function registerBrowserNetworkEndpoint(context, endpoint, { connect = connectGuardCdp, timing } = {}) {
-  endpoints.set(context, { endpoint, connect, timing: { ...TIMING, ...timing } });
+/**
+ * Register only externally owned Chromium contexts with an existing endpoint.
+ * `pageOwner(targetInfo)` says whose a top-level page is: 'orphan' (a tab SynaBun opened that no live session works
+ * in), 'live' (a live session's tab), 'foreign' (not SynaBun's: the owner's own tab) or 'unknown'; sync or async.
+ * Without it every page is 'unknown' and nothing is ever closed. `onOrphanClosed(targetInfo)` is told of each orphan
+ * tab the guard closed.
+ */
+export function registerBrowserNetworkEndpoint(context, endpoint, { connect = connectGuardCdp, timing, pageOwner = null, onOrphanClosed = null } = {}) {
+  endpoints.set(context, { endpoint, connect, timing: { ...TIMING, ...timing }, pageOwner, onOrphanClosed });
 }
 
 export function usesNativeBrowserNetworkGuard(context) { return endpoints.has(context); }
@@ -50,6 +89,8 @@ class GuardLink {
     this.children = new Map();
     this.installing = new Set();
     this.timers = new Set();
+    this.reclaims = new Map(); // page targetId → the one attempt of this link to close that orphan page
+    this.destroyed = new Set(); // targetIds the browser reported destroyed (Target.targetDestroyed) on this link
     this.fault = null;
     this.closed = false;
   }
@@ -154,6 +195,92 @@ class GuardLink {
       this.resume(child);
     });
   }
+  /** The top-level page a target lives in (itself, for a page), or null: a service or shared worker has none. */
+  topPage(child) {
+    let node = child;
+    while (node?.parent && node.parent !== this.root) node = node.parent;
+    return node?.target?.type === 'page' && node.parent === this.root ? node : null;
+  }
+  /**
+   * A target that was already running and whose protection nobody answered: whose page it is in, and that page
+   * closed when it is an orphan. One attempt per page for this link, shared by every target under it (a frozen tab
+   * can hold dozens of workers). → { closed, owner, page: { targetId, url, type } | null }. Never rejects.
+   */
+  reclaim(child) {
+    const page = this.topPage(child);
+    if (!page) return Promise.resolve({ closed: false, owner: 'unknown', page: null });
+    const targetId = page.target.targetId;
+    if (!this.reclaims.has(targetId)) {
+      this.reclaims.set(targetId, this.closeOrphan(page).catch(() => ({ closed: false, owner: 'unknown', page: { targetId, url: page.target.url || '', type: 'page' } })));
+    }
+    return this.reclaims.get(targetId);
+  }
+  async closeOrphan(page) {
+    const targetId = page.target.targetId;
+    // Asked of the browser, not of the page: it answers for a frozen renderer too, and with the address of now.
+    let info = page.target;
+    try { info = (await this.root.send('Target.getTargetInfo', { targetId })).targetInfo || info; } catch { /* as attached */ }
+    const { pageOwner, onOrphanClosed } = endpoints.get(this.guard.context) || {};
+    let owner = 'unknown';
+    try {
+      const said = typeof pageOwner === 'function' ? await pageOwner({ ...info }) : null;
+      if (said === 'orphan' || said === 'live' || said === 'foreign') owner = said;
+    } catch { owner = 'unknown'; }
+    const out = { closed: false, owner, page: { targetId, url: info.url || '', type: info.type || 'page' } };
+    if (owner !== 'orphan' || this.closed) return out;
+    console.warn(`[browser-network-guard] closing the orphan tab ${guardPageLabel(info.url)} (target ${targetId}): a target in it does not answer, SynaBun opened it and no live session works in it`);
+    try { await this.root.send('Target.closeTarget', { targetId }); }
+    catch (error) {
+      if (!gone(error) && !/No target with given id/i.test(error.protocolMessage || error.message)) {
+        console.error(`[browser-network-guard] the orphan tab ${guardPageLabel(info.url)} (target ${targetId}) could not be closed: ${error.message}`);
+        return out;
+      }
+    }
+    // Closed when the browser says so: Target.targetDestroyed seen for it, or Target.getTargetInfo no longer knows it.
+    // The detach of the page's own session (Target.detachedFromTarget) comes with a close too, often first, but a
+    // session also detaches for other reasons while its tab runs on (and its worker with it): a detach alone is no
+    // close, it only makes the browser be asked at once. Each question is bounded by what is left of orphanCloseMs, so
+    // a browser that does not answer cannot hold the arming up; past it the page is not closed and arming fails closed.
+    const until = Date.now() + this.guard.timing.orphanCloseMs;
+    for (;;) {
+      if (this.closed) return out;
+      let left = this.destroyed.has(targetId);
+      if (!left) {
+        const wait = Math.max(1, until - Date.now());
+        let timer;
+        const unanswered = new Promise(resolve => { timer = setTimeout(() => resolve('unanswered'), wait); timer.unref?.(); });
+        const asked = this.root.send('Target.getTargetInfo', { targetId }).then(
+          reply => (reply?.targetInfo ? 'open' : 'gone'),
+          probe => (/No target with given id/i.test(probe.protocolMessage || probe.message) ? 'gone' : 'unanswered'),
+        );
+        const said = await Promise.race([asked, unanswered]).finally(() => clearTimeout(timer));
+        left = said === 'gone' || this.destroyed.has(targetId);
+      }
+      if (left) break;
+      if (Date.now() >= until) {
+        console.error(`[browser-network-guard] the orphan tab ${guardPageLabel(info.url)} (target ${targetId}) is still open ${this.guard.timing.orphanCloseMs} ms after it was closed`);
+        return out;
+      }
+      await new Promise(resolve => { const timer = setTimeout(resolve, 50); timer.unref?.(); });
+    }
+    out.closed = true;
+    console.warn(`[browser-network-guard] closed the orphan tab ${guardPageLabel(info.url)} (target ${targetId}); arming goes on`);
+    try { onOrphanClosed?.({ ...info }); } catch { /* the registry's own business */ }
+    return out;
+  }
+  /** The fail-closed error of a running target nobody answered for, naming its page and what kind of target it is. */
+  named(error, child, outcome) {
+    // A worker fails with its parent's own error when the parent could not be configured: named once, as the parent's.
+    if (error.pageOwner) return error;
+    const where = outcome.page;
+    const label = where ? guardPageLabel(where.url) : null;
+    const kind = child.target.type === 'page' ? 'the page itself' : `a ${child.target.type} in it`;
+    error.message = where
+      ? `${error.message}. The target that does not answer is in the tab ${label} (${kind}); ${PAGE_OWNER_WORDS[outcome.owner]}${outcome.owner === 'orphan' ? ' and could not close it' : ', so SynaBun did not close it'}`
+      : `${error.message}. The target that does not answer is a ${child.target.type}${child.target.url ? ` of ${guardPageLabel(child.target.url)}` : ''} with no tab of its own to close`;
+    Object.assign(error, { pageOwner: outcome.owner, ...(where ? { pageUrl: label, pageTargetId: where.targetId } : {}) });
+    return error;
+  }
   async ownsDocument(frameId) {
     try {
       const { targetInfo } = await this.root.send('Target.getTargetInfo', { targetId: frameId });
@@ -204,6 +331,9 @@ class GuardLink {
     } else if (method === 'Target.detachedFromTarget') {
       this.children.get(event.sessionId)?.close();
       this.children.delete(event.sessionId);
+    } else if (method === 'Target.targetDestroyed') {
+      // Only an orphan close waits for this (closeOrphan); kept for the pages it asked about, so it stays small.
+      if (event?.targetId && this.reclaims.has(event.targetId)) this.destroyed.add(event.targetId);
     } else if (method === 'Fetch.requestPaused') {
       if (!parent) return; // event queued before this target's detach arrived
       void this.request(parent, event).catch(error => {
@@ -234,6 +364,13 @@ class GuardLink {
     } catch (error) {
       if (await this.vanished(child, error)) return;
       if (waiting && OWN_FETCH_WORKERS.has(child.target.type)) { this.quarantine(child, error); return; }
+      // A target that already ran and never answered: no retry protects it. When its page is an orphan tab of
+      // SynaBun's, the page is closed (its workers and frames end with it) and arming goes on.
+      if (!waiting && error?.timedOut) {
+        const outcome = await this.reclaim(child);
+        if (outcome.closed || this.closed) return;
+        throw this.named(error, child, outcome);
+      }
       // Pages, frames, dedicated workers and anything already running fail closed.
       throw error;
     }

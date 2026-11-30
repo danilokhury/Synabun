@@ -34,7 +34,8 @@ export class GuardCdpConnection extends EventEmitter {
     if (this.closed || this.closing) return Promise.reject(new Error('Network guard CDP transport closed'));
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`Network guard: ${method} timed out`)); }, this.timeoutMs);
+      // `timedOut` tells a command nobody answered from one the browser refused (lib/browser-network-guard.js reclaim).
+      const timer = setTimeout(() => { this.pending.delete(id); reject(Object.assign(new Error(`Network guard: ${method} timed out`), { timedOut: true })); }, this.timeoutMs);
       this.pending.set(id, { resolve, reject, timer, sessionId, method });
       const failed = error => {
         if (!error) return;

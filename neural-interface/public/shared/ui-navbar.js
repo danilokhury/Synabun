@@ -431,6 +431,17 @@ export function initNavbar() {
   initToolUpdates();
   // ── The notice after an automatic restart (the server crashed and its supervisor started it again) ──
   initCrashNotice();
+  // ── The notice that launches keep failing on a browser profile (one per profile, not one per run). It loads
+  //    once the page is idle: nothing before the page is shown waits for it (tests/boot-critical-path.test.mjs),
+  //    and it asks the server as it starts, so a notice raised meanwhile is not missed. The idle wait has a
+  //    timeout: a page left in a hidden tab may never be idle, and still loads it within a few seconds ──
+  const LAUNCH_BLOCK_NOTICE_WITHIN_MS = 3000;
+  const whenIdle = typeof window.requestIdleCallback === 'function'
+    ? (run) => window.requestIdleCallback(run, { timeout: LAUNCH_BLOCK_NOTICE_WITHIN_MS })
+    : (run) => setTimeout(run, 1200);
+  whenIdle(() => {
+    import('./ui-launch-block-notice.js').then((notice) => notice.initLaunchBlockNotice()).catch(() => {});
+  });
   // ── The banner while the server cannot identify its callers (macOS: the owner's actions are paused, 503) ──
   initOwnerAuthorityNotice();
   // ── The banner on a page the server refuses the owner's access (SynaBun's automation browser opened it) ──

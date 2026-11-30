@@ -14254,6 +14254,24 @@
     "kindKilled": "encerrado à força",
     "kindInterrupted": "interrompido"
   },
+  "launchBlock": {
+    "label": "Execuções não conseguem iniciar em um perfil de navegador",
+    "title": "As execuções em {profile} continuam falhando ao iniciar.",
+    "countToday": "{count} inícios seguidos falharam, o último às {time}.",
+    "countEarlier": "{count} inícios seguidos falharam, o último em {date} às {time}.",
+    "launches": "Últimas afetadas: {names}.",
+    "errorTitle": "O que o navegador respondeu",
+    "restartedFailed": "O SynaBun reiniciou o perfil uma vez às {time} e o início seguinte também falhou.",
+    "restartFailed": "O SynaBun tentou reiniciar o perfil às {time} e não conseguiu.",
+    "notRestarted": "O SynaBun não reiniciou o perfil.",
+    "fixTitle": "Como resolver",
+    "fixRestart": "Pare o perfil e inicie-o de novo, no MoreLogin ou em Configurações → Ferramentas conectadas → MoreLogin. Se a aba citada no erro abrir de novo e travar, feche-a.",
+    "fixStartLimit": "O MoreLogin não permite mais inícios deste perfil hoje. Aguarde a renovação diária, aumente o plano ou mantenha o perfil aberto para que as execuções não precisem de um novo início.",
+    "fixCheck": "Verifique o perfil no MoreLogin ou em Configurações → Ferramentas conectadas → MoreLogin: se ele ainda existe, se o MoreLogin está aberto e se ele inicia.",
+    "profileNamed": "\"{name}\"",
+    "profileById": "perfil {id}",
+    "dismiss": "Dispensar"
+  },
   "ownerAuthority": {
     "peerUnavailable": "O SynaBun não conseguiu verificar qual programa enviou isto ({reason}), então se recusou a agir como o dono. Recarregue a página para tentar de novo. Se continuar acontecendo, inicie o SynaBun fora de qualquer sandbox, ou desative esta verificação com SYNABUN_PEER_IDENTITY=off em ~/.synabun/.env e reinicie o SynaBun.",
     "proxyRefused": "Seu navegador chega ao SynaBun por meio de {name} (pid {pid}), um proxy ou relay, então o SynaBun não consegue confirmar que é você e recusou isto. Deixe o navegador se conectar diretamente: adicione localhost e 127.0.0.1 à lista de exceções do proxy (macOS: Ajustes do Sistema › Rede › sua rede › Detalhes › Proxies › Ignorar as configurações de proxy para estes Hosts e Domínios; ou a lista do app de proxy ou da extensão do navegador), ou desative o proxy para o SynaBun e recarregue a página."

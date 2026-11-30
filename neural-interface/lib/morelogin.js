@@ -686,6 +686,15 @@ function runningWithPort(row) {
   return !/stop|clos|fail|error/i.test(state);
 }
 
+/**
+ * The DevTools port of a profile a status answer (profileStatus, MoreLogin's or a local profile's) lists as running,
+ * or null: not running, no port, or no answer.
+ */
+export function runningDebugPort(status) {
+  const row = statusRow(status);
+  return runningWithPort(row) ? extractDebugPort(row) : null;
+}
+
 // One start per profile at a time: a second caller waits for the first and then looks again (it then finds the
 // profile running and attaches, or finds the refusal held), so two runs never spend two launches on one profile.
 const _startsInFlight = new Map(); // envId → promise
@@ -810,8 +819,10 @@ async function launchProfile(envId, { knownStatus, ...opts }) {
  * cookies/fingerprint, even though it belongs to the same Chromium process.
  * Never substitute one when the profile context is missing. On setup failure,
  * close only this connectOverCDP transport; MoreLogin owns the running browser.
+ * `guardOptions` ({ pageOwner, onOrphanClosed }) go to the profile's network guard as they are
+ * (lib/browser-network-guard.js registerBrowserNetworkEndpoint): whose a tab is that never answers it.
  */
-export async function attachProfileBrowser(chromium, endpoint, openPage) {
+export async function attachProfileBrowser(chromium, endpoint, openPage, guardOptions = {}) {
   let browser;
   try { browser = await chromium.connectOverCDP(endpoint); } catch (error) {
     // The DevTools port answers but the browser holds no profile (its window was closed and its process lives on):
@@ -825,7 +836,10 @@ export async function attachProfileBrowser(chromium, endpoint, openPage) {
       throw new Error('MoreLogin did not expose its profile context over CDP; refusing to create an isolated context with different cookies and fingerprint settings');
     }
     const page = await openPage(browser, context);
-    registerBrowserNetworkEndpoint(context, endpoint);
+    registerBrowserNetworkEndpoint(context, endpoint, {
+      ...(typeof guardOptions?.pageOwner === 'function' ? { pageOwner: guardOptions.pageOwner } : {}),
+      ...(typeof guardOptions?.onOrphanClosed === 'function' ? { onOrphanClosed: guardOptions.onOrphanClosed } : {}),
+    });
     return { browser, context, page };
   } catch (error) {
     // Browser.close on a connectOverCDP browser disconnects this client. Do not

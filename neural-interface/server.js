@@ -53,6 +53,10 @@ import { AGENT_PROFILES_KEY, PROFILE_NOT_ALLOWED, normalizeAgentProfiles, agentP
 import { createTerminalTokenRegistry, TERMINAL_TOKEN_ENV, TERMINAL_TOKEN_HEADER, BRAIN_CREDENTIAL_HEADER, redactTerminalSecrets, logIdOf } from './lib/terminal-tokens.js';
 import { knownSecretCount } from './lib/terminal-token-redaction.js';
 import { decideFailedTabRecovery } from './lib/browser-wedge-retire.js';
+import { createOwnTargetRegistry, createOwnTabCloseWatch, ownTargetProfileKey, closeOwnTargets } from './lib/browser-own-targets.js';
+import { createLaunchRecovery } from './lib/morelogin-launch-recovery.js';
+import { createLaunchBlockApi, launchBlockNoticeOf } from './lib/launch-block-api.js';
+import { connectGuardCdp } from './lib/browser-guard-cdp.js';
 import { createSocialWritePacer, socialPaceAccountKey, socialPaceRequest, socialPacingBlock, SOCIAL_PACE_LIMITS, SOCIAL_WRITE_GAPS } from './lib/social-write-pacing.js';
 import { describeLocatorMatches, healLocatorByText, validNthMatch, captureTargetIdentity, matchesTargetIdentity } from './lib/browser-targets.js';
 import { getInteractiveHints, collectSemanticContext, buildAssist, describeTargetFacts, verifyHealTarget, createAssistContextStore } from './lib/browser-semantic-context.js';
@@ -66,7 +70,7 @@ import { runBrowserExtraction, readBrowserContentHtml } from './lib/browser-extr
 import { attachConsoleBuffer, readConsoleBuffer, parseConsoleSince } from './lib/browser-console.js';
 import { resolveBrowserLanguage, validateBrowserLanguageConfig } from './lib/browser-language.js';
 import { parseScreenshotOptions, captureScreenshot, screenshotPathRefusal, defaultScreenshotPath, writeScreenshotFile } from './lib/browser-screenshot.js';
-import { openBackgroundPageStrict, backgroundTabsEnabled, newContextWithId, selectedTabReading } from './lib/browser-background-tab.js';
+import { openBackgroundPageStrict, backgroundTabsEnabled, newContextWithId, selectedTabReading, pageTargetId } from './lib/browser-background-tab.js';
 import { withMemoryWrite } from '../mcp-server/dist/services/sqlite-write.js';
 import { memoryRevision } from '../mcp-server/dist/services/memory-maintenance.js';
 import { startGatedMemoryMaintenance, stopGatedMemoryMaintenance } from './lib/memory-timers.js';
@@ -16539,7 +16543,9 @@ async function launchScheduledLoop(schedule) {
     if (scheduledUsesBrowser) {
       // Same serialized shared-browser + dedicated-tab acquisition as manual loops. A new firing may start a profile
       // closed outside SynaBun (lib/morelogin-outside-close.js): that is what the schedule is for.
-      const acq = await acquireLoopBrowserAndTab({ terminalSessionId, logTag: 'schedule:browser', scheduledFiring: true });
+      // `launch`: what the owner's notice names when launches keep failing on the profile (lib/morelogin-launch-recovery.js).
+      const acq = await acquireLoopBrowserAndTab({ terminalSessionId, logTag: 'schedule:browser', scheduledFiring: true,
+        launch: group?.name ? `${schedule.name} (${group.name})` : schedule.name });
       if (acq.error) {
         throw new Error(acq.error);
       }
@@ -21293,6 +21299,96 @@ const _runProfileFailures = createProfileFailureStore({
   file: resolve(LOOP_DATA_DIR, 'morelogin-profile-failures.json'),
   log: (line) => console.warn(`[morelogin] ${line}`),
 });
+
+// ── A launch that fails on its profile's browser: one restart, one retry, one notice (lib/morelogin-launch-recovery.js) ──
+// The server's own recovery for the run it is launching (acquireWithProfileRecovery), never an agent's tool: what an
+// agent may stop or start is unchanged (POST /api/morelogin/stop, /start). Outcomes go to the profile's row of
+// morelogin-profile-failures.json and to this log; the owner's pages are told once per streak (`schedule:launch-blocked`,
+// GET /api/system/launch-blocks).
+/**
+ * The automations other than `ownerKey` that work in profile `envId` now: the owners of a tab or a hold in a live
+ * session on it (lib/browser-session-close.js otherSessionOwners), and the runs that started it themselves and are
+ * still running. While there is one, the profile is not restarted under it. A starter the server no longer knows as
+ * a running run (it ended, or it was a session that left) holds nothing: its entry stays until the profile is stopped,
+ * and must not keep the profile from ever being restarted.
+ */
+function otherProfileHolders(envId, ownerKey) {
+  const others = new Set();
+  for (const session of browserSessions.values()) {
+    if (!sessionServesMoreLoginEnv(session, envId)) continue;
+    for (const owner of otherSessionOwners(session, ownerKey)) others.add(owner);
+  }
+  for (const starter of _moreLoginStartedBy.get(String(envId)) || []) {
+    if (starter !== ownerKey && automationRunState(browserOwnerId(starter) || starter, { files: true }) === 'live') others.add(starter);
+  }
+  return [...others];
+}
+/**
+ * The sessions of profile `envId` that the owner has open in SynaBun: a page watches them (`clients`: a Browser panel,
+ * a terminal's browser card) and no automation other than `ownerKey` works in them. A session the owner opened from the
+ * page has no owner key, so otherProfileHolders never sees it; a restart would close the tabs the owner works in
+ * (review of 2026-11-29, finding 1). closeUnclaimedBrowserStart reads a watched session as in use the same way. Such a
+ * session is never restarted under the owner, and nothing of it is closed on the way to that refusal: the release of a
+ * session that opens no tab (acquireSharedBrowserTab `release`) runs only after the recovery decided to restart.
+ */
+function ownerPageSessionsOn(envId, ownerKey) {
+  const watched = [];
+  for (const [id, session] of browserSessions) {
+    if (!sessionServesMoreLoginEnv(session, envId)) continue;
+    if ((session.clients?.size || 0) > 0 && otherSessionOwners(session, ownerKey).length === 0) watched.push(id);
+  }
+  return watched;
+}
+const _launchRecovery = createLaunchRecovery({
+  store: _runProfileFailures,
+  holders: otherProfileHolders,
+  ownerSessions: ownerPageSessionsOn,
+  // SynaBun's own tabs in the profile are closed right before the stop: MoreLogin would reopen a frozen one.
+  closeOwnTabs: (envId) => closeRecordedTabsBeforeRestart(envId),
+  startLimit: (envId) => moreLogin.listStartCooldowns().find((held) => String(held.envId) === String(envId)) || null,
+  closedOutside: (envId) => moreLogin.outsideCloseFor(String(envId)),
+  running: async (envId) => !!moreLogin.runningDebugPort(await moreLogin.profileStatus(envId, { ..._moreLoginOpts(), timeout: 3000 })),
+  stop: (envId) => moreLogin.stopProfile(envId, _moreLoginOpts()),
+  // A new scheduled firing may start a profile closed outside SynaBun (lib/morelogin-outside-close.js); nothing else may.
+  start: (envId, { scheduled = false } = {}) => moreLogin.startProfile(envId, { ..._moreLoginOpts(), requireCdp: true, profileLabel: moreLoginProfileLabel,
+    ...(scheduled ? { allowAfterOutsideClose: 'schedule' } : {}) }),
+  // SynaBun's own stop: no session there reads it as a close by someone else, and nobody "started" what is restarted.
+  stopping: (envId) => { _moreLoginStoppedBySynaBun.set(String(envId), Date.now()); _moreLoginStartedBy.delete(String(envId)); },
+  describe: (envId, name) => describeProfile(String(envId), name || _moreLoginEnvNames.get(String(envId)) || null),
+  // `schedule:` messages go to the owner's pages only (broadcastSync keeps them from invite guests).
+  announce: (notices) => broadcastSync({ type: 'schedule:launch-blocked', notices: notices.map(launchBlockNoticeOf).filter(Boolean) }),
+  log: (line) => console.warn(`[morelogin] launch recovery: ${line}`),
+  newId: () => randomBytes(8).toString('hex'),
+});
+/**
+ * An attachment to profile `envId` from outside its acquisition queue (createBrowserSession: an agent's
+ * browser_session create, POST /api/browser/sessions, the owner's page) while the launch recovery restarts it: it waits
+ * for the restart (RESTART_ATTACH_WAIT_MS at most) and goes on, or is refused with MORELOGIN_PROFILE_RESTARTING. The
+ * recovery's own retry comes after the restart and never waits here. Review of e8937e79, N1.
+ */
+async function waitOutProfileRestart(envId) {
+  const id = envId === null || envId === undefined ? '' : String(envId);
+  if (!id || !_launchRecovery.restarting?.(id)) return;
+  console.warn(`[morelogin] ${describeProfile(id, _moreLoginEnvNames.get(id) || null)} is being restarted by SynaBun: an attachment to it waits for the restart`);
+  const started = Date.now();
+  if (await _launchRecovery.whenRestarted(id)) return;
+  throw _launchRecovery.restartingError(id, { name: _moreLoginEnvNames.get(id) || null, waitedMs: Date.now() - started });
+}
+/** A new tab in a session of a profile the launch recovery restarts is refused at once: the stop ends that session. */
+function profileRestartRefusal(session) {
+  const id = session?._profileMode === 'morelogin' && session._mlEnvId ? String(session._mlEnvId) : '';
+  return id && _launchRecovery.restarting?.(id) ? _launchRecovery.restartingError(id, { name: _moreLoginEnvNames.get(id) || null }) : null;
+}
+
+// The notice the owner's pages show when launches keep failing on a profile (lib/launch-block-api.js,
+// public/shared/ui-launch-block-notice.js): asked when a page loads and when its sync socket connects.
+app.use('/api/system/launch-blocks', createLaunchBlockApi({
+  recovery: () => _launchRecovery,
+  guard: ownerRouteGuard({ isGuestRequest, port: PORT, allowedOrigins: publicWebOrigins, refuseCrossSite: true, ownOriginsOnly: true, requireOrigin: true }),
+  // The dismissal carries this boot's page secret, as the crash notice's does (lib/page-session.js).
+  pageSession: _pageSession,
+  log: (line) => console.log(line),
+}));
 
 /**
  * The owners of the saved choices are retired when the server starts (called once, as it starts listening, before any
@@ -33958,7 +34054,7 @@ async function findReusableBrowserSession(opts = {}) {
       return { id, session };
     } catch (error) {
       console.warn(`[browser] Existing session ${id} context is dead — destroying (${error.message})`);
-      await destroyBrowserSession(id).catch(() => {});
+      await destroyBrowserSession(id, { retireOwnTabs: true }).catch(() => {});
     }
   }
   return null;
@@ -34047,17 +34143,20 @@ function loopBrowserLockKey(ownerKey, requestedBrowserSessionId, cfg) {
  *
  * Returns { browserSessionId, browserTabId } on success, or { error } on failure.
  */
-async function acquireSharedBrowserTab({ requestedBrowserSessionId = null, ownerKey, ownerType = 'loop', logTag = 'launch:browser', takeOverTab = null, scheduledFiring = false }) {
+async function acquireSharedBrowserTab({ requestedBrowserSessionId = null, ownerKey, ownerType = 'loop', logTag = 'launch:browser', takeOverTab = null, scheduledFiring = false, launch = null }) {
   if (loadBrowserConfig().connectMode === 'extension' && !runMoreLoginPin(ownerKey)) {
     // takeOverTab: one of the owner's open tabs in the everyday browser (full control), named by browser_session create.
     try { return await extensionAdapter.acquire(ownerKey, ownerType, { adopt: takeOverTab || undefined }); }
     catch (error) { return extensionAdapter.describeError(error); }
   }
   const lockKey = loopBrowserLockKey(ownerKey, requestedBrowserSessionId, loadBrowserConfig());
-  const acquired = await withLoopBrowserLock(lockKey, async () => {
+  const acquired = await withLoopBrowserLock(lockKey, () => {
     // The browser this owner gets changed while it waited (the owner's settings, a requested session that went away):
     // it queues again for the right one, outside this turn.
     if (loopBrowserLockKey(ownerKey, requestedBrowserSessionId, loadBrowserConfig()) !== lockKey) return { requeue: true };
+    // One attempt: strategies 0 to 2 and the owner's tab. A failure on the profile's own browser carries `_launch`
+    // (the profile and what failed), which acquireWithProfileRecovery reads to restart the profile and try once more.
+    const attempt = async ({ onlyEnvId = null } = {}) => {
     let browserSessionId = null;
     let browserTabId = null;
     const ownerProp = ownerType === 'interactive' ? '_interactiveOwned' : '_loopOwned';
@@ -34077,6 +34176,19 @@ async function acquireSharedBrowserTab({ requestedBrowserSessionId = null, owner
       loopLog(ownerKey, logTag, 'ABORT: the run\'s MoreLogin profile is not on the owner\'s list of profiles agents may choose', { envId: pin.envId });
       return { error: pinRefused.error, code: pinRefused.code };
     }
+    // The retry after a restart (acquireWithProfileRecovery `onlyEnvId`) runs in the profile that was restarted and in
+    // no other: when the owner moved the run, or changed the default profile, during the restart, it is not tried again
+    // at all (never another profile), and the launch that failed stays counted on the profile it ran on.
+    if (onlyEnvId) {
+      const runsOn = pin ? String(pin.envId) : (moreLoginDefault && moreLoginDefaultEnvId(policyCfg) ? String(moreLoginDefaultEnvId(policyCfg)) : null);
+      if (runsOn !== String(onlyEnvId)) {
+        loopLog(ownerKey, logTag, 'ABORT: the run\'s profile changed during the restart: the launch is not tried again in another profile', { restarted: String(onlyEnvId), now: runsOn });
+        return {
+          error: `The run's browser profile changed while SynaBun restarted ${describeProfile(String(onlyEnvId), _moreLoginEnvNames.get(String(onlyEnvId)) || null)} for it${runsOn ? ` (it is ${describeProfile(runsOn, _moreLoginEnvNames.get(runsOn) || null)} now)` : ''}: the launch was not tried again, because a retry runs only in the profile that was restarted. Its next launch runs in its profile as it is now.`,
+          code: 'PROFILE_CHANGED_DURING_RESTART', _launch: { envId: String(onlyEnvId), profileChanged: true },
+        };
+      }
+    }
     if (requestedBrowserSessionId) {
       const requested = browserSessions.get(requestedBrowserSessionId);
       const unfit = requested && !sessionServesRun(requested, policyCfg, ownerKey);
@@ -34092,7 +34204,10 @@ async function acquireSharedBrowserTab({ requestedBrowserSessionId = null, owner
           loopLog(ownerKey, logTag, 'strategy 0: pinned to requested browser', { browserSessionId });
         } catch (err) {
           loopLog(ownerKey, logTag, 'strategy 0 failed: requested browser unhealthy — destroying', { requestedBrowserSessionId, err: err.message });
-          await destroyBrowserSession(requestedBrowserSessionId).catch(() => {});
+          // Only its current tab was asked: other runs' tabs may still be working (an upload under way), so only this
+          // caller's tabs and the ones nobody owns are closed (retireFor); the others stay open, as before 2026-11-29
+          // (review of 2026-11-29, finding 3).
+          await destroyBrowserSession(requestedBrowserSessionId, { retireOwnTabs: true, retireFor: ownerKey }).catch(() => {});
         }
       } else {
         loopLog(ownerKey, logTag, 'strategy 0 skipped: requested browser not in registry', { requestedBrowserSessionId });
@@ -34155,8 +34270,11 @@ async function acquireSharedBrowserTab({ requestedBrowserSessionId = null, owner
       // it may not move to another profile (POST /api/morelogin/use answers 409 PROFILE_FAILED_NO_SWITCH) until that
       // profile connects again for it (below), the owner moves it, or it ends (lib/morelogin-profile-failures.js).
       let profileAdvice = '';
+      // What acquireWithProfileRecovery reads: the profile that failed and how.
+      let _launch = null;
       if (createError) {
         const own = pin || (moreLoginDefault && moreLoginDefaultEnvId(policyCfg) ? { envId: String(moreLoginDefaultEnvId(policyCfg)), name: null } : null);
+        if (own) _launch = { envId: String(own.envId), name: own.name || _moreLoginEnvNames.get(String(own.envId)) || null, failure: createError };
         noteRunProfileFailure(ownerKey, own, createError);
         if (own && !createError.code) {
           profileAdvice = await stoppedProfileAdvice(own.envId, own.name || _moreLoginEnvNames.get(own.envId),
@@ -34188,6 +34306,7 @@ async function acquireSharedBrowserTab({ requestedBrowserSessionId = null, owner
         ...(createError?.code ? { code: createError.code, offenders: createError.offenders } : {}),
         ...(createError?.needsUser ? { needsUser: true } : {}),
         ...(createError?.resetAt ? { resetAt: createError.resetAt } : {}),
+        ...(_launch ? { _launch } : {}),
       };
     }
 
@@ -34252,7 +34371,14 @@ async function acquireSharedBrowserTab({ requestedBrowserSessionId = null, owner
     } catch (err) {
       claimedSession?.[ownerProp]?.delete(ownerKey);
       loopLog(ownerKey, logTag, 'ABORT: could not create tab', { err: err.message, browserSessionId });
-      return { error: `Could not create a new browser tab: ${err.message}` };
+      // A profile's browser that opens no tab: the recovery may restart it, after this session (which nobody else
+      // works in then) has let go of it.
+      const tabless = claimedSession._profileMode === 'morelogin' && claimedSession._mlEnvId ? {
+        envId: String(claimedSession._mlEnvId), name: pin?.name || _moreLoginEnvNames.get(String(claimedSession._mlEnvId)) || null,
+        failure: { error: err.message, ...(err.code ? { code: err.code } : {}) },
+        release: () => destroyBrowserSession(browserSessionId, { retireOwnTabs: true }),
+      } : null;
+      return { error: `Could not create a new browser tab: ${err.message}`, ...(tabless ? { _launch: tabless } : {}) };
     }
 
     // Record ownerKey → tabId so getTargetPage() can route a tab-less call from this
@@ -34284,9 +34410,65 @@ async function acquireSharedBrowserTab({ requestedBrowserSessionId = null, owner
 
     // Connected to its profile: a failure of that profile noted earlier in this run is over (it may switch again).
     if (claimedSession._mlEnvId) noteRunProfileConnected(ownerKey, claimedSession._mlEnvId);
-    return { browserSessionId, browserTabId };
+    return { browserSessionId, browserTabId, ...(claimedSession._mlEnvId ? { _launch: { envId: String(claimedSession._mlEnvId) } } : {}) };
+    };
+    return acquireWithProfileRecovery({ attempt, ownerKey, ownerType, logTag, scheduledFiring, launch, lockKey });
   });
-  return acquired?.requeue ? acquireSharedBrowserTab({ requestedBrowserSessionId, ownerKey, ownerType, logTag, scheduledFiring }) : acquired;
+  return acquired?.requeue ? acquireSharedBrowserTab({ requestedBrowserSessionId, ownerKey, ownerType, logTag, scheduledFiring, launch }) : acquired;
+}
+
+/**
+ * One acquisition of a run's browser tab with the profile's own recovery (lib/morelogin-launch-recovery.js), inside
+ * the profile's acquisition queue. `attempt()` is the acquisition itself; what it answers carries `_launch` (never
+ * returned): the profile it ran in ({ envId }), and for a failure on that profile's browser also its name, what
+ * failed (`failure`) and what must let go of the browser before a restart (`release`).
+ *
+ * A loop's acquisition (a scheduled launch, a loop launch, a run's recovery or create) that failed because the
+ * network guard timed out or the profile's browser does not answer: the profile is stopped and started through
+ * MoreLogin's local API (a local profile through its launcher) and the acquisition is tried ONCE more, unless another
+ * automation holds a tab there, MoreLogin holds its start, or it was restarted recently; then the run fails with that
+ * reason. A second failure fails the run. Never another profile, never Chrome, never the extension: both attempts are
+ * the same acquisition, for the same profile. Every failed launch on a profile counts towards the owner's one notice;
+ * a launch that works ends the count.
+ */
+async function acquireWithProfileRecovery({ attempt, ownerKey, ownerType = 'loop', logTag = 'launch:browser', scheduledFiring = false, launch = null, lockKey = null }) {
+  const bare = (result) => { if (result && typeof result === 'object') delete result._launch; return result; };
+  let result = await attempt();
+  let info = result?._launch || null;
+  if (!result || result.requeue || !info?.envId) return bare(result);
+  // The restart and the retry happen in the queue of the profile that failed (or the whole registry's): a failure of
+  // another profile than the one whose queue this acquisition holds is never restarted from here.
+  const inItsQueue = lockKey === null || lockKey === `ml:${info.envId}`;
+  if (ownerType === 'loop' && result.error && info.failure && inItsQueue) {
+    const recovery = await _launchRecovery.attempt({ ownerKey, envId: info.envId, name: info.name || null, failure: info.failure, scheduled: scheduledFiring === true, beforeStop: info.release || null });
+    if (recovery.restarted) {
+      loopLog(ownerKey, logTag, 'the profile was restarted to clear the failure: trying the acquisition once more', { envId: info.envId, kind: recovery.kind });
+      // Only in the profile that was restarted (`onlyEnvId`): the owner may have changed the run's profile meanwhile.
+      const retried = await attempt({ onlyEnvId: info.envId });
+      if (!retried || retried.requeue) return bare(retried);
+      if (retried._launch?.profileChanged) {
+        // Not tried: the restart's own outcome stays as it is, and the failed launch counts on the profile it ran on.
+        result.error = `${result.error} ${retried.error}`;
+        result.code = retried.code;
+        loopLog(ownerKey, logTag, 'the run\'s profile changed during the restart: no retry, the run fails', { envId: info.envId });
+      } else {
+        // Where the retry ran (its session's profile, which the attempt holds to `onlyEnvId`).
+        const ranOn = retried._launch?.envId ? String(retried._launch.envId) : info.envId;
+        const sentence = _launchRecovery.settled({ envId: info.envId, name: info.name || null, ownerKey, ok: !retried.error && ranOn === info.envId, error: retried._launch?.failure?.error || retried.error || null });
+        if (retried.error && sentence) retried.error = `${retried.error} ${sentence}`;
+        loopLog(ownerKey, logTag, retried.error ? 'the acquisition failed again after the restart: the run fails (no second restart)' : 'the acquisition works after the restart', { envId: ranOn });
+        result = retried;
+        info = { ...info, ...(retried._launch || {}), envId: ranOn };
+      }
+    } else if (recovery.kind) {
+      loopLog(ownerKey, logTag, `the profile was not restarted (${recovery.reason})`, { envId: info.envId, kind: recovery.kind });
+      if (recovery.sentence) result.error = `${result.error} ${recovery.sentence}`;
+      if (recovery.needsUser) result.needsUser = true;
+    }
+  }
+  if (!result.error) _launchRecovery.launchSucceeded(info.envId);
+  else if (ownerType === 'loop' && info.failure) _launchRecovery.launchFailed({ envId: info.envId, name: info.name || null, failure: info.failure, launch });
+  return bare(result);
 }
 
 /**
@@ -34330,8 +34512,8 @@ function moreLoginProfileLabel(envId, name = null) {
  * Backward-compatible loop wrapper around acquireSharedBrowserTab. Existing callers
  * pass { terminalSessionId } and expect loop-owned semantics.
  */
-async function acquireLoopBrowserAndTab({ requestedBrowserSessionId = null, terminalSessionId, logTag = 'launch:browser', takeOverTab = null, scheduledFiring = false }) {
-  return acquireSharedBrowserTab({ requestedBrowserSessionId, ownerKey: terminalSessionId, ownerType: 'loop', logTag, takeOverTab, scheduledFiring });
+async function acquireLoopBrowserAndTab({ requestedBrowserSessionId = null, terminalSessionId, logTag = 'launch:browser', takeOverTab = null, scheduledFiring = false, launch = null }) {
+  return acquireSharedBrowserTab({ requestedBrowserSessionId, ownerKey: terminalSessionId, ownerType: 'loop', logTag, takeOverTab, scheduledFiring, launch });
 }
 
 /**
@@ -36137,6 +36319,9 @@ async function createBrowserSession(options = {}) {
         const def = await moreLogin.ensureDefaultProfile(mlOpts);
         envId = def.id;
       }
+      // SynaBun is restarting this profile to clear a launch that failed on it: its stop would cut this attachment
+      // off. It waits for the restart, then goes on (or is refused with MORELOGIN_PROFILE_RESTARTING).
+      await waitOutProfileRestart(envId);
       // requireCdp: a Firefox-type profile has no DevTools endpoint and is refused, before it is started when
       // MoreLogin says what it is up front.
       nativePreflightProfiles.add(String(envId));
@@ -36168,6 +36353,9 @@ async function createBrowserSession(options = {}) {
           attached = await moreLogin.attachProfileBrowser(
             chromium, endpoint,
             (cdpBrowser, cdpContext) => newSessionPage({ browser: cdpBrowser, context: cdpContext, _profileMode: 'morelogin' }),
+            // Whose a tab is, for a page of this profile that never answers the network guard (an orphan tab of
+            // SynaBun's is closed, every other one fails the session closed).
+            ownTargetGuardOptions(envId),
           ); // fresh tab in the real profile; never substitute an incognito context
         } catch (attachError) {
           // MoreLogin lists the profile running, but its browser holds no profile (its window was closed and the
@@ -36182,6 +36370,8 @@ async function createBrowserSession(options = {}) {
         }
       }
       const { browser: cdpBrowser, context: cdpContext, page: cdpPage } = attached;
+      // This first tab is SynaBun's own in that profile's browser, known by its target id from now on.
+      await adoptProfileBrowser(envId, cdpBrowser, cdpContext, cdpPage);
       // A local profile's timezone on this first tab (every later tab gets it in newSessionPage, from the session).
       if (_localProfileInfo?.timezone) await applyPageTimezone(cdpContext, cdpPage, _localProfileInfo.timezone);
 
@@ -36884,6 +37074,8 @@ async function newSessionPage(session, { timeoutMs } = {}) {
     page = await session.context.newPage();
   }
   synabunOpenedPages.add(page);
+  // Its DevTools target id is kept too, for a browser that outlives the session (noteOwnTab).
+  await noteOwnTab(session, page);
   // A local profile's timezone (lib/local-profiles.js). Its Chrome is started with TZ, which Chrome on Windows does
   // not read: the tabs SynaBun opens there are told over DevTools too. The CDP session stays with the page (the
   // override ends when it detaches). Best effort: a tab without it still has the timezone of the profile's start.
@@ -36913,6 +37105,9 @@ const synabunOpenedPages = new WeakSet();
  * Returns { tabId, url, title }.
  */
 async function createSessionTab(session, sessionId, url = 'about:blank') {
+  // A session of a profile SynaBun is restarting ends with the stop: no new tab is opened in it meanwhile.
+  const restarting = profileRestartRefusal(session);
+  if (restarting) throw restarting;
   const tabId = randomBytes(4).toString('hex');
   const activeEntry = session.tabs?.get(session.activeTabId);
   const shouldAdoptAsActive = !activeEntry || activeEntry.page?.isClosed?.();
@@ -37075,8 +37270,13 @@ async function recoverSessionTabPage(session, sessionId, tabId, reason = 'page b
       console.warn(`[browser] Failed during ${recoveryStage} for tab ${tabId} in session ${sessionId}: ${error.message}`);
       // One slow tab does not end the other runs' tabs (lib/browser-wedge-retire.js): while the session's other
       // tabs still answer, only this tab is retired; its owner's next call gets "Tab not found" and a new tab.
+      // Its tabs are closed with the session only when that probe found nothing in it that answers: a session retired
+      // without the probe (the tab changed meanwhile) or after a probe that found tabs answering only disconnects, as
+      // before 2026-11-29, so another run's working tab is never closed (review of 2026-11-29).
+      let nothingAnswers = false;
       if (!session._invalidating && browserSessions.get(sessionId) === session && session.tabs.get(tabId)?.page === oldPage) {
         const verdict = await decideFailedTabRecovery(session, tabId);
+        nothingAnswers = verdict.action === 'retire-session';
         if (verdict.action === 'retire-tab' && !session._invalidating && browserSessions.get(sessionId) === session
           && session.tabs.get(tabId)?.page === oldPage) {
           unrouteScreenshotTab(session, sessionId, tabId, oldPage);
@@ -37096,7 +37296,9 @@ async function recoverSessionTabPage(session, sessionId, tabId, reason = 'page b
         // destroyBrowserSession removes the registry entry synchronously before
         // its first await. The next pinned MCP call will therefore use the
         // existing /api/loop/recover-browser path instead of reusing this context.
-        void destroyBrowserSession(sessionId).catch((destroyError) => {
+        // Its own tabs go with it when nothing in it answers (retireOwnTabs): a tab that froze is closed, not left in
+        // the browser.
+        void destroyBrowserSession(sessionId, { retireOwnTabs: nothingAnswers }).catch((destroyError) => {
           console.warn(`[browser] Failed to retire invalidated session ${sessionId}: ${destroyError.message}`);
         });
       }
@@ -37271,6 +37473,8 @@ async function closeSessionTab(session, sessionId, tabId) {
 
   // Close the page, whatever the switch did: the tab has left the registry already
   try { await tabEntry.page.close(); } catch {}
+  // A tab SynaBun recorded as its own leaves that record once its browser no longer lists it (noteOwnTabClosed).
+  noteOwnTabClosed(session, tabEntry.page);
   console.log(`[browser] Tab ${tabId} closed in session ${sessionId} (remaining: ${session.tabs.size})`);
   if (switchError) throw switchError;
 }
@@ -37282,10 +37486,18 @@ async function closeSessionTab(session, sessionId, tabId) {
  * their Chrome over CDP) the tabs SynaBun opened for the session are closed
  * before the disconnect, `closingPage` (a last tab that has left the registry
  * already) included. Every other connect mode closes its whole browser anyway
- * and is unchanged, and so is every other teardown (a dead or invalidated
- * session, an idle or grace reap).
+ * and is unchanged, and so is every other teardown (an idle or grace reap).
+ * `retireOwnTabs` marks a session retired because it stopped answering (a
+ * wedged tab whose session has nothing left that answers, a requested or
+ * reusable session found dead): in a browser the user owns its own tabs are
+ * closed by their DevTools target id, over a browser-level connection
+ * (retireSessionOwnTabs), so a frozen tab is not left behind for the next
+ * launch on that browser to trip over. `retireFor` (an owner key, or null for
+ * the owner's page) narrows that to the tabs of that owner and the ones nobody
+ * owns, for a retirement decided on one tab alone: another run's tabs stay
+ * open, as they did before 2026-11-29 (retireSessionOwnTabs).
  */
-async function destroyBrowserSession(sessionId, { closeOwnTabs = false, closingPage = null } = {}) {
+async function destroyBrowserSession(sessionId, { closeOwnTabs = false, closingPage = null, retireOwnTabs = false, retireFor = undefined } = {}) {
   const session = browserSessions.get(sessionId);
   if (session?._profileMode === 'extension') return extensionAdapter.destroy(sessionId);
   if (!session) return;
@@ -37297,7 +37509,10 @@ async function destroyBrowserSession(sessionId, { closeOwnTabs = false, closingP
     engagementScheduler.clear(sessionId);
     // From here on the tabs this close takes leave quietly: their close handlers switch to no
     // other tab and announce nothing, and a call that fails on one of them opens no replacement.
-    if (closeOwnTabs && (session._profileMode === 'cdp' || session._profileMode === 'morelogin') && !session._chromeProcess) {
+    const userOwnedBrowser = (session._profileMode === 'cdp' || session._profileMode === 'morelogin') && !session._chromeProcess;
+    // A retired session's own tabs are closed by target id (below); they leave as quietly as an explicit close's.
+    const retiring = !closeOwnTabs && retireOwnTabs && userOwnedBrowser;
+    if ((closeOwnTabs || retiring) && userOwnedBrowser) {
       session._tearingDown = true;
     }
 
@@ -37325,7 +37540,8 @@ async function destroyBrowserSession(sessionId, { closeOwnTabs = false, closingP
       // transport; it does not terminate the externally-owned Chromium process, and
       // every tab stays open (MoreLogin reopens them all at the profile's next start).
       // An explicit close therefore first closes the tabs SynaBun opened for the session.
-      if (session._tearingDown) await closeOwnTabsBeforeDisconnect(session, sessionId, closingPage);
+      if (retiring) await retireSessionOwnTabs(session, sessionId, retireFor === undefined ? {} : { forOwner: retireFor });
+      else if (session._tearingDown) await closeOwnTabsBeforeDisconnect(session, sessionId, closingPage);
       try { await session.browser.close(); } catch {}
     } else if (session._chromeProcess) {
       // Spawned Chrome process: disconnect Playwright, then kill Chrome
@@ -37399,8 +37615,14 @@ function closeOwnTabsBeforeDisconnect(session, sessionId, closingPage = null) {
         3_000,
         page === keep ? 'Emptying the last tab of the browser' : 'Closing a tab SynaBun opened',
       ).catch(() => {})));
-      const closed = own.filter((page) => page !== keep && page.isClosed?.()).length;
+      const closedPages = own.filter((page) => page !== keep && page.isClosed?.());
+      const closed = closedPages.length;
       const open = own.length - closed - (keep ? 1 : 0);
+      // The records of the closed ones go now, while this connection can still ask the browser (bounded; what it
+      // cannot confirm stays until the next attachment to that browser prunes it).
+      if (closedPages.map((page) => noteOwnTabClosed(session, page)).some(Boolean)) {
+        await withBrowserOperationDeadline(_ownTabCloses.confirm(ownTabBrowserOf(session, closedPages[0])), 2_500, 'Confirming the closed tabs').catch(() => {});
+      }
       console.log(`[browser] Closed ${closed} tab(s) SynaBun opened in session ${sessionId} before disconnecting`
         + `${keep ? '; the last page of the browser was emptied (about:blank) instead' : ''}`
         + `${open ? `; ${open} not confirmed closed, may still be open` : ''}`);
@@ -37440,6 +37662,192 @@ async function otherOpenPageCount(session, own) {
   } finally {
     if (cdp) cdp.detach().catch(() => {});
   }
+}
+
+// ── The tabs SynaBun opened (synabunOpenedPages), by DevTools target id (lib/browser-own-targets.js) ──
+// For a browser that outlives its session. A Playwright page is gone with its session's connection; the tab is not.
+// The target id is what tells later, on a new connection or after a restart of the server, that a tab is SynaBun's
+// own: the network guard closes such a tab when it froze and no live session works in it (ownTargetGuardOptions), and
+// a session retired because it stopped answering closes its own tabs by it (retireSessionOwnTabs). Never a tab that
+// is not in here.
+const _ownTargets = createOwnTargetRegistry({
+  file: resolve(LOOP_DATA_DIR, 'browser-own-targets.json'),
+  log: (line) => console.warn(`[browser] ${line}`),
+  // In use: a tab of a session that is still registered (a retired session left the registry before anything else).
+  inUse: (page) => {
+    for (const session of browserSessions.values()) {
+      for (const entry of session.tabs?.values?.() || []) if (entry?.page === page) return true;
+    }
+    return false;
+  },
+});
+
+/**
+ * Records the tab `page` as SynaBun's own in the browser `session` drives (a MoreLogin or local profile by its id,
+ * the attached Chrome), by its DevTools target id. Best effort and bounded: a tab whose id could not be read is
+ * never closed by its id later. Launched browsers end with their session and are not recorded.
+ */
+async function noteOwnTab(session, page) {
+  const key = ownTargetProfileKey({ profileMode: session?._profileMode, envId: session?._mlEnvId });
+  if (!key || !page) return null;
+  try {
+    const targetId = await pageTargetId(session.context, page);
+    if (targetId) {
+      _ownTargets.note(key, targetId, { page });
+      // Closed by anyone (the owner, the page itself, a close of SynaBun's): forgotten once its browser no longer lists
+      // it. The page's close event alone is not enough: it also comes when the connection to the browser ends.
+      const browser = ownTabBrowserOf(session, page);
+      if (typeof page.once === 'function') page.once('close', () => { _ownTabCloses.seen(key, targetId, browser); });
+    }
+    return targetId || null;
+  } catch { return null; }
+}
+
+/** The Playwright browser a session's tab lives in: the connection its close is checked over. */
+function ownTabBrowserOf(session, page) {
+  try { return session?.browser || session?.context?.browser?.() || page?.context?.()?.browser?.() || null; } catch { return null; }
+}
+
+/**
+ * The targets the browser `browser` has now, asked over its own Playwright connection (it is the browser the tab was
+ * opened in), or null when it cannot be asked: disconnected, or no answer within `timeoutMs` per step.
+ */
+async function listBrowserTargetIds(browser, { timeoutMs = 2_000 } = {}) {
+  if (!browser || typeof browser.newBrowserCDPSession !== 'function' || browser.isConnected?.() === false) return null;
+  let cdp = null;
+  try {
+    cdp = await withBrowserOperationDeadline(browser.newBrowserCDPSession(), timeoutMs, 'Opening a browser CDP session', { onLateResolve: (late) => late?.detach?.() });
+    const { targetInfos = [] } = await withBrowserOperationDeadline(cdp.send('Target.getTargets'), timeoutMs, 'Listing the tabs of the browser');
+    return targetInfos.map((target) => target.targetId);
+  } catch { return null; } finally { if (cdp) cdp.detach().catch(() => {}); }
+}
+
+// A recorded tab that was closed leaves the registry once its browser confirms it (lib/browser-own-targets.js
+// createOwnTabCloseWatch). A MoreLogin session is never reaped for idleness and lives for hours while loops open and
+// close tabs in it: without this, each closed tab stayed in browser-own-targets.json and in the page map until the
+// next new attachment to the profile, and a restart's close asked for tabs long gone.
+const _ownTabCloses = createOwnTabCloseWatch({
+  registry: _ownTargets,
+  list: (browser) => listBrowserTargetIds(browser),
+  log: (line) => console.warn(`[browser] ${line}`),
+});
+
+/** SynaBun closed the tab `page` of `session`: its entry goes once the browser no longer lists it. */
+function noteOwnTabClosed(session, page) {
+  const key = ownTargetProfileKey({ profileMode: session?._profileMode, envId: session?._mlEnvId });
+  const targetId = key && page ? _ownTargets.targetIdOf(page) : null;
+  return targetId ? _ownTabCloses.seen(key, targetId, ownTabBrowserOf(session, page)) : false;
+}
+
+/**
+ * What the network guard of profile `envId` is told about a page whose target never answers
+ * (lib/browser-network-guard.js registerBrowserNetworkEndpoint): whose tab it is, and that an orphan was closed.
+ */
+function ownTargetGuardOptions(envId) {
+  const key = ownTargetProfileKey({ profileMode: 'morelogin', envId });
+  return {
+    pageOwner: (targetInfo) => _ownTargets.classify(key, targetInfo?.targetId),
+    onOrphanClosed: (targetInfo) => {
+      _ownTargets.forget(targetInfo?.targetId);
+      console.warn(`[browser] ${describeProfile(String(envId), _moreLoginEnvNames.get(String(envId)) || null)}: closed a frozen tab SynaBun had opened for a session that ended (target ${targetInfo?.targetId}); the profile's network protection could not be installed while it was open`);
+    },
+  };
+}
+
+/**
+ * SynaBun attached to the browser of profile `envId`: its first tab there is recorded as its own, and the tabs
+ * recorded for that profile that its browser no longer has are forgotten (the profile was restarted since, or they
+ * were closed). The second part runs on its own and never holds the session up.
+ */
+async function adoptProfileBrowser(envId, browser, context, page) {
+  const key = ownTargetProfileKey({ profileMode: 'morelogin', envId });
+  await noteOwnTab({ context, _profileMode: 'morelogin', _mlEnvId: String(envId) }, page);
+  void (async () => {
+    let cdp = null;
+    try {
+      cdp = await withBrowserOperationDeadline(browser.newBrowserCDPSession(), 2_000, 'Opening a browser CDP session', { onLateResolve: (late) => late?.detach?.() });
+      const { targetInfos = [] } = await withBrowserOperationDeadline(cdp.send('Target.getTargets'), 2_000, 'Listing the tabs of the browser');
+      _ownTargets.prune(key, targetInfos.map((target) => target.targetId));
+    } catch { /* kept until they expire */ } finally { if (cdp) cdp.detach().catch(() => {}); }
+  })();
+}
+
+/**
+ * A session that is retired because it stopped answering (its browser stays open: a MoreLogin profile, the user's
+ * Chrome): the tabs SynaBun opened for it are closed with the browser-level Target.closeTarget, which a frozen tab
+ * cannot hold up, over a fresh connection first (the session's own may be what is stuck). Before 2026-11-29 such a
+ * session only disconnected and its tabs stayed; a frozen one then failed every later launch on the profile. Only
+ * tabs recorded as SynaBun's own, never the owner's; the browser keeps a window (closeOwnTargets). Bounded, never throws.
+ */
+async function retireSessionOwnTabs(session, sessionId, { forOwner } = {}) {
+  try {
+    const key = ownTargetProfileKey({ profileMode: session._profileMode, envId: session._mlEnvId });
+    if (!key) return null;
+    // `forOwner` (a key, or null for the owner's page): a retirement decided on one tab alone closes only that caller's
+    // tabs and the ones nobody owns, never another run's, which may still be working (review of 2026-11-29, finding 3).
+    // An unowned tab of a session a page watches is the owner's working tab: it stays too.
+    const owned = new Map();
+    for (const [owner, tabId] of session._tabOwners || []) owned.set(tabId, [...(owned.get(tabId) || []), owner]);
+    const closable = ([tabId]) => {
+      if (forOwner === undefined) return true;
+      const owners = owned.get(tabId) || [];
+      if (owners.length === 0) return (session.clients?.size || 0) === 0;
+      return owners.every((owner) => owner === forOwner);
+    };
+    const entries = [...(session.tabs?.entries() || [])].filter(closable);
+    const pages = [...new Set(entries.map(([, entry]) => entry?.page))].filter((page) => page && synabunOpenedPages.has(page));
+    const targetIds = pages.map((page) => _ownTargets.targetIdOf(page)).filter((id) => id && _ownTargets.owns(key, id));
+    if (targetIds.length === 0) return null;
+    const openers = [];
+    // The port the session remembered may belong to another browser by now: what that one lists is trusted only when
+    // it holds a tab recorded for this profile (closeOwnTargets `known`). The session's own connection is that browser.
+    if (session._mlDebugPort) openers.push(() => connectGuardCdp(`http://127.0.0.1:${session._mlDebugPort}`, { timeoutMs: 3_000 }));
+    openers.push({ open: () => session.browser.newBrowserCDPSession(), sameBrowser: true });
+    const result = await closeOwnTargets(openers, targetIds, { known: _ownTargets.list(key), log: (line) => console.warn(`[browser] retiring session ${sessionId}: ${line}`) });
+    for (const id of result.closed) _ownTargets.forget(id);
+    // The empty tab that keeps the window is SynaBun's too: nothing works in it.
+    if (result.placeholder) _ownTargets.note(key, result.placeholder);
+    console.warn(`[browser] Retired session ${sessionId}: closed ${result.closed.length} of the ${targetIds.length} tab(s) SynaBun had opened in it`
+      + `${result.placeholder ? '; an empty tab was opened first so the browser keeps its window' : ''}`
+      + `${result.kept ? '; one stays open so the browser keeps its window' : ''}`
+      + `${result.pending.length ? `; ${result.pending.length} not seen closed (the next launch on this browser closes a frozen one)` : ''}`
+      + `${result.unverified?.length ? `; ${result.unverified.length} kept as SynaBun's: no browser that answered could be shown to be theirs` : ''}`
+      + `${result.via === null && !result.unverified?.length ? `; the browser could not be reached (${result.error || 'no connection'})` : ''}`);
+    return result;
+  } catch (error) {
+    console.warn(`[browser] Closing the tabs of retired session ${sessionId} failed: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * The launch recovery restarts profile `envId` (lib/morelogin-launch-recovery.js `closeOwnTabs`): right before the
+ * stop, every tab recorded as SynaBun's own in that profile is closed with the browser-level Target.closeTarget over
+ * the profile's DevTools port. MoreLogin reopens a profile's tabs at its next start, under new target ids that nothing
+ * knows as SynaBun's, so a frozen tab left open at the stop came straight back (review of 2026-11-29, finding 2). It
+ * runs only after the recovery found no other automation and no page of the owner's in the profile; only recorded
+ * tabs, never the owner's. The browser keeps a window (closeOwnTargets opens an empty tab first when SynaBun's are
+ * its only ones): a browser left with no window closes itself on Windows, before SynaBun's stop is marked as its own,
+ * and could be read as a close outside SynaBun. Bounded per step; the recovery bounds the whole and never waits on it.
+ */
+async function closeRecordedTabsBeforeRestart(envId) {
+  const key = ownTargetProfileKey({ profileMode: 'morelogin', envId });
+  const targetIds = key ? _ownTargets.list(key) : [];
+  if (targetIds.length === 0) return { asked: 0, closed: [], pending: [], kept: null, placeholder: null, error: null };
+  let port = null;
+  try { port = moreLogin.runningDebugPort(await moreLogin.profileStatus(envId, { ..._moreLoginOpts(), timeout: 3000 })); } catch { port = null; }
+  if (!port) {
+    for (const session of browserSessions.values()) if (sessionServesMoreLoginEnv(session, envId) && session._mlDebugPort) { port = session._mlDebugPort; break; }
+  }
+  if (!port) return { asked: targetIds.length, closed: [], pending: targetIds, kept: null, placeholder: null, error: 'the profile\'s DevTools port is not known' };
+  // Only on the word of a browser that holds one of the tabs recorded there (closeOwnTargets `known`): a port that
+  // belongs to another browser by now lists none of them, and nothing is then taken as closed or forgotten.
+  const result = await closeOwnTargets([() => connectGuardCdp(`http://127.0.0.1:${port}`, { timeoutMs: 2_000 })], targetIds, {
+    timeoutMs: 2_000, known: targetIds, log: (line) => console.warn(`[morelogin] launch recovery: ${describeProfile(String(envId), _moreLoginEnvNames.get(String(envId)) || null)}: ${line}`),
+  });
+  for (const id of result.closed) _ownTargets.forget(id);
+  if (result.placeholder) _ownTargets.note(key, result.placeholder);
+  return { asked: targetIds.length, ...result };
 }
 
 // ── Who a browser request is (lib/terminal-tokens.js) ──
@@ -41481,6 +41889,9 @@ process.on('exit', () => {
   try { flushWhiteboardSync(); } catch {}
   try { flushCostDataSync(); } catch {}
   try { memoryMap.flushSync(); } catch {}
+  // The tabs SynaBun opened, by target id (lib/browser-own-targets.js): written behind, so a write still waiting is
+  // done now. A crash that skips this loses only entries, never adds a wrong one.
+  try { _ownTargets.flush(); } catch {}
   // The Assistant's session records (a rename among them): this handler runs before the Assistant's own
   // exit handler, which the SIGKILL below never lets run.
   try { _assistantRuntime?.flushIndex?.(); } catch {}

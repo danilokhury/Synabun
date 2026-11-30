@@ -1,3 +1,16 @@
+# SynaBun v.2.4.7
+
+This release fixes scheduled runs that kept failing on a MoreLogin profile after one of its tabs froze. SynaBun now cleans up its own frozen tabs, recovers the profile by itself where it safely can, and tells you when a profile's launches keep failing.
+
+## 🛠 Fixed
+
+- **A frozen tab no longer blocks a MoreLogin profile.** When a tab SynaBun had opened stopped answering, every later scheduled run on that profile could fail at launch with a "Network guard" timeout until you stopped the profile by hand. SynaBun now closes the tabs it opened for a session that stopped answering, and closes a frozen tab it left behind the next time it connects to the profile. Tabs you opened yourself are never closed.
+- **A blocked profile is restarted once, then retried.** When a scheduled run or a loop cannot start because the profile's browser does not answer, SynaBun restarts that profile once and tries again. It does not restart a profile that another automation is working in or that you have open in SynaBun, never switches to another profile or browser, and restarts a profile at most three times in 24 hours so it does not use up your MoreLogin daily launches.
+- **You are told when a profile keeps failing.** After two failed launches in a row on the same profile, SynaBun shows one notice with the profile, the runs that failed, the error, what SynaBun already tried and how to fix it. The notice goes away when a launch on that profile works again or when you dismiss it.
+- **Other runs keep their tabs.** When one run's tab fails, SynaBun closes only that run's tabs. Tabs that belong to other runs in the same browser session, which may be in the middle of an upload, stay open.
+
+---
+
 # SynaBun v.2.4.6
 
 Agents Studio gets a Work view that gathers everything your workers need from you. This release also fixes a Safari web app that kept showing "Connection Failed", Claude Code signing out on Windows, and long freezes when opening large Codex threads.

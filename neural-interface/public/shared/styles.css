@@ -30012,6 +30012,23 @@
 .update-check-toast:not(.crash-notice) ~ .crash-notice,
 .crash-notice:has(~ .update-check-toast:not(.crash-notice)) { bottom: auto; top: 64px; }
 @media (prefers-reduced-motion: reduce) { .crash-notice { transition: none; } }
+/* The notice that launches keep failing on a browser profile (ui-launch-block-notice.js): the crash notice's toast,
+   one per profile, stacked at the top right so the bottom right stays the update toasts' and the crash notice's. */
+.launch-block-stack {
+  position: fixed;
+  top: 64px;
+  right: 20px;
+  z-index: 300050;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-sm, 8px);
+  max-height: calc(100vh - 84px);
+  overflow-y: auto;
+  pointer-events: none;
+}
+.launch-block-stack .launch-block-notice { position: static; max-height: none; pointer-events: auto; }
+.launch-block-notice .launch-block-error { color: var(--t-primary); }
+.launch-block-notice .launch-block-did { margin-top: 6px; }
 /* The banner of a degraded owner authority (ui-owner-authority.js): the update toast's glass and type (DESIGN.md
    `toast`), at the top centre of the page so it never meets the bottom-right toasts, which replace each other (it is
    not an .update-check-toast for that reason), non-modal (nothing behind it is blocked), with the warning tint of the
