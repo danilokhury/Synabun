@@ -124,6 +124,8 @@ function handleProcessFailure(label, failure) {
   // job is skipped and the server stays up.
   if (isMemoryStoreRefusal(error)) { noteMemoryStoreRefusal(label, error); return; }
   console.error(`${label}:`, failure);
+  // The crash report of this end, written by this thread before it goes (reportServerFatal below).
+  reportServerFatal(label, error);
   process.exit(1);
 }
 
@@ -498,7 +500,7 @@ import {
   getFbActionBudget, getFbEngagementTier, FB_ACTION_TYPES,
 } from './lib/db.js';
 import { drainSessionJobs, runSessionJob, setSessionJobStoreGate } from './lib/session-cache-worker.js';
-import { beginActivity, beginBlockingWork, instrumentSqlite, markActivity, sizedLabel, startLoopStallMonitor, timeBlockingWork } from './lib/loop-stall.js';
+import { beginActivity, beginBlockingWork, instrumentSqlite, lastActivityLabel, markActivity, sizedLabel, startLoopStallMonitor, timeBlockingWork } from './lib/loop-stall.js';
 import { createLineBuffer } from './lib/line-buffer.js';
 import { createHealthCount } from './lib/health-count.js';
 import { createRecallImpact } from './lib/recall-impact.js';
@@ -510,7 +512,7 @@ setSessionJobStoreGate(() => (memoryStoreGate.open() ? null : memoryStoreGate.fo
 
 // A stall of 3 s or more also says how many secrets the scrubbers look for: their cost once grew with that number
 // (lib/terminal-token-redaction.js), and a count that only grows is a leak worth seeing in the same line.
-startLoopStallMonitor({ detail: () => `known secrets ${knownSecretCount()}` });
+const stallMonitor = startLoopStallMonitor({ stack: false, detail: () => `known secrets ${knownSecretCount()}` });
 // A stall line names the slowest synchronous SQLite statement it held (off: SYNABUN_LOOP_STALL_SQL=off).
 instrumentSqlite();
 import {
@@ -571,6 +573,74 @@ startedAllowedHosts.restore();
 
 const app = express();
 const SERVER_BOOT_ID = randomUUID();
+
+// ── Crash reports (../lib/crash-process.js, docs/crash-logs.md) ──
+//
+// This process's black box (lib/crash-blackbox.js): started here, before anything else of the server exists, so a
+// start that dies half-way leaves one. It records, off this thread, what a crash report needs and a native crash
+// leaves no time to say: memory and event-loop delay every 5 s, the route pattern of each request, every child
+// process (program and flags), counts of what is open, the loaded modules. A JavaScript failure is reported by this
+// process itself (handleProcessFailure → reportServerFatal); a native crash, a kill and a hang by the supervisor,
+// from the box (lib/server-supervisor.js). A stop that was asked for leaves neither a box nor a report.
+// SYNABUN_CRASH_REPORTS=off turns all of it off.
+import { attachPendingWindowsEvents, attachWindowsShutdown, startCrashGuard, sweepUncleanEnds } from '../lib/crash-process.js';
+import { crashPaths as crashReportPaths } from '../lib/crash-reports.js';
+import { createCrashReportsApi } from './lib/crash-reports-api.js';
+let _crashStopping = false;   // a stop, a restart or an update was asked for: what follows is no crash
+let _crashStateOn = false;    // the server's registries exist (set as it starts listening)
+const _crashApp = (() => {
+  let version = '';
+  try { version = String(JSON.parse(readFileSync(resolve(__dirname, '..', 'package.json'), 'utf-8')).version || ''); } catch {}
+  const runtime = packagedRuntime();
+  return { version, install: runtime?.shell ? 'desktop' : runtime ? 'app' : isGlobalInstall() ? 'npm' : 'git' };
+})();
+const _crashGuard = (() => {
+  if (process.env.SYNABUN_CRASH_REPORTS === 'off') return null;
+  try {
+    return startCrashGuard({
+      role: 'server',
+      dataHome: getDataHome(),
+      app: _crashApp,
+      mode: 'worker',
+      bootId: SERVER_BOOT_ID,
+      children: true,
+      state: () => (_crashStateOn ? crashStateCounts() : null),
+      activity: () => lastActivityLabel(),
+    });
+  } catch (err) {
+    console.warn(`[crash] the crash black box did not start: ${err?.message || err}`);
+    return null;
+  }
+})();
+// Counts of what is open, for the box: numbers only, read from what the server already keeps in memory (never a
+// file: the loop counter of /api/system/activity reads the loop files and is left out here).
+function crashStateCounts() {
+  const sources = systemActivitySources();
+  delete sources.loop;
+  const counts = {};
+  for (const item of collectActivity(sources).busy) counts[item.kind] = item.count;
+  counts.loops = (_nativeLoopRuntime?.list?.({ activeOnly: true }) || []).length;
+  counts.terminals = terminalSessions.size;
+  counts.browserSessions = browserSessions.size;
+  return counts;
+}
+function reportServerFatal(label, error) {
+  try {
+    // An error on the way out of a stop that was asked for is the end of that stop, not a crash.
+    if (_crashStopping || !_crashGuard) return;
+    const result = _crashGuard.reportFatal(error, label === 'Unhandled rejection' ? 'unhandledRejection' : 'uncaughtException');
+    if (result?.ok) console.error(`[crash] Crash report ${result.id} written: ${result.textPath || result.jsonPath}`);
+    else console.error(`[crash] The crash report could not be written: ${result?.error || 'unknown'}`);
+  } catch { /* the process ends either way */ }
+}
+/** A stop of this server was asked for (noteRequestedStop, a restart): said in the box at once. */
+function noteCrashStop(reason) {
+  if (_crashStopping) return;
+  _crashStopping = true;
+  try { terminalHost.stopping(); } catch {}
+  try { _crashGuard?.stopping(reason); } catch {}
+}
+// (Its request middleware is registered below, after the Host rule and the guest checks: nothing comes before those.)
 let _nativeLoopRuntime = null;
 // Main assistant (bottom CLI region): brains + orchestration. Wired after the
 // native loop runtime exists; see the "Main assistant" block below.
@@ -669,6 +739,13 @@ function isGuestRequest(req) {
 // match it (letter case, percent-escapes, a doubled slash, `;` parameters), not on the path as it was written.
 app.use(requestGates.adminOnly);
 app.use(requestGates.features);
+// The crash black box (above): every finished request as its route pattern, never a URL, a query or a body. The
+// health probe and the files a page loads are left out. Answers nothing, and comes before every route.
+if (_crashGuard) {
+  app.use(_crashGuard.requestMiddleware({
+    skip: (route, req, res) => route === '/api/health' || (route === '(no route)' && res.statusCode < 400) || res.statusCode === 304,
+  }));
+}
 // Owner authority by peer-process identity (lib/peer-identity.js): for a request that asks for the page secret or
 // carries it, for one of the owner's writes (lib/owner-authority.js), and for one with a brain credential, the process
 // at the other end of the connection is looked up in the kernel's TCP table (macOS netstat, ~4 ms per new
@@ -712,8 +789,9 @@ import {
 import { createOpencodeCompletionEngine } from './lib/editor-completion-opencode.js';
 import { createEndpointCompletionEngine } from './lib/editor-completion-endpoint.js';
 import { ownerRouteGuard } from './lib/http-guards.js';
-import { createBridgeStore, createExtensionBridge } from './lib/browser-extension-bridge.js';
+import { createBridgeStore, createExtensionBridge, EXTENSION_ID } from './lib/browser-extension-bridge.js';
 import { createExtensionAdapter } from './lib/browser-extension-adapter.js';
+import { browserRunningState, createExtensionLauncher, findExtensionHomes, runLaunchPlan } from './lib/browser-extension-launch.js';
 import { detectBrowsers } from './lib/browser-default.js';
 import { compareVersions } from './lib/browser-extension-folder.js';
 import { createExtensionPackage } from './lib/browser-extension-package.js';
@@ -2538,6 +2616,8 @@ let _stopAnnounced = false;
 let _stopOverridesRestart = false;
 let _stopOverridingReason = null; // the stop that called a restart off
 function noteRequestedStop(reason) {
+  // Asked for, whatever comes next: the crash black box says so at once (noteCrashStop).
+  noteCrashStop(reason);
   if (reason === 'restart') return null;
   if (_restartRequestedAt && !_stopOverridesRestart) {
     _stopOverridesRestart = true;
@@ -2730,6 +2810,7 @@ function requestServerRestart() {
     return { ok: true, message: 'Server restarting...', supervised, bootId: SERVER_BOOT_ID, at: _restartRequestedAt, already: true };
   }
   console.log('[server] Restart requested.');
+  noteCrashStop('restart');
   _restartRequestedAt = Date.now();
   const answer = { ok: true, message: 'Server restarting...', supervised, bootId: SERVER_BOOT_ID, at: _restartRequestedAt };
   // Every open window is told before anything is torn down, so each one shows
@@ -19002,9 +19083,9 @@ const loginStart = createLoginStart({
   log: (line) => console.log(`[app] ${line}`),
 });
 app.use('/api/system/app', createAppControlsApi({
-  store: appSettings,
+  store: appSettings, stallMonitor, broadcast: broadcastSync,
   loginStart,
-  folders: { data: DATA_HOME, logs: join(DATA_HOME, 'data') },
+  folders: { data: DATA_HOME, logs: join(DATA_HOME, 'data'), 'crash-reports': crashReportPaths(DATA_HOME).dir },
   install: PACKAGED_RUNTIME?.shell ? 'desktop' : INSTALL_KIND,
   isGuestRequest,
   port: () => PORT,
@@ -19021,6 +19102,17 @@ app.use('/api/system/crash-notice', createCrashNoticeApi({
   broadcast: (message) => broadcastSync(message),
   // A public address the crashed server's cloudflared may still hold open (sweepLeftoverTunnels).
   leftovers: () => tunnelLeftovers(),
+  log: (line) => console.log(line),
+}));
+
+// The crash reports themselves (lib/crash-reports-api.js; ../lib/crash-reports.js): the owner's pages list them,
+// read one and copy it, and only the owner's page deletes one or clears them. Agents read them through the MCP tool
+// `crash_log`, which reads the files itself and has no deleting action.
+app.use('/api/system/crash-reports', createCrashReportsApi({
+  dataHome: DATA_HOME,
+  guard: ownerRouteGuard({ isGuestRequest, port: PORT, allowedOrigins: publicWebOrigins, refuseCrossSite: true, ownOriginsOnly: true, requireOrigin: true }),
+  pageSession: _pageSession,
+  broadcast: (message) => broadcastSync(message),
   log: (line) => console.log(line),
 }));
 
@@ -28891,6 +28983,8 @@ const TERMINAL_GRACE_PERIOD_MS = 30 * 60 * 1000; // 30 min before orphaned PTY i
 // sessions through a node-pty-shaped proxy. SYNABUN_PTY_HOST=inproc runs the
 // same core inside this process (kill switch / fallback).
 const terminalHost = createPtyHostManager({
+  dataHome: process.env.SYNABUN_CRASH_REPORTS === 'off' ? null : getDataHome(),
+  app: _crashApp,
   config: { imagesDir: IMAGES_DIR, graceMs: TERMINAL_GRACE_PERIOD_MS },
 });
 terminalHost.start();
@@ -29075,6 +29169,7 @@ async function freshTerminalPath(base = process.env) {
 }
 
 function createTerminalSession(profile, cols, rows, cwd, opts = {}) {
+  if (!terminalHost.ready && !terminalHost.ptyAvailable) throw new Error(terminalHost.ptyError);
   if (terminalHost.ready && !terminalHost.ptyAvailable) {
     throw new Error('Terminal not available: node-pty failed to load. Run: cd neural-interface && npm run postinstall');
   }
@@ -33563,7 +33658,7 @@ function extensionRunsActive() {
 }
 const extensionBridge = createExtensionBridge({
   runsActive: extensionRunsActive,
-  onConnected: version => extensionUpdate.connected(version),
+  onConnected: version => { extensionUpdate.connected(version); extensionLauncher.connected(); },
   updateStatus: version => {
     const disk = extensionPackage.status();
     return { version: !disk.needs && disk.folderVersion && compareVersions(version, disk.folderVersion) < 0 ? disk.folderVersion : null };
@@ -33575,6 +33670,21 @@ const extensionBridge = createExtensionBridge({
   store: createBridgeStore(resolve(DATA_HOME, 'browser-extension', 'bridge.json')),
   log: record => console.log('[extension-bridge]', JSON.stringify(record)),
   onInventory: state => extensionAdapter.sync(state),
+});
+// A closed AI browser in extension mode (docs/browser-extension-bridge.md → When the browser is closed): every
+// acquisition and operation of the extension adapter waits on this one launcher, which starts the browser and profile
+// the extension is paired in (and no other), or opens one window of that profile when the browser runs without one,
+// shares one attempt between callers and waits for the bridge, bounded. The
+// profile it saw connected for the current pairing is kept next to the pairing (outside data/, 0600).
+const extensionLauncher = createExtensionLauncher({
+  bridge: extensionBridge,
+  homes: () => findExtensionHomes({ platform: process.platform, home: os.homedir(), env: process.env, extensionId: EXTENSION_ID }),
+  running: home => browserRunningState(process.platform, home.userDataDir),
+  launch: plan => runLaunchPlan(plan),
+  // Only while the extension is the default browser: a session left from before a switch starts nothing.
+  active: () => loadBrowserConfig().connectMode === 'extension',
+  store: createBridgeStore(resolve(DATA_HOME, 'browser-extension', 'home.json')),
+  log: record => console.log('[extension-bridge]', JSON.stringify(record)),
 });
 // Page JavaScript in the owner's everyday browser (browser_evaluate through the extension) is held to what the
 // Playwright evaluate route holds a loop's tab to, so an extension session is no way around either: the X publish gate
@@ -33601,6 +33711,7 @@ const extensionAdapter = createExtensionAdapter({
   // browser_content markdown in extension mode: the Playwright route's own converter (nhm, below), called per request.
   htmlToMarkdown: html => nhm.translate(html),
   selected: req => loadBrowserConfig().connectMode === 'extension' && !runMoreLoginPin(browserCaller(req).id),
+  ensureConnected: options => extensionLauncher.ensure(options),
 });
 // The extension folder the owner loads (DATA_HOME/browser-extension/unpacked). Its files are the one package this
 // release pins (lib/browser-extension-pin.js), downloaded from synabun.ai and verified (lib/browser-extension-package.js):
@@ -34775,7 +34886,7 @@ function isDroppableSidepanelProviderEvent(message) {
 function broadcastSync(message, excludeWs = null) {
   const data = JSON.stringify(message);
   const messageType = String(message?.type || '');
-  const ownerOnly = ['sidepanel:', 'schedule:', 'schedule-group:', 'quick-timer:', 'assistant:', 'whatsapp:', 'editor:', 'skills:', 'crash-notice:']
+  const ownerOnly = ['sidepanel:', 'schedule:', 'schedule-group:', 'quick-timer:', 'assistant:', 'whatsapp:', 'editor:', 'freeze-diagnostics:', 'skills:', 'crash-notice:', 'crash-reports:']
     .some((prefix) => messageType.startsWith(prefix));
   const dropUnderBackpressure = isDroppableSidepanelProviderEvent(message);
   let sent = 0;
@@ -40730,6 +40841,20 @@ reloadConfig();
 
 const httpServer = app.listen(PORT, async () => {
   markActivity('startup:listen');
+  // The crash black box may count what is open from here: the registries exist.
+  _crashStateOn = true;
+  try { _crashGuard?.note('listening', { port: Number(PORT) || 0 }); } catch {}
+  // Without a supervisor nobody else reports an earlier run that ended unseen: this start does (a supervised one
+  // leaves it to setup.js, which has nothing else to do). Never waited for.
+  if (_crashGuard && process.env.SYNABUN_SUPERVISED !== '1') {
+    setTimeout(() => {
+      try {
+        const written = sweepUncleanEnds(DATA_HOME, { self: { role: 'server', pid: process.pid }, app: _crashApp });
+        for (const item of written) console.log(`[crash] an earlier run ended without a clean stop (${item.role}, ${item.kind}): crash report ${item.id}`);
+        attachWindowsShutdown(DATA_HOME, written).then(() => attachPendingWindowsEvents(DATA_HOME)).catch(() => {});
+      } catch (err) { console.warn(`[crash] the sweep of earlier runs failed: ${err?.message || err}`); }
+    }, 5000).unref();
+  }
   scheduleScratchRetention(DATA_HOME, () => ({
     dispatcher: _assistantDispatcher, runtime: _nativeLoopRuntime, scheduled: _runningScheduledLoops, closing: _shutdownInProgress,
   }));
@@ -41895,6 +42020,9 @@ process.on('exit', () => {
   // The Assistant's session records (a rename among them): this handler runs before the Assistant's own
   // exit handler, which the SIGKILL below never lets run.
   try { _assistantRuntime?.flushIndex?.(); } catch {}
+  // The crash black box: a stop that was asked for leaves none; any other end leaves it, with its last line, for
+  // the supervisor (or the next start) to put the report together. Before either way out below.
+  try { _crashGuard?.end({ clean: _crashStopping, reason: 'exit', code: Number.isInteger(process.exitCode) ? process.exitCode : null }); } catch {}
   if (_preserveExitCode) return;
   try { process.kill(process.pid, 'SIGKILL'); } catch {}
 });

@@ -153,6 +153,26 @@ button, details, pre { -webkit-app-region: no-drag; app-region: no-drag; }
   user-select: text;
 }
 
+/* The crash report of the server's end: where its file is (selectable, to copy the path), and what to do with it. */
+.report {
+  margin: 12px 0 0;
+  max-width: 68ch;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.report[hidden] { display: none; }
+.report p { margin: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.report .report-file { color: var(--text); -webkit-user-select: text; user-select: text; }
+.report .report-hint { margin-top: 4px; }
+.report p:empty { display: none; }
+
+.action-note {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.action-note:empty { display: none; }
+
 [data-state="failed"] .heading,
 [data-state="incomplete"] .heading { color: var(--danger); }
 [data-state="conflict"] .heading { color: var(--warning); }

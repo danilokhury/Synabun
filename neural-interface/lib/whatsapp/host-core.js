@@ -142,6 +142,11 @@ export function createHostCore({
   let retryAt = null;
   let sock = null;
   let gen = 0;
+  // WhatsApp refused the WhatsApp Web version (405): {state, checks} (protocol.js VERSION_CHECK_STATES)
+  // from that close until the connection opens or the session ends; null at every other time.
+  let versionCheck = null;
+  let versionCheckGen = null;       // the socket generation a version check under way will connect for
+  let forceVersionCheck = true;     // the first 405 after an explicit connect asks at once, whatever an earlier run left
   let session = null; // {purpose, mode, method, phone, qrCount, pairingRequested}
   let owner = createOwnerState({ mode: 'self' });
   let awaitingConfirmUntil = null;
@@ -276,6 +281,7 @@ export function createHostCore({
       awaitingConfirmUntil,
       claim: claim ? { active: claim.active, expiresAt: claim.expiresAt, attemptsLeft: claim.attemptsLeft } : null,
       lastError,
+      ...(versionCheck ? { versionCheck: { ...versionCheck } } : {}),
     };
   }
 
@@ -531,7 +537,9 @@ export function createHostCore({
   function onOpen() {
     retryAt = null;
     clearTimer('reconnect');
-    setTimer('stable', () => policy.noteStable(), STABLE_OPEN_MS);
+    versionCheck = null;
+    // Connected long enough: the ladder starts over, and so do the version checks of a 405 episode.
+    setTimer('stable', () => { policy.noteStable(); adapter.forgetVersionChecks(store); }, STABLE_OPEN_MS);
     const fresh = session?.purpose === 'link';
     if (fresh) {
       store.meta.set('mode', session.mode);
@@ -585,6 +593,7 @@ export function createHostCore({
     const linking = session?.purpose === 'link' && !isLinked();
     const c = adapter.classifyDisconnect(error, { linking, DisconnectReason: runtime.mod.DisconnectReason });
     lastDisconnect = { reason: c.reason, code: c.code, at: now() };
+    versionCheck = null; // a 405 below starts it again
     if (shuttingDown) return;
     if (!session) {
       setState(isLinked() ? CONN.IDLE : CONN.UNLINKED);
@@ -607,18 +616,10 @@ export function createHostCore({
       }
       case 'refresh_version': {
         noteDisconnect(c, 'recovering automatically (checking the WhatsApp Web version)');
-        const g = gen;
-        adapter.refreshVersion({ runtime, store, now }).then((refreshed) => {
-          if (g !== gen || shuttingDown || !session) return;
-          if (refreshed) {
-            counters.reconnects += 1;
-            openSocket();
-          } else if (session.purpose === 'link' && !isLinked()) {
-            stopWith(CONN.LINK_EXPIRED, 'outdated_version', { wipe: true });
-          } else {
-            scheduleReconnect();
-          }
-        }, () => { if (g === gen) scheduleReconnect(); });
+        // A link attempt is asked for by hand, and so was the connect before the first 405: neither waits out an earlier check.
+        const force = linking || forceVersionCheck;
+        forceVersionCheck = false;
+        checkVersion({ force, linking });
         return;
       }
       case 'backoff':
@@ -630,6 +631,62 @@ export function createHostCore({
     }
   }
 
+  /**
+   * WhatsApp refused the WhatsApp Web version this socket named (405): look for a newer one
+   * (adapter.refreshVersion: the live revision, bounded, never before its own wait is over), then
+   * connect. A newer version connects at once. With nothing newer a saved session tries again on
+   * the ladder, and not before the next check is allowed (so a refused version is not offered over
+   * and over); a link attempt ends, because its QR cannot work with a refused version.
+   *   force          a manual Reconnect, a link attempt, the first 405 after an explicit connect
+   *   connectAnyway  a manual Reconnect connects when the check is done, whatever it found
+   */
+  function checkVersion({ force = false, linking = false, connectAnyway = false } = {}) {
+    clearTimer('reconnect');
+    retryAt = null;
+    const g = gen;
+    versionCheckGen = g;
+    // Once the checks keep finding nothing newer it stays `stale` while the next one runs (no flicker in Settings).
+    const before = adapter.versionCheckState(store, now);
+    versionCheck = { state: before.stale ? 'stale' : 'checking', checks: before.streak };
+    setState(linking ? CONN.CONNECTING : CONN.RECONNECTING);
+    adapter.refreshVersion({ runtime, store, now, force }).then((r) => r, () => null).then((r) => {
+      if (versionCheckGen === g) versionCheckGen = null;
+      if (g !== gen || shuttingDown || !session) return;
+      if (r?.status === 'updated') {
+        // `#` keeps the revision legible: the redactor reads a bare ten-digit run as a phone number.
+        say('info', `[whatsapp] a newer WhatsApp Web version was found (revision #${r.version[2]}, from ${r.source === 'web' ? 'WhatsApp Web' : 'the Baileys repository'}): connecting with it`);
+        versionCheck = { state: 'updated', checks: 0 };
+        counters.reconnects += 1;
+        openSocket();
+        emitState();
+        return;
+      }
+      if (linking) {
+        say('warn', `[whatsapp] WhatsApp Web version check: ${versionOutcome(r)}; the link attempt ends`);
+        stopWith(CONN.LINK_EXPIRED, 'outdated_version', { wipe: true });
+        return;
+      }
+      versionCheck = { state: r?.stale ? 'stale' : 'waiting', checks: adapter.versionCheckState(store, now).streak };
+      if (connectAnyway) {
+        say('warn', `[whatsapp] WhatsApp Web version check: ${versionOutcome(r)}; connecting as asked`);
+        counters.reconnects += 1;
+        openSocket();
+        emitState();
+        return;
+      }
+      const delay = scheduleReconnect({ atLeastMs: r?.retryInMs ?? 0 });
+      say('warn', `[whatsapp] WhatsApp Web version check: ${versionOutcome(r)}; next try in ${seconds(delay)}`);
+    });
+  }
+
+  /** What a version check that stored nothing found, for the log (a source's own text is never repeated). */
+  function versionOutcome(r) {
+    const stale = r?.stale ? ' (the connector needs an update)' : '';
+    if (r?.status === 'unchanged') return `nothing newer than the version WhatsApp refused${stale}`;
+    if (r?.status === 'held') return `checked a moment ago, the next check is in ${seconds(r.retryInMs)}${stale}`;
+    return `no source answered (${String(r?.reason || 'unknown').replace(/[^a-z0-9_:]/gi, '').slice(0, 40)})${stale}`;
+  }
+
   /** One line per disconnect: its code, reason and what happens next. Never a JID, a number or a key (say redacts, and is rate limited). */
   function noteDisconnect(c, action, level = 'warn') {
     say(level, `[whatsapp] disconnected (code ${c.code ?? 'none'}, ${c.reason}): ${action}`);
@@ -639,13 +696,14 @@ export function createHostCore({
 
   /**
    * Try again after the policy's delay (`long`: 440 / 403 start at the top of
-   * the ladder). Never gives up; does nothing while shutting down or without a
+   * the ladder; `atLeastMs`: a 405 with nothing newer waits for the next version
+   * check, 300 s at most). Never gives up; does nothing while shutting down or without a
    * session (Disconnect, Unlink and shutdown cancel what is pending).
    * @returns {number} the delay, or 0 when nothing was scheduled
    */
-  function scheduleReconnect({ long = false } = {}) {
+  function scheduleReconnect({ long = false, atLeastMs = 0 } = {}) {
     if (shuttingDown || !session) return 0;
-    const { delayMs } = policy.next({ long });
+    const { delayMs } = policy.next({ long, atLeastMs });
     retryAt = now() + delayMs;
     setTimer('reconnect', () => {
       retryAt = null;
@@ -662,6 +720,7 @@ export function createHostCore({
     clearTimer('confirm');
     retryAt = null;
     session = null;
+    versionCheck = null;
     if (wipe) wipeLocal();
     setState(state, { error: reason });
     if (fatal) emit({ t: EV.FATAL, code: fatal, message: reason });
@@ -687,6 +746,7 @@ export function createHostCore({
   /** Log the device out (best effort) and wipe it. */
   async function forgetDevice() {
     session = null;
+    versionCheck = null;
     clearTimer('reconnect');
     retryAt = null;
     await logoutSocket();
@@ -1038,7 +1098,15 @@ export function createHostCore({
       const stored = storedMode();
       if (mode && stored && mode !== stored) throw hostError(ERR.MODE_MISMATCH, `this device was linked in ${stored} mode`);
       if (sock && session?.purpose === 'run') return connStatus();
+      // A version check is under way (405): it connects when it is done.
+      if (session && versionCheckGen !== null && versionCheckGen === gen) return connStatus();
       if (timerIds.reconnect && session) {
+        // Asked for while WhatsApp refuses the WhatsApp Web version: a fresh version check first
+        // (it skips the wait between checks, never the few seconds between two requests), then the connection.
+        if (lastDisconnect?.code === 405) {
+          checkVersion({ force: true, connectAnyway: true });
+          return connStatus();
+        }
         openSocket();
         return connStatus();
       }
@@ -1046,6 +1114,8 @@ export function createHostCore({
       session = { purpose: 'run', mode: stored || mode || prefs.mode || 'self' };
       policy.reset();
       lastError = null;
+      versionCheck = null;
+      forceVersionCheck = true;
       loadOwner();
       setState(CONN.CONNECTING);
       openSocket();
@@ -1067,6 +1137,7 @@ export function createHostCore({
     policy.reset();
     lastError = null;
     lastDisconnect = null;
+    versionCheck = null;
     owner = createOwnerState({ mode: linkMode });
     setState(CONN.CONNECTING);
     openSocket();
@@ -1075,6 +1146,7 @@ export function createHostCore({
 
   async function opDisconnect() {
     session = null;
+    versionCheck = null;
     closeSocket();
     clearTimer('reconnect');
     clearTimer('confirm');

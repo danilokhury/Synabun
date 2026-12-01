@@ -5,7 +5,7 @@
 //   GET  /api/system/app               { ok, install, desktop, updates: { auto }, startup: { … } }
 //   PUT  /api/system/app/updates       { auto: boolean }      the automatic update check and its badge
 //   PUT  /api/system/app/startup       { enabled: boolean }   start the server at login (lib/login-start.js)
-//   POST /api/system/app/open-folder   { which: 'data' | 'logs' }
+//   POST /api/system/app/open-folder   { which: 'data' | 'logs' | 'crash-reports' }
 //
 // Automatic updates here are the check: on (the default), the server looks for
 // a newer version when it starts and the page shows the update badge and asks
@@ -32,10 +32,17 @@ import { runProgram } from './file-explorer-system.js';
 
 export const APP_SETTINGS_DEFAULTS = Object.freeze({ autoUpdateCheck: true });
 
+/** The folders POST /open-folder opens, by name. */
+export const OPENABLE_FOLDERS = Object.freeze(['data', 'logs', 'crash-reports']);
+
+const promptAnswers = ['on', 'not-now', 'dismissed'];
+
 export function normalizeAppSettings(raw) {
   const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const out = {};
   for (const [key, value] of Object.entries(APP_SETTINGS_DEFAULTS)) out[key] = typeof source[key] === typeof value ? source[key] : value;
+  if (typeof source.freezeDiagnostics === 'boolean') out.freezeDiagnostics = source.freezeDiagnostics;
+  if (promptAnswers.includes(source.freezeDiagnosticsAnswer)) out.freezeDiagnosticsAnswer = source.freezeDiagnosticsAnswer;
   return out;
 }
 
@@ -104,13 +111,13 @@ function localRouter({ isGuestRequest, port }) {
  * @param {object} deps
  * @param {ReturnType<typeof createAppSettingsStore>} deps.store
  * @param {ReturnType<import('./login-start.js').createLoginStart>} deps.loginStart
- * @param {{ data: string, logs: string }} deps.folders
+ * @param {{ data: string, logs: string, 'crash-reports'?: string }} deps.folders
  * @param {string} deps.install         'npm' | 'git' | 'app' | 'desktop'
  * @param {(auto: boolean) => void} [deps.onAutoUpdateChange]
  * @param {(path: string) => Promise<boolean>} [deps.openFolder]
  */
 export function createAppControlsApi({
-  store, loginStart, folders, install = 'npm', onAutoUpdateChange = () => {}, openFolder = (path) => openFolderOnScreen(path),
+  store, loginStart, folders, stallMonitor, broadcast = () => {}, install = 'npm', onAutoUpdateChange = () => {}, openFolder = (path) => openFolderOnScreen(path),
   isGuestRequest = () => false, port = 3344, log = () => {},
 } = {}) {
   if (!store || !loginStart || !folders) throw new Error('createAppControlsApi needs the settings store, the login start and the folders');
@@ -124,6 +131,40 @@ export function createAppControlsApi({
   };
 
   router.get('/', (req, res) => { res.json(body()); });
+
+  if (stallMonitor) {
+    const env = process.env.SYNABUN_LOOP_STALL_STACK;
+    const forcedByEnv = env === undefined ? null : env === '1' ? 'on' : 'off';
+    const state = () => {
+      const saved = store.get();
+      return {
+        enabled: saved.freezeDiagnostics === true, effective: stallMonitor.stackEnabled,
+        forcedByEnv, promptPending: !forcedByEnv && !saved.freezeDiagnosticsAnswer, needsRestart: false,
+      };
+    };
+    const apply = () => stallMonitor.setStack(forcedByEnv ? forcedByEnv === 'on' : state().enabled,
+      forcedByEnv ? 'SYNABUN_LOOP_STALL_STACK' : 'setting');
+    let settled = Promise.resolve(apply());
+    router.get('/freeze-diagnostics', (req, res) => res.json(state()));
+    router.put('/freeze-diagnostics', ...mutating, (req, res) => {
+      if (forcedByEnv) return res.status(409).json({ ok: false, code: 'ENV_FORCED' });
+      const { enabled, answer } = req.body || {};
+      if (Object.keys(req.body || {}).length !== 1 || !(typeof enabled === 'boolean' || promptAnswers.includes(answer))) {
+        return res.status(400).json({ ok: false, code: 'BAD_REQUEST' });
+      }
+      // Each answer sees the preceding durable write, and termination completes before another start.
+      const update = settled.then(async () => {
+        if (answer && !state().promptPending) return res.json(state());
+        const patch = answer ? { freezeDiagnosticsAnswer: answer } : { freezeDiagnostics: enabled };
+        if (answer === 'on') patch.freezeDiagnostics = true;
+        store.set(patch);
+        await apply();
+        broadcast({ type: 'freeze-diagnostics:changed' });
+        res.json(state());
+      });
+      settled = update.catch(error => res.status(500).json({ ok: false, code: 'SAVE_FAILED', error: error.message }));
+    });
+  }
 
   router.put('/updates', ...mutating, (req, res) => {
     const auto = req.body?.auto;
@@ -151,7 +192,10 @@ export function createAppControlsApi({
 
   router.post('/open-folder', ...mutating, async (req, res) => {
     const which = req.body?.which;
-    if (which !== 'data' && which !== 'logs') return res.status(400).json({ ok: false, code: 'BAD_REQUEST', error: "Send { which: 'data' | 'logs' }." });
+    // A folder is named by a word of this list, never by a path. The crash reports' folder (lib/crash-reports.js)
+    // is made when it is asked for: before the first crash there is none.
+    if (!OPENABLE_FOLDERS.includes(which) || typeof folders[which] !== 'string') return res.status(400).json({ ok: false, code: 'BAD_REQUEST', error: "Send { which: 'data' | 'logs' | 'crash-reports' }." });
+    if (which === 'crash-reports') { try { mkdirSync(folders[which], { recursive: true }); } catch {} }
     const opened = await openFolder(folders[which]).catch(() => false);
     if (!opened) return res.status(422).json({ ok: false, code: 'NO_FILE_MANAGER', error: 'No file manager opened the folder.' });
     res.json({ ok: true });

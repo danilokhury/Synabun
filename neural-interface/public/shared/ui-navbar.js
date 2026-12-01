@@ -440,6 +440,7 @@ export function initNavbar() {
     ? (run) => window.requestIdleCallback(run, { timeout: LAUNCH_BLOCK_NOTICE_WITHIN_MS })
     : (run) => setTimeout(run, 1200);
   whenIdle(() => {
+    import('./ui-freeze-diagnostics.js').then((notice) => notice.initFreezeDiagnostics()).catch(() => {});
     import('./ui-launch-block-notice.js').then((notice) => notice.initLaunchBlockNotice()).catch(() => {});
   });
   // ── The banner while the server cannot identify its callers (macOS: the owner's actions are paused, 503) ──

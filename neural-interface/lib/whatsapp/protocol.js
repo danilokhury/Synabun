@@ -125,6 +125,20 @@ export const ERR = Object.freeze({
  */
 export const CONN_WARNINGS = Object.freeze({ 440: 'replaced', 403: 'forbidden' });
 
+/**
+ * conn.versionCheck.state: where the host stands after WhatsApp refused the WhatsApp Web version it
+ * named (405). `checking`: it is asking for a newer one; `updated`: it found one and is connecting
+ * with it; `waiting`: nothing newer yet (or no source answered), it asks again soon; `stale`: the
+ * sources keep answering with nothing newer, so no version can help and the connector needs an
+ * update (it still asks, at its longest wait). The field is present only while such an episode lasts:
+ * never in a ready event, never once the connection is open. That is why adding it left
+ * PROTOCOL_VERSION alone: a manager from before it (an update installed while SynaBun ran) drops
+ * only the state events of an episode, and reads every other one as before.
+ */
+export const VERSION_CHECK_STATES = Object.freeze(['checking', 'updated', 'waiting', 'stale']);
+/** What the service shows for it (status.warning), next to CONN_WARNINGS' kinds. */
+export const VERSION_WARNINGS = Object.freeze({ checking: 'outdated_version', updated: 'outdated_version', waiting: 'outdated_version', stale: 'connector_outdated' });
+
 export const LIMITS = Object.freeze({
   MAX_TEXT: 3500,
   MAX_INBOUND_TEXT: 8192,
@@ -318,6 +332,8 @@ export const CONN_SPEC = {
   awaitingConfirmUntil: (v, p) => (!p ? 'is required' : v === null || Number.isFinite(v) ? null : 'must be a time or null'),
   claim: t.objOrNull({ active: t.bool(), expiresAt: t.num(), attemptsLeft: t.num() }),
   lastError: (v, p) => (!p ? 'is required' : v === null || (typeof v === 'string' && v.length <= 200) ? null : 'must be a short string or null'),
+  // Only while WhatsApp refuses the WhatsApp Web version (405): VERSION_CHECK_STATES; `checks` in a row found nothing newer.
+  versionCheck: t.optObj({ state: t.oneOf(VERSION_CHECK_STATES), checks: (v, p) => (!p ? 'is required' : Number.isSafeInteger(v) && v >= 0 ? null : 'must be a count') }),
 };
 
 export const RUNTIME_SPEC = {

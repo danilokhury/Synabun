@@ -142,11 +142,12 @@ if (location.protocol === 'http:' && LOOPBACK.includes(location.hostname)) {
     }),
     quit: () => ipcRenderer.invoke('synabun:quit'),
     // Settings > App (src/app-prefs.mjs, src/login-item.mjs): the app's own settings, the login item as the system
-    // has it, its folders and a restart. A setting is a known name and true or false; a folder is 'data' or 'logs'.
+    // has it, its folders and a restart. A setting is a known name and true or false; a folder is 'data', 'logs' or
+    // 'crash-reports'.
     app: Object.freeze({
       state: () => appAction('state'),
       set: (key, value) => appAction('set', { key: String(key ?? ''), value: value === true }),
-      openFolder: (which) => appAction('open-folder', { which: which === 'logs' ? 'logs' : 'data' }),
+      openFolder: (which) => appAction('open-folder', { which: which === 'logs' || which === 'crash-reports' ? which : 'data' }),
       // macOS and Windows: the system's own list of login items.
       openLoginSettings: () => appAction('login-settings'),
       relaunch: () => appAction('relaunch'),

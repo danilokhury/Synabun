@@ -85,8 +85,10 @@ const RUNTIME_RECORDS = new Set([
 ]);
 // Folders of data/ no archive holds: the updater's own files, logs, bulk downloads a loop can fetch again, the
 // automation browser's Chromium profiles (locked and rewritten while it runs, with its cookies and logins; a copy
-// taken under a running browser is not a profile), and imports that were staged and never committed.
-const NEVER_DATA_DIRS = new Set(['updater', 'logs', 'youtube-downloads', 'chrome-profile', 'chrome-attach', 'browser-profiles']);
+// taken under a running browser is not a profile), imports that were staged and never committed, and the crash
+// reports with their black boxes and local dumps (lib/crash-reports.js at the package root: logs of one computer's
+// past, and a restored report would describe a crash that never happened on the install it lands in).
+const NEVER_DATA_DIRS = new Set(['updater', 'logs', 'youtube-downloads', 'chrome-profile', 'chrome-attach', 'browser-profiles', 'crash-reports']);
 const NEVER_DATA_PATHS = ['skills/staging'];
 
 const SQLITE_JOURNAL_RE = /\.(?:db|bak)-journal$/i;

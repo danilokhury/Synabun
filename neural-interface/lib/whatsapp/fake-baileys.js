@@ -6,6 +6,9 @@
 // with the errors Baileys 7.0.0-rc14 builds (a stream error, a WebSocket
 // error, a connection failure), can make socket construction throw, and
 // records every outgoing call so tests can assert who the host talked to.
+// It also plays the two places a WhatsApp Web version comes from (webFetch: the
+// sw.js of WhatsApp Web; fetchLatestBaileysVersion: Baileys' file on GitHub) and
+// a WhatsApp that refuses a version below `minRevision` with 405.
 //
 // Module state is per process: call fake.reset() between tests.
 
@@ -117,9 +120,42 @@ export async function downloadMediaMessage(message, _type, _options, ctx) {
   return Buffer.from(media.fakeData || []);
 }
 
+// What a socket names when its config carries no version (Baileys' own default).
+export const DEFAULT_VERSION = Object.freeze([2, 3000, 1027934701]);
+
+/** Baileys rc14: on any failure it RETURNS its built-in version with isLatest false; it never throws. */
 export async function fetchLatestBaileysVersion() {
   state.versionFetches += 1;
+  if (state.latestHang) return new Promise(() => {});
+  if (state.latestFail) return { version: [...DEFAULT_VERSION], isLatest: false, error: new Error('fake fetch failure') };
   return { version: [...state.latestVersion], isLatest: true };
+}
+
+/**
+ * fetch() for https://web.whatsapp.com/sw.js, scripted: `webRevision` is the revision the script names,
+ * `webBody` replaces the whole text, `webStatus` the HTTP status (a number, or a list: one per request),
+ * `webFail` is 'network' (the request rejects) or 'hang' (it never answers until it is aborted),
+ * `webDelayMs` holds every answer back that long.
+ * While `webStrict` is on, a browser User-Agent without sec-fetch-site is answered 400, as WhatsApp Web does.
+ */
+async function webFetch(url, init = {}) {
+  state.webFetches += 1;
+  const headers = {};
+  for (const [k, v] of Object.entries(init.headers || {})) headers[k.toLowerCase()] = String(v);
+  state.webRequests.push({ url: String(url), method: init.method || 'GET', headers });
+  if (state.webDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, state.webDelayMs));
+  if (state.webFail === 'network') throw new TypeError('fetch failed');
+  if (state.webFail === 'hang') {
+    return new Promise((_, reject) => {
+      init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('This operation was aborted'), { name: 'AbortError' })), { once: true });
+    });
+  }
+  const scripted = Array.isArray(state.webStatus) ? state.webStatus.shift() ?? 200 : state.webStatus;
+  const status = state.webStrict && headers['user-agent'] && !headers['sec-fetch-site'] ? 400 : scripted;
+  if (status !== 200) return new Response('<html>refused</html>', { status, headers: { 'content-type': 'text/html' } });
+  // The revision sits inside a JSON string of the real script: its quotes are escaped.
+  const body = state.webBody ?? `"use strict";self.__swData=JSON.parse(/*BTDS*/"{\\"dynamic_data\\":{\\"SiteData\\":{\\"client_revision\\":${state.webRevision},\\"push_phase\\":\\"C3\\"}}}");`;
+  return new Response(body, { status: 200, headers: { 'content-type': 'application/x-javascript; charset=utf-8' } });
 }
 
 export function makeCacheableSignalKeyStore(store) {
@@ -139,9 +175,21 @@ const state = {
   reads: [],
   pairingRequests: [],
   logouts: 0,
-  versionFetches: 0,
+  versionFetches: 0,        // fetchLatestBaileysVersion calls (the GitHub source)
   ignoredByJid: 0,
   latestVersion: [2, 3000, 1027934701],
+  latestFail: false,        // the GitHub source fails the way Baileys reports it (isLatest: false)
+  latestHang: false,        // …or never answers
+  webFetches: 0,            // requests for WhatsApp Web's sw.js (the live source)
+  webRequests: [],          // their url, method and headers
+  webRevision: 1027934701,  // the client_revision that script names
+  webBody: null,            // or its whole text
+  webStatus: 200,
+  webFail: null,            // 'network' | 'hang'
+  webDelayMs: 0,
+  webStrict: true,
+  minRevision: 0,           // WhatsApp refuses (405) a socket whose version is below this revision
+  refusedVersions: 0,       // sockets it refused that way
   failNextSend: false,
   failSockets: 0,           // makeWASocket throws this many more times
   socketFailures: 0,
@@ -275,6 +323,13 @@ function makeSocket(config) {
   process.nextTick(() => {
     if (closed) return;
     ev.emit('connection.update', { connection: 'connecting', receivedPendingNotifications: false, qr: undefined });
+    // An outdated WhatsApp Web version: the server answers the login with <failure reason="405">.
+    const revision = Array.isArray(config.version) ? config.version[2] : DEFAULT_VERSION[2];
+    if (state.minRevision && revision < state.minRevision) {
+      state.refusedVersions += 1;
+      setImmediate(() => sock.end(boom(405, 'Connection Failure', { reason: '405' })));
+      return;
+    }
     if (creds.me?.id && creds.account) {
       setImmediate(() => {
         if (closed) return;
@@ -354,6 +409,18 @@ export const fake = {
   get state() { return state; },
   get sockets() { return state.sockets; },
   current,
+  /** The fetch the adapter uses for WhatsApp Web's sw.js while this runtime is loaded (never the network). */
+  webFetch,
+  /**
+   * Script the version sources and the version WhatsApp accepts: { webRevision, webBody, webStatus,
+   * webFail, webDelayMs, webStrict, latestVersion, latestFail, latestHang, minRevision } (only the keys given change).
+   */
+  setVersions(args = {}) {
+    for (const key of ['webRevision', 'webBody', 'webStatus', 'webFail', 'webDelayMs', 'webStrict', 'latestVersion', 'latestFail', 'latestHang', 'minRevision']) {
+      if (Object.hasOwn(args, key)) state[key] = Array.isArray(args[key]) ? [...args[key]] : args[key];
+    }
+    return { ok: true };
+  },
   reset() {
     for (const s of state.sockets) { try { s.end(undefined); } catch {} }
     state.sockets = [];
@@ -363,6 +430,18 @@ export const fake = {
     state.pairingRequests = [];
     state.logouts = 0;
     state.versionFetches = 0;
+    state.latestFail = false;
+    state.latestHang = false;
+    state.webFetches = 0;
+    state.webRequests = [];
+    state.webRevision = 1027934701;
+    state.webBody = null;
+    state.webStatus = 200;
+    state.webFail = null;
+    state.webDelayMs = 0;
+    state.webStrict = true;
+    state.minRevision = 0;
+    state.refusedVersions = 0;
     state.ignoredByJid = 0;
     state.failNextSend = false;
     state.failSockets = 0;
@@ -494,6 +573,9 @@ export const fake = {
       socketFailures: state.socketFailures,
       downloads: state.downloads,
       versionFetches: state.versionFetches,
+      webFetches: state.webFetches,
+      refusedVersions: state.refusedVersions,
+      versions: state.sockets.map((s) => (Array.isArray(s.config.version) ? [...s.config.version] : null)),
       ignoredByJid: state.ignoredByJid,
       account: { ...state.account },
       people: JSON.parse(JSON.stringify(state.people)),
@@ -514,6 +596,7 @@ export const fake = {
       failNextSocket: () => fake.failNextSocket(args.n ?? 1),
       crash: () => fake.crash(),
       failNextSend: () => fake.failNextSend(),
+      setVersions: () => fake.setVersions(args),
       snapshot: () => fake.snapshot(),
       setPeople: () => {
         if (args.owner) state.people.owner = { ...args.owner };

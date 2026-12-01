@@ -39,6 +39,8 @@ import { registerWhatsAppSendFileTool } from './tools/whatsapp-send-file.js';
 import { registerComputerTools } from './tools/computer.js';
 import { toolGroupsSchema, toolGroupsDescription, handleToolGroups } from './tools/tool-groups.js';
 import { choiceSchema, choiceDescription, handleChoice } from './tools/choice.js';
+import { crashLogSchema, crashLogDescription, handleCrashLog } from './tools/crash-log.js';
+import { fatalHandler, startMcpCrashGuard } from './services/crash-guard.js';
 import { SELECTABLE_GROUP_IDS, TOOL_GROUPS } from './services/tool-catalog.js';
 import {
   ToolRuntime, readInitialTools, isClaudeCode, logCodexConfigNoticeOnce, selectionFromList, selectionOf,
@@ -163,6 +165,8 @@ export function registerTools(server: McpServer, runtime: ToolRuntime = new Tool
     server.tool('loop', loopDescription, loopSchema, handleLoop),
     server.tool('tool_groups', toolGroupsDescription, toolGroupsSchema, (args) => handleToolGroups(runtime, args)),
     server.tool('choice', choiceDescription, choiceSchema, (args) => handleChoice(server, args)),
+    // Reads files only (the crash reports in the data home): it answers whatever the memory store is doing.
+    server.tool('crash_log', crashLogDescription, crashLogSchema, (args) => handleCrashLog(args)),
   ];
   runtime.setUngroupedToolCount(ungrouped.length);
 
@@ -570,6 +574,12 @@ async function main() {
   // it alive — so without an explicit exit every ended session left a server
   // and its embedding worker running forever, still polling the job queue.
   let shuttingDown = false;
+  // An error nothing handled ends this server (as Node does by itself): first it leaves a crash report, written by
+  // this thread, and says so on stderr (services/crash-guard.ts; docs/crash-logs.md). Never on stdout, which is the
+  // protocol's; and never for an error on the way out of a session that ended.
+  const fatal = fatalHandler(startMcpCrashGuard(), { ending: () => shuttingDown });
+  process.on('uncaughtException', fatal('uncaughtException'));
+  process.on('unhandledRejection', fatal('unhandledRejection'));
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;

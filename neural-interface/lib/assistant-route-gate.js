@@ -34,6 +34,8 @@ export const ROUTE_GATE_EXEMPT = Object.freeze([
   'AskUserQuestion', 'choice', 'question',
   // Tool groups, the images the user attached, the desktop lease
   'tool_groups', 'image_staged', 'computer_status',
+  // SynaBun's own crash reports (read-only): "show me the crash log" is answered at once, like a run's status
+  'crash_log',
   // Host plumbing routing needs: MCP tools are deferred behind ToolSearch
   'ToolSearch', 'TodoWrite',
 ]);

@@ -30,6 +30,23 @@ SynaBun Browser Bridge is not part of the SynaBun app or its installers. When yo
 
 If you connected with an earlier SynaBun version, your browser may have loaded the extension from a folder inside SynaBun's own install location (a path that contains `node_modules` or the app's resources). That folder no longer contains the extension, so the browser reports it as missing after the update. Choose **Connect your browser** again and load the folder SynaBun shows. It is the same extension.
 
+## When the browser is closed
+
+You do not need to keep the browser open for agents. When a task, a schedule, a loop or an agent's browser tool needs the browser and the extension is not connected, SynaBun brings up the paired profile, waits for the extension to connect, and then continues the task:
+
+- **The browser is closed:** SynaBun starts it with the paired profile.
+- **The browser is running, but the paired profile has no window:** SynaBun opens a window of that profile in the browser that is already running. This is the usual case on macOS, where a browser keeps running in the Dock after you close its last window. It also covers a browser that only has windows of other profiles open. The running browser opens the window itself, so no second copy of the browser starts.
+
+More details:
+
+- **Which browser and profile.** SynaBun starts or opens only the browser and profile where SynaBun Browser Bridge is paired, with that profile (`--profile-directory`). It never starts or opens another browser or profile, the managed SynaBun profile, or another connection mode instead. SynaBun remembers which profile it saw connected for your current pairing (`browser-extension/home.json` in SynaBun's data folder, next to the pairing). Until it has seen one connect, it uses the only profile of Chrome, Edge, Brave, Chromium or Vivaldi that has the extension turned on. If several profiles have it, SynaBun does not guess: open the paired one yourself once and SynaBun handles it by itself from then on. Arc and Opera are not started by SynaBun.
+- **Focus.** On macOS SynaBun asks without bringing the browser to the front (`open -g` to start it, `open -n -g` for a window of a running browser). The browser itself may still bring a new window forward.
+- **How long it waits.** Up to 45 seconds for the extension to connect after the start or the new window. Tasks that ask at the same moment share one start or one window. A browser tool with a shorter deadline is told that the browser is starting (or that a window is being opened) and to call again; the attempt continues.
+- **Right after SynaBun starts.** For about 35 seconds after SynaBun itself starts or restarts, a running browser gets time to reconnect by itself before a window is opened. The extension of an open window reconnects on its own within 30 seconds, so a restart of SynaBun does not open extra windows.
+- **One window, not a loop.** A running browser is never started again. If SynaBun started the browser or opened a window of the paired profile and the extension still did not connect, SynaBun does not open another window. Later requests wait up to 15 seconds for the extension to reconnect, then say when SynaBun opened the window and what to check. SynaBun opens a window again only after the extension has connected again, after the browser was closed, or after a new pairing. A bridge you disconnected in Settings, or one that is not paired, is never a reason to start the browser or open a window. Nothing is started or opened while another connection mode is selected.
+- **When it fails.** The message names the browser and profile SynaBun started or opened a window of, and how long it waited. It then says what to do: check that the extension is on in that profile's extensions page and still paired in **Settings → Browser**, or open a window of that profile yourself if SynaBun could not. For 30 seconds after a failed attempt, further requests get the same message without another start or window.
+- **The tab of a closed browser is gone.** If you close the browser while an agent works in it, the agent's next browser call starts it again and answers `TAB_CLOSED`; the agent opens a new tab (`browser_session` with action `create`) in the browser that was started.
+
 ## Choose what agents can access
 
 **Full control** is the default. An agent can open tabs, use your existing tabs and work on signed-in sites or local development servers. Use **Take back** in the popup to regain control of a tab.
@@ -65,7 +82,7 @@ Automations that publish on X or pace their social posts are held to the same pu
 
 | Message | What to do |
 | --- | --- |
-| `EXTENSION_NOT_CONNECTED` | Open the paired browser, check that the extension is enabled, and compare the port in its popup with the port in Settings. If the extension is missing from the browser after a SynaBun update, see [Where the extension comes from](#where-the-extension-comes-from). |
+| `EXTENSION_NOT_CONNECTED` | SynaBun starts a closed browser, or opens a window of the paired profile in a running one, by itself ([When the browser is closed](#when-the-browser-is-closed)); the message says what it started or opened and how long it waited. Check that the extension is enabled in that profile, and compare the port in its popup with the port in Settings. If the extension is missing from the browser after a SynaBun update, see [Where the extension comes from](#where-the-extension-comes-from). |
 | `EXTENSION_DOWNLOAD_OFFLINE` | SynaBun could not reach synabun.ai. Check your internet connection, then choose **Try again**. A browser that is already connected keeps working and keeps its status; the failed attempt stays under **Advanced → Setup** until you choose **Try again** or **Cancel setup**. |
 | `EXTENSION_DOWNLOAD_UNAVAILABLE` | synabun.ai did not have the extension your SynaBun version needs. Try again later, or update SynaBun. |
 | `EXTENSION_VERIFY_FAILED` | The download was not the file your SynaBun version expects, so SynaBun installed nothing. Choose **Try again**. If it keeps happening, update SynaBun. This check cannot be skipped. |

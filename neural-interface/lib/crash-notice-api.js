@@ -2,7 +2,9 @@
 // SynaBun — /api/system/crash-notice: the notice after an automatic restart
 // ═══════════════════════════════════════════
 //
-//   GET  /api/system/crash-notice           { ok, notice }   null, or the crash the supervisor recovered from
+//   GET  /api/system/crash-notice           { ok, notice }   null, or the crash the supervisor recovered from;
+//                                                           `notice.report` is { id, file, dir } of its crash report
+//                                                           (lib/crash-reports.js, /api/system/crash-reports)
 //   POST /api/system/crash-notice/dismiss   { id }           { ok, notice }: what is left (a newer crash's, or null)
 //
 // When the server crashes after it was up, its supervisor (lib/server-supervisor.js at the package root) starts
@@ -24,7 +26,9 @@
 // more. A request names an id, never a path.
 
 import { Router } from 'express';
+import { existsSync } from 'node:fs';
 import { clearCrashRecord, readCrashRecord } from '../../lib/server-crash-record.js';
+import { crashPaths, crashReportFiles, isCrashReportId } from '../../lib/crash-reports.js';
 import { sendGuardError, uiOnly } from './http-guards.js';
 
 const ID = /^[0-9a-f]{16}$/;
@@ -34,6 +38,18 @@ export function crashNoticeOf(record) {
   if (!record || typeof record !== 'object') return null;
   const { v, ...notice } = record;
   return notice;
+}
+
+/**
+ * Where the crash report of a notice is (lib/crash-reports.js): { id, file, dir }, or null when the record names
+ * none or its file is gone (the owner cleared the reports). The page shows the file and offers to copy it.
+ */
+export function crashReportOf(dataHome, notice, { exists = existsSync } = {}) {
+  const id = notice?.reportId;
+  if (!isCrashReportId(id)) return null;
+  const files = crashReportFiles(dataHome, id);
+  try { if (!exists(files.json)) return null; } catch { return null; }
+  return { id, file: files.text, dir: crashPaths(dataHome).dir };
 }
 
 /**
@@ -64,7 +80,9 @@ export function createCrashNoticeApi({
     if (!notice) return null;
     let left = {};
     try { left = await leftovers(); } catch { left = {}; }
-    return { ...notice, ...(left?.tunnel === 'unknown' ? { tunnel: 'unknown' } : {}) };
+    const { reportId, ...rest } = notice;
+    const report = crashReportOf(dataHome, notice);
+    return { ...rest, ...(left?.tunnel === 'unknown' ? { tunnel: 'unknown' } : {}), ...(report ? { report } : {}) };
   };
 
   router.use(guard, uiOnly, (req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });

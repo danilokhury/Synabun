@@ -28,6 +28,8 @@
   let logOpenedByApp = false;
   let logTouched = false;
   const LOG_KEEP = 400;
+  // The buttons that change nothing about what the page shows.
+  const STAYS = ['logs', 'crash-folder', 'copy-report'];
   function appendLog(change) {
     if (!change || !Array.isArray(change.lines)) return;
     const box = $('log-lines');
@@ -50,6 +52,12 @@
     const detail = $('detail');
     detail.hidden = !status.detail;
     detail.textContent = status.detail || '';
+    // The crash report of the server's end: where its file is, and that the Assistant can explain it.
+    const report = status.report && typeof status.report === 'object' ? status.report : null;
+    $('report').hidden = !report;
+    setText('report-file', report ? report.text : '');
+    setText('report-hint', report ? report.hint : '');
+    setText('action-note', '');
     setText('log-label', status.detailsLabel || 'Details');
     if (status.detailsOpen && !logTouched && !$('log').open) { logOpenedByApp = true; $('log').open = true; }
     $('elapsed').setAttribute('aria-label', status.elapsedLabel || '');
@@ -63,9 +71,17 @@
       button.type = 'button';
       button.textContent = action.label;
       if (action.primary) button.className = 'primary';
-      button.addEventListener('click', () => {
-        for (const other of actions.querySelectorAll('button')) other.disabled = true;
-        shell?.action(action.id);
+      button.addEventListener('click', async () => {
+        const buttons = [...actions.querySelectorAll('button')];
+        for (const other of buttons) other.disabled = true;
+        let answer = null;
+        try { answer = await shell?.action(action.id); } catch { answer = null; }
+        // A button that starts, retries or quits is answered by the next status the app sends. One that only opens
+        // a folder or copies the report leaves the page as it is: its buttons work again, and what it did is said.
+        if (STAYS.includes(action.id) && actions.contains(button)) {
+          for (const other of buttons) other.disabled = false;
+          setText('action-note', answer && typeof answer === 'object' && typeof answer.say === 'string' ? answer.say : '');
+        }
       });
       return button;
     }));

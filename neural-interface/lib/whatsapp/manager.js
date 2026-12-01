@@ -517,6 +517,8 @@ export function createWhatsAppManager({
     readyTimer = null;
     failAll(ERR.HOST_UNAVAILABLE, 'the WhatsApp host exited');
     connCache = { ...connCache, state: desired ? CONN.RECONNECTING : CONN.IDLE, retryInMs: null };
+    // A version check (405) was the dead host's: the next host says where it stands itself.
+    delete connCache.versionCheck;
     if (stoppedByUser || hostState === 'held') {
       if (hostState !== 'held') hostState = 'stopped';
       resolveReadyWaiters(false);

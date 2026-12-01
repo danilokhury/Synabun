@@ -71,8 +71,11 @@ const HISTORY_DESTINATION = 'The page this history step reached is not on an app
 // (tests of the adapter alone).
 // `htmlToMarkdown(html)` is the Playwright Markdown route's converter (server.js nhm.translate), so both backends turn a
 // page into the same Markdown; `now` / `sleep` are the paged extraction's clock (tests pass their own).
+// `ensureConnected({ waitMs })` (lib/browser-extension-launch.js createExtensionLauncher ensure): when the bridge is not
+// connected, start the paired browser if it is closed and wait for the bridge; answers { ok } or { ok: false, error }.
+// Without one (tests of the adapter alone) a disconnected bridge is refused at once, as before.
 export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, ownerPage, selected, dataHome, log = () => {}, evaluateGate = null,
-  htmlToMarkdown = null, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+  htmlToMarkdown = null, ensureConnected = null, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   const salt = randomBytes(32).toString('hex');
   const agent = owner => createHash('sha256').update(`${salt}:${owner}`).digest('hex');
   let sessionId = null, chain = Promise.resolve();
@@ -103,10 +106,26 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
       if (!s.tabs.has(s.activeTabId)) { s.activeTabId = s.tabs.keys().next().value || null; s.page = s.tabs.get(s.activeTabId)?.page || null; }
     }
   }
+  // The bridge, connected: at once when it is, else after the paired browser was started (or found running) and its
+  // bridge connected, within `waitMs` (undefined: the whole attempt). Otherwise EXTENSION_NOT_CONNECTED, with the
+  // launcher's sentence (what it started or found, how long it waited) as its `reason` (describeError says it).
+  async function ready(waitMs) {
+    if (bridge.status().connected) return;
+    if (typeof ensureConnected !== 'function') fail('EXTENSION_NOT_CONNECTED');
+    let outcome = null;
+    try { outcome = await ensureConnected(Number.isFinite(waitMs) ? { waitMs } : {}); } catch {}
+    if (bridge.status().connected) return;
+    throw Object.assign(new Error('EXTENSION_NOT_CONNECTED'), { code: 'EXTENSION_NOT_CONNECTED', ...(typeof outcome?.error === 'string' && outcome.error ? { reason: outcome.error } : {}) });
+  }
+  // What is left of a request's own deadline (the caller's X-Synabun-Deadline, lib/browser-execution.js), less a margin
+  // for the answer to reach it; undefined without one (a loop, a dispatch: they wait for the whole attempt).
+  const requestWait = req => { const deadline = req?.browserRequest?.deadline; return Number.isFinite(deadline) ? Math.max(0, deadline - now() - 1500) : undefined; };
   // `adopt`: the handle of one of the owner's open tabs to take over (browser_session list shows them in full
   // control; in restricted mode a shared tab). Without it: full control opens a new tab of the agent's own (it never
   // takes one of the owner's by itself); restricted mode takes the first shared tab, else opens one.
-  async function acquire(owner, ownerType = 'interactive', { adopt } = {}) {
+  // `waitMs`: how long this caller waits for a closed browser to be started (ready); undefined: the whole attempt.
+  async function acquire(owner, ownerType = 'interactive', { adopt, waitMs } = {}) {
+    await ready(waitMs);
     return serialized(async () => {
       if (!bridge.status().connected) fail('EXTENSION_NOT_CONNECTED');
       if (adopt !== undefined && adopt !== null) handle(adopt);
@@ -377,7 +396,9 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
     catch (error) { if (error?.answer) return error.answer; throw error; }
   }
   async function operation(s, owner, tab, action, body = {}, req = null) {
-    if (!bridge.status().connected) fail('EXTENSION_NOT_CONNECTED');
+    // A browser that was closed is started again (its bridge connects); the tab this call names went with it, so the
+    // answer is then TAB_CLOSED below and the agent opens a new one (browser_session create), which finds it running.
+    await ready(requestWait(req));
     if (!s || !tab || !s.tabs.has(tab)) fail('TAB_CLOSED');
     if (!ownsTab(s, owner, tab)) fail('NOT_OWNED');
     const op = aliases[action] || action;
@@ -469,6 +490,8 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
       const advice = status.connected ? 'The extension has reconnected. Retry the browser tool.'
         : status.paired === false ? 'The SynaBun browser extension is not paired. Pair it in SynaBun Settings → Browser (Start pairing), then retry the browser tool.'
         : status.paused === true ? 'The browser extension bridge is paused: it was disconnected in SynaBun Settings → Browser. Resume it there (Reconnect), then retry the browser tool.'
+        // What SynaBun did about a closed browser (lib/browser-extension-launch.js): what it started or found, how long.
+        : typeof error?.reason === 'string' && error.reason ? error.reason
         : connectionAdvice();
       body.error = `${body.code}: ${advice}`;
     }
@@ -494,7 +517,7 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
         if (who.automation && ownerOnlyCreateFields(req.body).length) fail('PERMISSION_REQUIRED');
         const adopt = req.body?.takeOverTab;
         if (adopt !== undefined && adopt !== null && typeof adopt !== 'string') fail('INVALID_MESSAGE');
-        const acq = await acquire(owner, 'interactive', { adopt: adopt || undefined });
+        const acq = await acquire(owner, 'interactive', { adopt: adopt || undefined, waitMs: requestWait(req) });
         const created = sessions.get(acq.browserSessionId);
         if (req.body?.url && req.body.url !== 'about:blank') {
           // A create whose URL does not open leaves nothing behind: the tab it opened is closed (a tab it took over goes

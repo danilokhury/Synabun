@@ -58,6 +58,7 @@ import {
 } from './lib/runtime-dependencies.js';
 import { buildMcpServerSafely, mcpBuildNeeded, mcpDistWhole } from './lib/mcp-build.js';
 import { superviseServer } from './lib/server-supervisor.js';
+import { attachPendingWindowsEvents, attachWindowsShutdown, guardSupervisor, startCrashGuard, sweepUncleanEnds } from './lib/crash-process.js';
 import { MCP_COMMAND, nodeArgs, runNode } from './bin/synabun.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -114,6 +115,48 @@ const startPhase = (name, detail) => {
   try { restartReport?.phase(); } catch {}
 };
 const startFailed = (code, message, extra = {}) => { try { supervisor?.fail({ code, message, ...extra }); } catch {} };
+
+// ── Crash reports (lib/crash-process.js, docs/crash-logs.md) ──
+//
+// This process is the supervisor: it has a black box of its own (a line every 30 s: little happens here), it turns
+// every black box an earlier run left without a clean end into a report (the app was killed, the computer lost
+// power, the supervisor died with its server), and an error nothing handled here is reported: fatal while the
+// install is being checked, survived once the server is supervised (guardSupervisor in startServer).
+let crashGuard = null;
+// { version, install } of this run, for a report whose black box does not say (set with the guard).
+let crashApp = null;
+let uncaughtHere = null;
+function crashAppInfo(version) {
+  const runtime = packagedRuntime();
+  return { version, install: runtime?.shell ? 'desktop' : installKind({ packageRoot: PACKAGE_ROOT, packaged: !!runtime }) };
+}
+function startSupervisorCrashGuard(version) {
+  if (process.env.SYNABUN_CRASH_REPORTS === 'off') return;
+  try {
+    const app = crashAppInfo(version);
+    crashApp = app;
+    const serverLogs = () => ['server-stderr.log', 'server-stdout.log'].map(name => ({ name, path: join(DATA_HOME, 'data', name) }));
+    crashGuard = startCrashGuard({ role: 'supervisor', dataHome: DATA_HOME, app, mode: 'inline', options: { sampleMs: 30_000 }, logs: () => [{ name: 'launcher.log', path: join(DATA_HOME, 'data', 'launcher.log') }] });
+    // An error nothing handled, before the server is supervised: Node ends this process; its `exit` writes the report.
+    process.on('uncaughtExceptionMonitor', (error, origin) => { uncaughtHere = { error, origin }; });
+    process.on('exit', () => {
+      if (uncaughtHere) crashGuard.reportFatal(uncaughtHere.error, uncaughtHere.origin, { kind: 'startup-failure' });
+      // Every other way out of this process is one it chose (a stop, a start that failed and said so): a clean end.
+      else crashGuard.end({ clean: true });
+    });
+    const sweep = () => {
+      const written = sweepUncleanEnds(DATA_HOME, { self: { role: 'supervisor', pid: process.pid }, app, logs: serverLogs });
+      for (const item of written) info(`An earlier run ended without a clean stop (${item.role}, ${item.kind}): crash report ${item.id} in ${crashGuard.paths.dir}`);
+      // Windows: what its event logs say (a shutdown, a native crash's module), added when it is read. Never waited for.
+      attachWindowsShutdown(DATA_HOME, written).then(() => attachPendingWindowsEvents(DATA_HOME)).catch(() => {});
+    };
+    sweep();
+    // A box younger than half a minute is left alone (its supervisor may be writing its report): looked at once more.
+    setTimeout(sweep, 45_000).unref();
+  } catch (error) {
+    warn(`Crash reports are off for this run: ${error?.message || error}`);
+  }
+}
 
 // ── Migration: move legacy in-repository state to the platform data home ──
 
@@ -489,6 +532,9 @@ function startServer() {
     serverPath,
     cwd: niDir,
     dataHome: DATA_HOME,
+    app: crashApp || {},
+    // SYNABUN_CRASH_REPORTS=off: no report of the server's ends either (docs/crash-logs.md → Switches).
+    ...(process.env.SYNABUN_CRASH_REPORTS === 'off' ? { crashReports: null } : {}),
     windowsHide: !!packagedRuntime(),
     print: { info, warn, fail },
     onPhase: startPhase,
@@ -518,6 +564,20 @@ function startServer() {
   });
   process.on('SIGINT', () => supervision.stop('SIGINT'));
   process.on('SIGTERM', () => supervision.stop('SIGTERM'));
+  // From here this process has one job, keeping the server up: an error nothing handled is reported and survived
+  // (a supervisor that dies leaves its server with nobody to start it again). One that keeps happening stops the
+  // server cleanly and ends, and the record says why (the desktop app's stopped page shows it).
+  if (crashGuard) {
+    process.on('uncaughtException', () => { uncaughtHere = null; });
+    guardSupervisor({
+      crash: crashGuard,
+      print: { fail },
+      giveUp: (error) => {
+        startFailed(error.code, error.message, error.reportId ? { reportId: error.reportId } : {});
+        supervision.stop('SIGTERM');
+      },
+    });
+  }
 }
 
 // ── synabun help ──
@@ -655,6 +715,8 @@ async function main() {
   // and passes what it says on to the page that is waiting.
   supervisor = openSupervisorRecord(DATA_HOME);
   process.on('exit', supervisor.release);
+  // Its black box, and the reports of what an earlier run left unreported (docs/crash-logs.md).
+  startSupervisorCrashGuard(version);
   // Taking the place of a server that restarted without a supervisor: the
   // pages that asked are waiting, so this start says what it is doing.
   if (STARTED_FOR_RESTART) {
@@ -727,6 +789,8 @@ async function main() {
 
 main().catch(error => {
   fail(error.message);
+  // A start that failed here is reported like any other end nobody asked for.
+  try { crashGuard?.reportFatal(error, 'setup', { kind: 'startup-failure', recovery: { action: 'stopped', by: 'supervisor', detail: 'SynaBun did not start.' } }); } catch {}
   recordLauncherFailure({ dataHome: DATA_HOME, exitCode: 1, headline: `SynaBun did not start: ${error.message}` });
   startFailed('SETUP_FAILED', error.message);
   process.exit(1);

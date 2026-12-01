@@ -816,7 +816,7 @@ function openUpdateModal() {
   let isAnimating = false;
 
   const overlay = document.createElement('div');
-  overlay.className = 'tag-delete-overlay';
+  overlay.className = 'tag-delete-overlay update-modal-overlay';
   overlay.style.zIndex = '300100';
 
   const modal = document.createElement('div');

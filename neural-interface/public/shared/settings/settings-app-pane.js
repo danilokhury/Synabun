@@ -5,7 +5,9 @@
 // The software's own controls, in four sections: Updates (the version, the last
 // check, Check for updates, Install update, automatic updates), Startup (start at
 // login, start in the background), Window (what the close button does, hardware
-// acceleration) and Maintenance (the data and logs folders, Restart SynaBun).
+// acceleration) and Maintenance (the data and logs folders, Restart SynaBun, and
+// the crash reports: how many, their folder, the newest one as text, and the only
+// place they are deleted; settings-crash-reports.js, docs/crash-logs.md).
 //
 // Inside the desktop app the settings are the app's (window.synabunDesktop.app,
 // desktop-bridge.js desktopApp); in an npm or Git install they are the server's
@@ -13,6 +15,7 @@
 // same dialog as the update badge. Restart SynaBun is the Apps menu's own item
 // (#menu-restart-server). settings-app.js decides what each row shows; this draws.
 
+import { diagnosticsRow, freezeDiagnostics } from '../freeze-diagnostics.js';
 import * as kit from './settings-kit.js';
 import { desktopApp } from '../desktop-bridge.js';
 import { on } from '../state.js';
@@ -21,6 +24,7 @@ import {
   APP_URL, autoUpdateRow, canInstallUpdate, checkedLine, guessPlatform, hiddenRow, loginRow, maintenanceRow, readDesktopAppState,
   readServerAppState, serverRefusal, updateStatus, windowRows,
 } from './settings-app.js';
+import { CRASH_REPORTS_URL, crashReportsRow, createClearConfirm, readCrashReportsAnswer } from './settings-crash-reports.js';
 
 const RESTART_MENU_ITEM = 'menu-restart-server';
 const WRITE = Object.freeze({ 'Content-Type': 'application/json', 'X-SynaBun-UI': '1', Accept: 'application/json' });
@@ -66,12 +70,24 @@ export function buildAppTab() {
         ${kit.card({
           id: 'stg-sec-app-maintenance', section: 'app.maintenance',
           body: `
+          ${kit.toggleField('SYS015', kit.switchInput('stg-app-freeze'), { forId: 'stg-app-freeze' })}
+          ${row('stg-app-freeze-note')}
           <div class="stg-action-row">
             <button type="button" class="stg-action-btn" id="stg-app-open-data" ${kit.inv('SYS009')} title="${kit.H('SYS009')}">${kit.L('SYS009')}</button>
             <button type="button" class="stg-action-btn" id="stg-app-open-logs" ${kit.inv('SYS010')} title="${kit.H('SYS010')}">${kit.L('SYS010')}</button>
             <button type="button" class="stg-action-btn" id="stg-app-restart" ${kit.inv('SYS011')} title="${kit.H('SYS011')}">${kit.L('SYS011')}</button>
           </div>
-          ${row('stg-app-maint-note')}`,
+          ${row('stg-app-maint-note')}
+          <div class="stg-app-crash" id="stg-app-crash" hidden>
+            <div class="stg-help stg-app-crash-line" id="stg-app-crash-line" role="status"></div>
+            <div class="stg-action-row">
+              <button type="button" class="stg-action-btn" id="stg-app-crash-open" ${kit.inv('SYS012')} title="${kit.H('SYS012')}">${kit.L('SYS012')}</button>
+              <button type="button" class="stg-action-btn" id="stg-app-crash-copy" ${kit.inv('SYS013')} title="${kit.H('SYS013')}">${kit.L('SYS013')}</button>
+              <button type="button" class="stg-action-btn" id="stg-app-crash-clear" ${kit.inv('SYS014')} title="${kit.H('SYS014')}">${kit.L('SYS014')}</button>
+            </div>
+            ${row('stg-app-crash-hint')}
+            ${row('stg-app-crash-note')}
+          </div>`,
         })}
       </div>`;
 }
@@ -94,6 +110,8 @@ export function wireAppTab(overlay, { fetchImpl = (...args) => fetch(...args), t
   let server = null;       // readServerAppState()
   let remote = false;      // the server refused: this page is not on the computer that runs SynaBun
   let update = getSynabunUpdateData();
+  let crash = null;        // readCrashReportsAnswer(): null while the server has no such route, or refuses this page
+  const clearConfirm = createClearConfirm();
   let busy = false;
   // Nothing is said before the first answer: a row that waits for it is off, without a note.
   let loaded = false;
@@ -163,13 +181,43 @@ export function wireAppTab(overlay, { fetchImpl = (...args) => fetch(...args), t
     say($('stg-app-gpu-note'), rows.gpu.restartNeeded ? 'settings.redesign.app.window.restartNeeded' : '');
   }
 
+  let freeze = null;
+  let freezeRevision = 0;
+  async function readFreeze() {
+    const revision = ++freezeRevision;
+    let next = null;
+    try { next = await freezeDiagnostics(fetchImpl); } catch {}
+    if (revision === freezeRevision) freeze = next;
+  }
+
   function drawMaintenance() {
+    const diagnostics = diagnosticsRow(freeze);
+    setSwitch('stg-app-freeze', diagnostics);
+    say($('stg-app-freeze-note'), diagnostics.note);
     const maint = maintenanceRow({ desktop, server, remote, restartAvailable: !!document.getElementById(RESTART_MENU_ITEM) });
     for (const id of ['stg-app-open-data', 'stg-app-open-logs']) { const btn = $(id); if (btn) btn.disabled = !maint.folders || busy; }
     const restart = $('stg-app-restart');
     if (restart) restart.hidden = !maint.restart;
     const note = $('stg-app-maint-note');
     if (note && !note.dataset.error) say(note, maint.noteKey);
+    drawCrash(maint);
+  }
+
+  /** The crash reports: one line that says how many, and what the owner can do with them. */
+  function drawCrash(maint = maintenanceRow({ desktop, server, remote, restartAvailable: true })) {
+    const box = $('stg-app-crash');
+    if (!box) return;
+    const view = crashReportsRow({ state: crash, folders: maint.folders, when: (at) => { try { return new Date(at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }); } catch { return new Date(at).toISOString().slice(0, 16).replace('T', ' '); } } });
+    box.hidden = !view.shown;
+    if (!view.shown) return;
+    say($('stg-app-crash-line'), view.lineKey, view.lineParams);
+    say($('stg-app-crash-hint'), view.hintKey);
+    const set = (id, enabled) => { const btn = $(id); if (btn) btn.disabled = !enabled || busy; };
+    set('stg-app-crash-open', view.canOpen);
+    set('stg-app-crash-copy', view.canCopy);
+    set('stg-app-crash-clear', view.canClear);
+    const clear = $('stg-app-crash-clear');
+    if (clear) clear.textContent = kit.tx(clearConfirm.armed ? 'settings.redesign.app.crash.confirmClear' : 'settings.redesign.control.sys014.label');
   }
 
   function draw() {
@@ -206,13 +254,25 @@ export function wireAppTab(overlay, { fetchImpl = (...args) => fetch(...args), t
     try { return (await refreshSynabunUpdateData()) || getSynabunUpdateData(); } catch { return getSynabunUpdateData(); }
   }
 
+  /** The crash reports on record. A server from before them (404), a guest or another computer: none to show. */
+  async function readCrash() {
+    try {
+      const res = await fetchImpl(CRASH_REPORTS_URL, { headers: { Accept: 'application/json' }, cache: 'no-store' });
+      crash = res.ok ? readCrashReportsAnswer(await res.json().catch(() => null)) : null;
+    } catch {
+      crash = null;
+    }
+  }
+
   async function load() {
+    await readFreeze();
     if (bridge) {
       try { desktop = readDesktopAppState(await bridge.state()); } catch { desktop = null; }
     } else {
       await readServer();
     }
     update = (await readUpdate()) || update;
+    await readCrash();
     loaded = true;
     if (!document.body.contains(overlay)) return;
     draw();
@@ -226,6 +286,9 @@ export function wireAppTab(overlay, { fetchImpl = (...args) => fetch(...args), t
 
   // The app's updater and its settings speak when they change (a check on its schedule, the login item put back).
   const offUpdate = on('synabun-update:changed', (data) => { update = data || update; if (loaded && document.body.contains(overlay)) drawUpdates(); });
+  const offFreeze = on('sync:freeze-diagnostics:changed', async () => {
+    if (kit.paneActive(overlay, 'app')) { await readFreeze(); draw(); }
+  });
   let offApp = null;
   try {
     offApp = bridge?.onChange?.((state) => {
@@ -236,6 +299,7 @@ export function wireAppTab(overlay, { fetchImpl = (...args) => fetch(...args), t
   const observer = new MutationObserver(() => {
     if (document.body.contains(overlay)) return;
     observer.disconnect();
+    offFreeze();
     try { offUpdate?.(); } catch {}
     try { offApp?.(); } catch {}
   });
@@ -290,6 +354,17 @@ export function wireAppTab(overlay, { fetchImpl = (...args) => fetch(...args), t
     }
   }));
 
+  $('stg-app-freeze')?.addEventListener('change', e => change(async () => {
+    const enabled = e.target.checked;
+    e.target.disabled = true;
+    const revision = ++freezeRevision;
+    try {
+      const next = await freezeDiagnostics(fetchImpl, { enabled });
+      if (revision === freezeRevision) freeze = next;
+    }
+    catch { toast(kit.tx('settings.redesign.app.saveFailed')); await readFreeze(); }
+  }));
+
   $('stg-app-login')?.addEventListener('change', (e) => change(async () => {
     if (desktop) await setDesktop('openAtLogin', e.target.checked);
     else await setServer('startup', { enabled: e.target.checked });
@@ -332,4 +407,65 @@ export function wireAppTab(overlay, { fetchImpl = (...args) => fetch(...args), t
   $('stg-app-open-data')?.addEventListener('click', () => openFolder('data'));
   $('stg-app-open-logs')?.addEventListener('click', () => openFolder('logs'));
   $('stg-app-restart')?.addEventListener('click', () => document.getElementById(RESTART_MENU_ITEM)?.click());
+
+  // ── The crash reports ──
+
+  const crashNote = (key, state = '') => { const note = $('stg-app-crash-note'); say(note, key); tone(note, state); };
+  /** Text into the clipboard: the page's own, or a selection copied the old way where that is refused. */
+  async function copyText(value) {
+    try { if (win.navigator?.clipboard?.writeText) { await win.navigator.clipboard.writeText(value); return true; } } catch { /* the old way below */ }
+    try {
+      const area = document.createElement('textarea');
+      area.value = value;
+      area.setAttribute('readonly', '');
+      area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none;';
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand('copy');
+      area.remove();
+      return ok;
+    } catch { return false; }
+  }
+  $('stg-app-crash-open')?.addEventListener('click', async () => {
+    let ok = false;
+    if (bridge) {
+      try { ok = !!(await bridge.openFolder('crash-reports'))?.ok; } catch { ok = false; }
+    } else {
+      try { ok = (await fetchImpl(`${APP_URL}/open-folder`, { method: 'POST', headers: WRITE, body: JSON.stringify({ which: 'crash-reports' }) })).ok; } catch { ok = false; }
+    }
+    crashNote(ok ? '' : 'settings.redesign.app.maintenance.openFailed', ok ? '' : 'err');
+  });
+  $('stg-app-crash-copy')?.addEventListener('click', async () => {
+    let ok = false;
+    try {
+      const res = await fetchImpl(`${CRASH_REPORTS_URL}/latest`, { headers: { Accept: 'application/json' }, cache: 'no-store' });
+      const answer = res.ok ? await res.json().catch(() => null) : null;
+      if (typeof answer?.text === 'string' && answer.text) ok = await copyText(answer.text);
+    } catch { ok = false; }
+    crashNote(ok ? 'settings.redesign.app.crash.copied' : 'settings.redesign.app.crash.copyFailed', ok ? '' : 'err');
+  });
+  $('stg-app-crash-clear')?.addEventListener('click', async () => {
+    // The first click asks, in the button itself; the one that follows it deletes.
+    if (clearConfirm.click() === 'ask') {
+      drawCrash();
+      setTimeout(() => { if (document.body.contains(overlay)) drawCrash(); }, 5200);
+      return;
+    }
+    let ok = false;
+    try {
+      const res = await fetchImpl(`${CRASH_REPORTS_URL}/clear`, { method: 'POST', headers: WRITE, body: '{}' });
+      ok = res.ok;
+    } catch { ok = false; }
+    await readCrash();
+    drawCrash();
+    crashNote(ok ? 'settings.redesign.app.crash.cleared' : 'settings.redesign.app.crash.clearFailed', ok ? '' : 'err');
+  });
+  // A report written, or cleared in another window, while this page is open.
+  const offCrash = on('sync:crash-reports:changed', () => { if (document.body.contains(overlay)) readCrash().then(() => drawCrash()); });
+  const crashObserver = new MutationObserver(() => {
+    if (document.body.contains(overlay)) return;
+    crashObserver.disconnect();
+    try { offCrash?.(); } catch {}
+  });
+  crashObserver.observe(document.body, { childList: true });
 }

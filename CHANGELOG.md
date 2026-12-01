@@ -1,3 +1,23 @@
+# SynaBun v.2.4.8
+
+SynaBun now keeps a report of every crash on your computer, and the Assistant can read it and explain what happened. This release also adds optional freeze diagnostics, brings a closed AI browser back by itself in extension mode, and lets WhatsApp reconnect when WhatsApp stops accepting the version SynaBun uses.
+
+## ✨ New
+
+- **Crash reports.** When SynaBun, its terminals or the desktop app end unexpectedly, a report is saved on your computer with what SynaBun was doing, how its memory behaved and what the system said about the crash. The crash notice names the report and offers Copy report and Open folder, and the desktop app's stopped page shows the same even when the server is down. Settings → App → Maintenance lists your reports and lets you copy the latest one or clear them all. Reports hold no keys, passwords, prompts, messages or file contents, and nothing is sent anywhere.
+- **Ask the Assistant why SynaBun crashed.** Say "show me the crash log" or "why did SynaBun crash?" and the Assistant reads the real report and explains it. This works on every connected agent through the new `crash_log` tool, which only reads; only you can delete reports.
+- **Freeze diagnostics.** SynaBun can record which function it was running when it freezes for 5 seconds or more, which makes a freeze much easier to report and fix. You are asked once whether to turn it on, and you can change it any time in Settings → App → Maintenance. The record stays in the log on this computer.
+
+## 🛠 Fixed
+
+- **A closed AI browser is opened for you in extension mode.** With "My browser · use the extension" as the connection mode, every browser task failed at once when the paired browser was closed or had no window of the paired profile. SynaBun now starts that browser and profile itself, or opens one window of the paired profile when the browser is already running, and waits for the extension to connect. It never starts another browser or profile, and it opens only one window. If the extension still does not connect, the message says what to check.
+- **WhatsApp reconnects when its version is refused.** From time to time WhatsApp stops accepting the WhatsApp Web version a connector uses, and the connection then failed again and again. SynaBun now looks up the current version and reconnects by itself, usually within seconds. Your link is kept and nothing has to be paired again. Settings says why it is reconnecting, and tells you when only an update of SynaBun can help.
+- **SynaBun recovers from crashes more reliably.** The part of SynaBun that restarts the server no longer stops when it meets an error of its own, so the server is not left without anything to start it again. A page of the desktop app that keeps failing is reloaded five times in a minute and then the status page says so, instead of reloading for ever. Terminals that cannot start are no longer restarted without end, and Start again stays available after you open the logs.
+- **Fewer pointless sign-in attempts.** When Claude Code's sign-in had expired, SynaBun kept starting it in the background for small tasks such as the greeting, and each start failed the same way. SynaBun now waits before trying again.
+- **Long freezes say more in the log.** A freeze of several seconds now records whether SynaBun was computing or waiting, how much memory it used, and whether a slow write or a memory clean-up caused it. The log also repeats itself less.
+
+---
+
 # SynaBun v.2.4.7
 
 This release fixes scheduled runs that kept failing on a MoreLogin profile after one of its tabs froze. SynaBun now cleans up its own frozen tabs, recovers the profile by itself where it safely can, and tells you when a profile's launches keep failing.

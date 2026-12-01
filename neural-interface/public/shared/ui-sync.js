@@ -224,6 +224,7 @@ const SYNC_HANDLERS = {
 
   // The notice after an automatic restart was dismissed in some window: every
   // other one drops it too (ui-crash-notice.js).
+  'freeze-diagnostics:changed': () => emit('sync:freeze-diagnostics:changed'),
   'crash-notice:changed': (msg) => emit('sync:crash-notice:changed', msg),
 
   // Session indexing progress

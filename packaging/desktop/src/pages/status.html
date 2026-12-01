@@ -18,7 +18,13 @@
     <div class="bar" id="bar" aria-hidden="true"><span></span></div>
     <p class="elapsed" id="elapsed"></p>
     <pre class="detail" id="detail" hidden></pre>
+    <!-- Where the crash report of the server's end is, and that the Assistant can explain it (src/crash.mjs). -->
+    <div class="report" id="report" hidden>
+      <p class="report-file" id="report-file"></p>
+      <p class="report-hint" id="report-hint"></p>
+    </div>
     <div class="actions" id="actions"></div>
+    <p class="action-note" id="action-note" role="status" aria-live="polite"></p>
     <details class="log" id="log" hidden>
       <summary id="log-label">Details</summary>
       <pre class="log-lines" id="log-lines" role="log" aria-live="off" tabindex="0"></pre>

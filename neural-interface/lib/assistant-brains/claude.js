@@ -35,6 +35,8 @@ export const CLAUDE_BRAIN_ALLOWED_TOOLS = Object.freeze([
   'mcp__SynaBun__agent_list', 'mcp__SynaBun__agent_wait', 'mcp__SynaBun__agent_usage',
   'mcp__SynaBun__computer', 'mcp__SynaBun__computer_apps', 'mcp__SynaBun__computer_ax', 'mcp__SynaBun__computer_status',
   'mcp__SynaBun__whatsapp_send_file',
+  // SynaBun's own crash reports, read-only: "show me the crash log" never waits on a permission card.
+  'mcp__SynaBun__crash_log',
 ]);
 
 /**

@@ -30,7 +30,7 @@ const clampInt = (v, lo, hi) => {
   return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : null;
 };
 
-export function createPtyHostCore({ send, config = {}, pty: injectedPty = null } = {}) {
+export function createPtyHostCore({ send, config = {}, note = null, pty: injectedPty = null } = {}) {
   const cfg = { ...HOST_DEFAULTS, ...config };
   const sessions = new Map();
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
@@ -43,7 +43,10 @@ export function createPtyHostCore({ send, config = {}, pty: injectedPty = null }
   let shuttingDown = false;
   let shutdownTimer = null;
 
-  const emit = (msg) => { try { send(msg); } catch {} };
+  const emit = (msg) => {
+    if (msg.t === EV.SPAWN_ERROR) note?.('spawn-error');
+    try { send(msg); } catch {}
+  };
   // Covers process.exit(), including host.js's bounded shutdown, and the
   // in-process transport. This must be synchronous: exit cannot await PTYs.
   const onOwnerExit = () => {
@@ -54,7 +57,7 @@ export function createPtyHostCore({ send, config = {}, pty: injectedPty = null }
   async function init() {
     if (!pty) {
       try { pty = (await import('node-pty')).default; }
-      catch (err) { ptyError = err.message; }
+      catch (err) { ptyError = err.message; note?.('node-pty-load-error'); }
     }
     return { ptyAvailable: !!pty, ptyError };
   }
@@ -101,6 +104,9 @@ export function createPtyHostCore({ send, config = {}, pty: injectedPty = null }
     }
     const opts = { name: spec.name || 'xterm-256color', cols, rows, cwd: spec.cwd, env, useConpty: IS_WIN };
 
+    const name = String(spec.file || '').split(/[\\/]/).pop();
+    const shell = /^[a-zA-Z0-9_.+-]{1,80}$/.test(name) ? name : 'other';
+    note?.('terminal-spawn', { shell, cols, rows });
     let proc;
     try {
       proc = pty.spawn(file, args, opts);
@@ -124,7 +130,7 @@ export function createPtyHostCore({ send, config = {}, pty: injectedPty = null }
     }
 
     const s = {
-      id,
+      id, shell,
       proc,
       model: createTerminalModel({ cols, rows, scrollback: cfg.snapshotScrollback }),
       profile: spec.profile || null,
@@ -154,7 +160,12 @@ export function createPtyHostCore({ send, config = {}, pty: injectedPty = null }
     if (!sessions.size) process.once('exit', onOwnerExit);
     sessions.set(id, s);
     counters.spawns++;
+    note?.('terminal-open', { shell, cols, rows, terminals: sessions.size });
 
+    if (note) proc.on?.('error', err => {
+      // node-pty treats EIO as normal when a POSIX terminal closes.
+      if (err?.code !== 'EIO' && err?.code !== 'EAGAIN') note('node-pty-error', { shell });
+    });
     proc.onData((data) => onPtyData(s, data));
     proc.onExit(({ exitCode, signal }) => onPtyExit(s, exitCode, signal));
 
@@ -355,6 +366,7 @@ export function createPtyHostCore({ send, config = {}, pty: injectedPty = null }
     const cols = clampInt(colsIn, 2, 1000);
     const rows = clampInt(rowsIn, 1, 500);
     if (!cols || !rows || s.exited) return;
+    note?.('resize', { shell: s.shell, cols, rows });
     s.resize.last = { cols, rows };
     if (s.resize.timer) return; // the pending trailing apply picks up the latest size
     if (!s.resize.appliedAt || Date.now() - s.resize.appliedAt >= cfg.resizeThrottleMs) applyResize(s);
@@ -371,7 +383,7 @@ export function createPtyHostCore({ send, config = {}, pty: injectedPty = null }
     s.resize.appliedAt = Date.now();
     flush(s); // parse pending output under the OLD geometry first
     s.model.resize(r.cols, r.rows);
-    try { s.proc.resize(r.cols, r.rows); } catch {}
+    try { s.proc.resize(r.cols, r.rows); } catch { note?.('node-pty-resize-error'); }
     emit({ t: EV.RESIZED, id: s.id, cols: r.cols, rows: r.rows });
   }
 
@@ -434,7 +446,7 @@ export function createPtyHostCore({ send, config = {}, pty: injectedPty = null }
     if (s.exited) return;
     switch (m?.type) {
       case 'input':
-        if (typeof m.data === 'string' && m.data) { try { s.proc.write(m.data); } catch {} }
+        if (typeof m.data === 'string' && m.data) { try { s.proc.write(m.data); } catch { note?.('node-pty-write-error'); } }
         break;
       case 'resize':
         queueResize(s, m.cols, m.rows);
@@ -506,6 +518,7 @@ export function createPtyHostCore({ send, config = {}, pty: injectedPty = null }
     s.exitHandled = true;
     s.draining = true;
     counters.exits++;
+    note?.('terminal-close', { shell: s.shell, ...s.resize.applied, terminals: crashState().terminals });
     if (s.pausedWatch) { clearInterval(s.pausedWatch); s.pausedWatch = null; }
     s.ptyPaused = false;
     // What the scrubber still holds is the end of the output.
@@ -547,7 +560,8 @@ export function createPtyHostCore({ send, config = {}, pty: injectedPty = null }
 
   function killSession(s, signal) {
     if (!s || s.exited) return;
-    try { IS_WIN ? s.proc.kill() : s.proc.kill(signal || undefined); } catch {}
+    note?.('kill', { shell: s.shell });
+    try { IS_WIN ? s.proc.kill() : s.proc.kill(signal || undefined); } catch { note?.('node-pty-kill-error'); }
     // A paused PTY must drain for node-pty to report the exit.
     s.draining = true;
     setPause(s, 'flow', false);
@@ -560,7 +574,7 @@ export function createPtyHostCore({ send, config = {}, pty: injectedPty = null }
       case OP.SPAWN: spawnSession(msg); break;
       case OP.WRITE: {
         const s = sessions.get(msg.id);
-        if (s && !s.exited && typeof msg.data === 'string') { try { s.proc.write(msg.data); } catch {} }
+        if (s && !s.exited && typeof msg.data === 'string') { try { s.proc.write(msg.data); } catch { note?.('node-pty-write-error'); } }
         break;
       }
       case OP.RESIZE: { const s = sessions.get(msg.id); if (s) queueResize(s, msg.cols, msg.rows); break; }
@@ -590,6 +604,16 @@ export function createPtyHostCore({ send, config = {}, pty: injectedPty = null }
       default:
         break;
     }
+  }
+
+  function crashState() {
+    let loopTerminals = 0, interactiveTerminals = 0;
+    for (const s of sessions.values()) {
+      if (s.exitHandled) continue;
+      if (s.loopOwned) loopTerminals++;
+      else interactiveTerminals++;
+    }
+    return { terminals: loopTerminals + interactiveTerminals, loopTerminals, interactiveTerminals };
   }
 
   function stats({ reset = false, detail = false } = {}) {
@@ -658,6 +682,7 @@ export function createPtyHostCore({ send, config = {}, pty: injectedPty = null }
     handleMessage,
     handleUpgrade,
     stats,
+    crashState,
     shutdownAll,
     dispose,
     get sessionCount() { return sessions.size; },

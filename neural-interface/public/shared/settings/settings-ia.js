@@ -310,7 +310,7 @@ export const SETTINGS_CONTROLS = {
   'stg-sec-app-updates': 'SYS001 SYS002 SYS003',
   'stg-sec-app-startup': 'SYS004 SYS005',
   'stg-sec-app-window': 'SYS006 SYS007 SYS008',
-  'stg-sec-app-maintenance': 'SYS009 SYS010 SYS011',
+  'stg-sec-app-maintenance': 'SYS009 SYS010 SYS011 SYS012 SYS013 SYS014 SYS015',
   'stg-sec-about-dependencies': 'ABT003',
 };
 /** Controls of a page that sit outside its sections (a pane's save bar, the tabs of a pane). */

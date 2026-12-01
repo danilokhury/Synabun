@@ -55,7 +55,7 @@
  * docs/desktop-app.md.
  */
 
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, screen, session, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, crashReporter, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, powerMonitor, screen, session, shell, Tray } from 'electron';
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -73,6 +73,8 @@ import { attachBackend, fetchActivity, runBackendHelper, stopBackend, watchBacke
 import { createFileTail, createStartLog, fileSize, helperEventLine, lastLinesOf } from './start-log.mjs';
 import { readSupervisorRecord, stoppedExplanation, supervisorGaveUp } from './server-exit-view.mjs';
 import { redactSecrets } from './log-redact.mjs';
+import { crashReporterOptions, crashReportText, createDesktopCrash, createReloadGuard, reportOfStoppedServer } from './crash.mjs';
+import { crashPaths } from './crash-reports.mjs';
 import { createUpdateController, RELEASES_URL } from './updater/controller.mjs';
 import { feedFromEnv, isNewer } from './updater/feed.mjs';
 import { cleanupStagedUpdates, createMacAdapter, folderWritable } from './updater/mac.mjs';
@@ -203,11 +205,30 @@ function startApp() {
     } catch {}
   };
 
+  // Crash dumps stay on this computer (docs/crash-logs.md): Electron's own reporter writes them into the crash
+  // reports' folder of the data home, and nothing is uploaded anywhere. Started before anything else can crash.
+  const crashDirs = crashPaths(dataHome);
+  try {
+    mkdirSync(crashDirs.dumps, { recursive: true });
+    app.setPath('crashDumps', crashDirs.dumps);
+    crashReporter.start(crashReporterOptions());
+  } catch (error) {
+    log(`local crash dumps are off: ${error?.message || error}`);
+  }
+
   if (!app.requestSingleInstanceLock()) {
     log('another window of SynaBun for this data home is open: handing over to it');
     app.quit();
     return;
   }
+
+  // The app's part in the crash reports (crash.mjs): its black box, the reports of its own processes, and now the
+  // report of an earlier run that ended without quitting (it was killed, it crashed natively, the computer went down).
+  const crash = createDesktopCrash({ dataHome, version, redact: redactSecrets, log });
+  crash.sweep();
+  const pageReloads = createReloadGuard();
+  // The crash report the status page points to (the stopped server's): what Copy report copies.
+  let shownReport = null;
 
   // An update put in place: say that this copy runs (the swap script or the
   // Windows install watchdog keeps the old copy until then), and pick up what a
@@ -536,11 +557,35 @@ function startApp() {
       if (isMainFrame && code !== -3 && backend && isBackendUrl(url, backend.port)) interfaceFailed(`did-fail-load(${code})`, description);
       if (isMainFrame && code !== -3) log(`the window could not load ${String(url).slice(0, 160)}: ${description} (${code})`);
     });
-    mainWindow.webContents.on('unresponsive', () => log('the window\'s page stopped responding'));
+    // A page that stops responding and is then ended by force is a hang: the black box keeps the last word.
+    mainWindow.webContents.on('unresponsive', () => { log('the window\'s page stopped responding'); crash.note('unresponsive', { page: backendShown ? 'interface' : 'status' }); });
+    mainWindow.webContents.on('responsive', () => { log('the window\'s page responds again'); crash.note('responsive'); });
     mainWindow.webContents.on('render-process-gone', (_event, details) => {
+      // The page is loaded again, within a guard: one that keeps ending (a graphics driver, a broken page) is not
+      // loaded for ever, and the status page says so. Every end that is not Electron's own leaves a crash report.
+      const reloads = { ...pageReloads.note(), limit: pageReloads.limit, windowMs: pageReloads.windowMs };
+      const wasInterface = backendShown;
+      const giveUp = reloads.exceeded && !quitting;
+      crash.reportProcessGone(details, { type: 'renderer', recovery: quitting ? 'none' : giveUp ? 'gave-up' : 'reloaded', reloads, quitting });
+      if (giveUp) {
+        log(`the window's page ended ${reloads.count} times in ${Math.round(reloads.windowMs / 1000)} s (${details.reason}): not loading it again`);
+        // The interface kept ending: the status page takes its place. The status page itself kept ending: nothing
+        // more is loaded (the tray and the menus still quit and restart the app).
+        if (wasInterface) {
+          pageReloads.reset();
+          showStatus({
+            state: 'failed', heading: t('headingPageCrashing'), line: t('pageCrashing', { count: reloads.count }), hint: t('pageCrashingHint'),
+            actions: [{ id: 'retry', label: t('retry'), primary: true }, { id: 'crash-folder', label: t('openCrashReports') }, { id: 'quit', label: t('quit') }],
+          }, { reload: true });
+        }
+        return;
+      }
       log(`the window's page ended (${details.reason}); loading it again`);
       if (!quitting) setTimeout(() => { if (backend && backendShown) mainWindow.loadURL(backendUrl(backend.port)); else showStatus(statusShown || startingStatus()); }, 500);
     });
+    // Windows ends every process at a shutdown, a restart or a sign-out without a word; the window hears it first.
+    // Said in the crash reports' folder at once, so nothing that ends in that moment is read as a crash.
+    mainWindow.on('session-end', () => { log('the system is ending the session'); crash.sessionEnding(); });
     mainWindow.loadFile(STATUS_PAGE);
   }
 
@@ -697,6 +742,14 @@ function startApp() {
     }
     if (name === 'retry' || name === 'start') { startBackend(); return true; }
     if (name === 'logs') { await openLogs(); return true; }
+    // The crash reports' folder, and a report's own text for the clipboard: both from the disk, so they work
+    // with the server down. `say` is what the page shows under its buttons.
+    if (name === 'crash-folder') { const opened = await openFolder('crash-reports'); return { ok: opened.ok, say: opened.ok ? '' : t('openCrashReportsFailed') }; }
+    if (name === 'copy-report') {
+      const body = shownReport ? crashReportText(dataHome, shownReport.id) : null;
+      if (body) { try { clipboard.writeText(body); return { ok: true, say: t('reportCopied') }; } catch (error) { log(`the crash report could not be copied: ${error?.message || error}`); } }
+      return { ok: false, say: t('reportCopyFailed') };
+    }
     if (name === 'quit') { app.quit(); return true; }
     return false;
   });
@@ -834,9 +887,19 @@ function startApp() {
             startLog.add('app', t('logServerStopped', { file: launcherLog }));
             startLog.add('server', lastLinesOf(launcherLog, 40));
             if (said) startLog.add('app', said.log);
+            // The crash report of that end (the supervisor's record names it): where its file is, its text for the
+            // clipboard and its folder, all from the disk. A stop that was asked for names none.
+            const mine = supervisorGaveUp(record, scope) || !!said;
+            shownReport = mine ? reportOfStoppedServer(dataHome, record) : null;
+            if (shownReport) startLog.add('app', t('crashReportSaved', { file: shownReport.file }));
             showStatus({
               state: 'stopped', heading: t('headingStopped'), line: t('stopped'), hint: said?.hint || '',
-              actions: [{ id: 'start', label: t('startAgain'), primary: true }, { id: 'logs', label: t('openLogs') }, { id: 'quit', label: t('quit') }],
+              report: shownReport ? { text: t('crashReportSaved', { file: shownReport.file }), hint: t('crashReportHint') } : null,
+              actions: [
+                { id: 'start', label: t('startAgain'), primary: true },
+                ...(shownReport ? [{ id: 'copy-report', label: t('copyReport') }, { id: 'crash-folder', label: t('openCrashReports') }] : [{ id: 'logs', label: t('openLogs') }]),
+                { id: 'quit', label: t('quit') },
+              ],
             });
           },
         });
@@ -855,9 +918,18 @@ function startApp() {
         return;
       }
       log(`startup failed: phase=backend event=${result.code || result.type} elapsed=${Date.now() - startedAt} ms`);
+      // A server that ended while it started leaves a crash report too (the supervisor of this very start names it).
+      const failedRecord = readSupervisorRecord(join(logsDir, 'supervisor.json'));
+      shownReport = Number(failedRecord?.endedAt) >= startedAt ? reportOfStoppedServer(dataHome, failedRecord) : null;
       showStatus({
         state: 'failed', heading: t('headingFailed'), line: result.message || '', hint: t('failedHint'), detail: result.log ? result.log : '',
-        actions: [{ id: 'retry', label: t('retry'), primary: true }, { id: 'logs', label: t('openLogs') }, { id: 'quit', label: t('quit') }],
+        report: shownReport ? { text: t('crashReportSaved', { file: shownReport.file }), hint: t('crashReportHint') } : null,
+        actions: [
+          { id: 'retry', label: t('retry'), primary: true },
+          ...(shownReport ? [{ id: 'copy-report', label: t('copyReport') }] : []),
+          { id: 'logs', label: t('openLogs') },
+          { id: 'quit', label: t('quit') },
+        ],
       });
     })().finally(() => { starting = null; });
     return starting;
@@ -871,6 +943,9 @@ function startApp() {
     const { bootId, listener } = await current.attachment;
     if (!current.owned && !always) { log(`leaving the server on port ${current.port} running: this app did not start it`); return { stopped: true, forced: false }; }
     log(`stopping the server on port ${current.port} (${reason})`);
+    // What ends from here on was asked to (the server, its supervisor, whatever a forced stop cuts short): said in
+    // the crash reports' folder first, so the next start reads none of it as a crash.
+    crash.expectEnd(reason === 'quit' ? 'app-quit' : 'update');
     const { supervisorPid } = current;
     const since = current.attachedAt || 0;
     const result = await stopBackend({
@@ -1336,7 +1411,7 @@ function startApp() {
   }
 
   async function openFolder(which) {
-    const dir = which === 'data' ? dataHome : which === 'logs' ? logsDir : null;
+    const dir = which === 'data' ? dataHome : which === 'logs' ? logsDir : which === 'crash-reports' ? crashDirs.dir : null;
     if (!dir) throw new Error('unknown folder');
     try { mkdirSync(dir, { recursive: true }); } catch {}
     const error = await shell.openPath(dir);
@@ -1426,7 +1501,13 @@ function startApp() {
 
   app.on('second-instance', () => showWindow());
   app.on('activate', () => showWindow());
-  app.on('will-quit', () => log('this copy ends'));
+  // Quitting as asked: the app's black box is no crash to anyone.
+  app.on('will-quit', () => { log('this copy ends'); crash.quit(); });
+  // The graphics process or a helper process ended (Chromium starts them again by itself): a crash report each.
+  app.on('child-process-gone', (_event, details) => {
+    log(`a ${details?.type || 'child'} process ended (${details?.reason}${Number.isInteger(details?.exitCode) ? `, exit ${details.exitCode}` : ''})`);
+    crash.reportProcessGone(details, { type: String(details?.type || 'Utility'), recovery: 'none', quitting });
+  });
   app.on('window-all-closed', () => { /* SynaBun keeps running: the Dock or the tray brings the window back. */ });
 
   app.on('before-quit', (event) => {
@@ -1593,6 +1674,9 @@ function startApp() {
     }
     buildMenus();
 
+    // macOS and Linux say when the system shuts down or restarts (Windows tells the window: `session-end`).
+    try { powerMonitor.on('shutdown', () => { log('the system is shutting down'); crash.sessionEnding(); }); } catch { /* not on this system */ }
+
     session.defaultSession.setPermissionRequestHandler((contents, permission, decide, details) => {
       const allowed = permissionDecision(permission, details?.requestingUrl || contents?.getURL(), backend?.port);
       if (!allowed) log(`permission refused: ${permission} for ${String(details?.requestingUrl || contents?.getURL() || '').slice(0, 120)}`);
@@ -1627,6 +1711,7 @@ function startApp() {
     app.exit(1);
   });
 
-  process.on('uncaughtException', (error) => log(`uncaught: ${error?.stack || error}`));
-  process.on('unhandledRejection', (error) => log(`unhandled: ${error?.stack || error}`));
+  // An error nothing handled in the main process: logged, reported (crash.mjs), and the app goes on.
+  process.on('uncaughtException', (error) => { log(`uncaught: ${error?.stack || error}`); crash.reportMainError(error, 'uncaughtException'); });
+  process.on('unhandledRejection', (error) => { log(`unhandled: ${error?.stack || error}`); crash.reportMainError(error, 'unhandledRejection'); });
 }

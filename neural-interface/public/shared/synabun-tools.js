@@ -65,6 +65,7 @@ const SINGLE = Object.freeze({
   tool_groups: 'Tool groups', choice: 'Choice', git: 'Git', loop: 'Loop', tictactoe: 'Tic-Tac-Toe',
   style_guide: 'Style Guide', image_staged: 'Staged images', morelogin: 'MoreLogin', skill: 'Skill',
   computer: 'Computer', fb_groups: 'Facebook · Groups', whatsapp_send_file: 'WhatsApp · Send file',
+  crash_log: 'Crash log',
 });
 // The memory tools (their cards share the memory icon).
 const MEMORY = Object.freeze({ recall: 1, remember: 1, reflect: 1, forget: 1, restore: 1, memories: 1, sync: 1, category: 1 });

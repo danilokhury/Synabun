@@ -306,12 +306,18 @@ export const LOGOUT_TEXT = Object.freeze({
   invalid_session: { title: 'The saved WhatsApp session is invalid', sub: 'WhatsApp rejected this device session (badSession). Link again to pair it; automatic retries cannot repair the credentials.' },
 });
 
-/** Why a saved session keeps retrying (status.warning: 440 another copy, 403 a refused account). */
+/**
+ * Why a saved session keeps retrying (status.warning): 440 another copy, 403 a refused account, and
+ * 405, WhatsApp refusing the WhatsApp Web version the connector names: `outdated_version` while
+ * SynaBun looks for a newer one, `connector_outdated` once its checks keep finding nothing newer.
+ */
 export const WARNING_TEXT = Object.freeze({
   replaced: 'Another copy is using this WhatsApp session. SynaBun retries every 5 minutes; close the other copy or unlink and link again.',
   forbidden: 'WhatsApp refused this account; it may be restricted or banned. SynaBun retries every 5 minutes; check WhatsApp on the phone.',
+  outdated_version: 'WhatsApp refused the WhatsApp Web version SynaBun uses. SynaBun is looking for a newer one and reconnects by itself; the link is kept.',
+  connector_outdated: 'WhatsApp keeps refusing the connection and no newer WhatsApp Web version was found: the WhatsApp connector needs an update. SynaBun keeps checking; update SynaBun when a new version is out. The link is kept.',
 });
-/** The warning Settings shows while the link retries a 440 / 403 ('' for none, or once the link is not up or retrying). */
+/** The warning Settings shows while the link retries a 440 / 403 / 405 ('' for none, or once the link is not up or retrying). */
 export function connectionWarningText(status) {
   if (!Object.prototype.hasOwnProperty.call(WARNING_TEXT, status?.warning)) return '';
   if (!['connected', 'reconnecting', 'paused'].includes(status?.state)) return '';

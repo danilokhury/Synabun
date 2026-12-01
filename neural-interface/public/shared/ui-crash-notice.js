@@ -11,7 +11,11 @@
 // tells every other window (`sync:crash-notice:changed`); this browser also keeps
 // the id it dismissed, for a server that could not remove its record. Open logs
 // is Settings > App's own: the desktop app's bridge, or POST
-// /api/system/app/open-folder, which only a page on this computer may ask. Never
+// /api/system/app/open-folder, which only a page on this computer may ask. A notice
+// that names its crash report (docs/crash-logs.md) also says where the file is and
+// that the Assistant can explain it; Copy report reads its text (GET
+// /api/system/crash-reports/:id) into the clipboard, and the folder button opens
+// the crash reports' folder. Never
 // asked by an invite guest, and never drawn for one, whatever reaches its sync
 // socket: /api/system is the owner's (the server sends `crash-notice:` to the
 // owner's pages only).
@@ -24,6 +28,7 @@ import { crashNoticeView, isLoopbackHost, readCrashNotice } from './crash-notice
 
 const NOTICE_URL = '/api/system/crash-notice';
 const OPEN_FOLDER_URL = '/api/system/app/open-folder';
+const REPORTS_URL = '/api/system/crash-reports';
 const WRITE = Object.freeze({ 'Content-Type': 'application/json', 'X-SynaBun-UI': '1', Accept: 'application/json' });
 const DISMISSED_KEY = 'synabun-crash-notice-dismissed';
 const NOTICE_ID = 'crash-notice';
@@ -93,6 +98,7 @@ function show(view) {
         ${view.how ? `<div class="utc-sub" id="crash-notice-how">${esc(view.how)}</div>` : ''}
         <div class="crash-notice-lost-title" id="crash-notice-lost-title">${esc(view.lostTitle)}</div>
         <ul class="utc-list crash-notice-lost" aria-labelledby="crash-notice-lost-title">${view.lost.map((line) => `<li>${esc(line)}</li>`).join('')}</ul>
+        ${view.report ? `<div class="crash-notice-report" id="crash-notice-report">${view.report.text ? `<div class="utc-sub crash-notice-report-file" id="crash-notice-report-file">${esc(view.report.text)}</div>` : ''}<div class="utc-sub" id="crash-notice-report-hint">${esc(view.report.hint)}</div></div>` : ''}
         <div class="utc-sub crash-notice-note" id="crash-notice-note" role="status" hidden></div>
         <div class="update-notice-actions">${buttons}</div>
       </div>`;
@@ -100,7 +106,9 @@ function show(view) {
     btn.addEventListener('click', (event) => {
       event.stopPropagation();
       if (btn.dataset.crashAction === 'dismiss') dismiss(view.id);
-      else if (btn.dataset.crashAction === 'logs') openLogs(el);
+      else if (btn.dataset.crashAction === 'logs') openFolder(el, 'logs');
+      else if (btn.dataset.crashAction === 'reports') openFolder(el, 'crash-reports');
+      else if (btn.dataset.crashAction === 'copy-report' && view.report) copyReport(el, view.report.id);
     });
   });
   document.body.appendChild(el);
@@ -156,21 +164,58 @@ async function dismiss(id) {
   } catch { /* the server is away: this browser keeps it dismissed */ }
 }
 
-async function openLogs(el) {
+/** The line under the notice's list: what a button could not do, or that it did (`text` empty hides it). */
+function say(el, text) {
   const note = el.querySelector('#crash-notice-note');
+  if (!note) return;
+  note.hidden = !text;
+  note.textContent = text || '';
+}
+
+/** Open the logs folder, or the crash reports' folder inside it: the desktop app's bridge, else the server. */
+async function openFolder(el, which) {
   const bridge = desktopApp();
   let ok = false;
   if (typeof bridge?.openFolder === 'function') {
-    try { ok = !!(await bridge.openFolder('logs'))?.ok; } catch { ok = false; }
+    try { ok = !!(await bridge.openFolder(which))?.ok; } catch { ok = false; }
   } else {
     try {
-      const res = await fetch(OPEN_FOLDER_URL, { method: 'POST', headers: WRITE, body: JSON.stringify({ which: 'logs' }) });
+      const res = await fetch(OPEN_FOLDER_URL, { method: 'POST', headers: WRITE, body: JSON.stringify({ which }) });
       ok = res.ok;
     } catch { ok = false; }
   }
-  if (!note) return;
-  note.hidden = ok;
-  note.textContent = ok ? '' : translate('openLogsFailed');
+  say(el, ok ? '' : translate(which === 'logs' ? 'openLogsFailed' : 'openReportsFailed'));
+}
+
+/** Text into the clipboard: the page's own clipboard, or a selection copied the old way where that is refused. */
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return true; }
+  } catch { /* refused (an unfocused page, no permission): the old way below */ }
+  try {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none;';
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/** The crash report's own text, as it is on disk, into the clipboard. */
+async function copyReport(el, id) {
+  let ok = false;
+  try {
+    const res = await fetch(`${REPORTS_URL}/${encodeURIComponent(id)}`, { headers: { Accept: 'application/json' }, cache: 'no-store' });
+    const answer = res.ok ? await res.json() : null;
+    if (typeof answer?.text === 'string' && answer.text) ok = await copyText(answer.text);
+  } catch { ok = false; }
+  say(el, translate(ok ? 'reportCopied' : 'copyReportFailed'));
 }
 
 /** Wire the notice once: ask now, and again every time the sync socket connects. */

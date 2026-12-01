@@ -46,6 +46,8 @@ export const SYNABUN_STORE_TOOLS = Object.freeze([
 // Reading: nothing of the conversation is kept. (`choice` asks the user a question.)
 const READ_TOOLS = new Set([
   'recall', 'whiteboard_read', 'whiteboard_screenshot', 'card_list', 'card_screenshot', 'choice',
+  // SynaBun's own crash reports: read-only, every action.
+  'crash_log',
 ]);
 // One tool, both: the actions that only read. Any other action is refused, an
 // action nobody listed included. `''` is the tool's own default action.

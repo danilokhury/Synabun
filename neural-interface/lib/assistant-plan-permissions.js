@@ -41,6 +41,8 @@ const CLAUDE_READ_TOOLS = new Set([
 // SynaBun MCP tools that only read (or browse the public web).
 const SYNABUN_READ_TOOLS = new Set([
   'recall',
+  // SynaBun's crash reports: every action of it reads (it has none that removes).
+  'crash_log',
   'browser_snapshot', 'browser_content', 'browser_screenshot', 'browser_console', 'browser_cheatsheet',
   'browser_navigate', 'browser_go_back', 'browser_go_forward', 'browser_reload', 'browser_scroll', 'browser_wait', 'browser_hover',
   'browser_x_compose_state', 'browser_fb_composer_state',

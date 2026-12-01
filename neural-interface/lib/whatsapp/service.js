@@ -16,6 +16,10 @@
 // `warning` ('replaced' | 'forbidden' | null) rides along: a saved session
 // that another copy took over (440) or that WhatsApp refuses (403) keeps
 // retrying every 5 minutes, and Settings says why until it is stable again.
+// Two more kinds come from a 405, WhatsApp refusing the WhatsApp Web version the
+// connector names: 'outdated_version' while the host looks for a newer one, and
+// 'connector_outdated' once its checks keep finding nothing newer. Both end the
+// moment the connection opens.
 //
 // Secrets keep to one path each: a link QR or pairing code only goes down the
 // NDJSON response of the tab that asked for it, the claim code and wa.me link
@@ -40,10 +44,11 @@ import { createWhatsAppInstaller, NPM_CI_ARGS } from './installer.js';
 import { createWhatsAppManager } from './manager.js';
 import { isInside, resolveWhatsAppPaths } from './paths.js';
 import { renderQrSvg } from './qr-svg.js';
-import { CONN_WARNINGS, FILE_SEND_AS, LIMITS, VOICE_MARKER } from './protocol.js';
+import { CONN_WARNINGS, FILE_SEND_AS, LIMITS, VERSION_WARNINGS, VOICE_MARKER } from './protocol.js';
 import { resolveTranscriptionTools, TRANSCRIPTION_LIMITS } from './transcription.js';
 import { maskNumber, redactFilePath, redactLogLine, redactRequestedPath, redactWa } from './redact.js';
 import { providerLabel, remoteBrainLimited, remoteBrainNotice } from '../remote-policy.js';
+import { timeBlockingWork } from '../loop-stall.js';
 import { normalizePhone, PHONE_ERRORS } from '../../public/shared/whatsapp/wa-phone.js';
 
 const MINUTE = 60_000;
@@ -184,6 +189,7 @@ export function createWhatsAppService({
     lastDisconnectAt: null, // conn.lastDisconnect.at of the last disconnect already looked at
     warning: null,          // { kind: 'replaced'|'forbidden', since } while a 440 / 403 episode lasts
     warningTimer: null,     // clears the warning once the connection was open for warningStableMs
+    versionWarning: null,   // { kind: 'outdated_version'|'connector_outdated', since } while WhatsApp refuses the WhatsApp Web version (405)
     connectedAt: 0,
     reconnectAttempt: 0,
     wasConnected: false,
@@ -246,7 +252,9 @@ export function createWhatsAppService({
     let tools = state.transcription && state.transcription.key === key && now() - state.transcription.at < TRANSCRIPTION_LIMITS.recheckMs ? state.transcription.value : null;
     if (!tools) {
       try {
-        tools = checkTranscription({ home: paths.transcriptionDir, enginePath: cfg.transcriptionEnginePath, modelPath: cfg.transcriptionModelPath, ffmpegPath: cfg.transcriptionFfmpegPath, env, platform });
+        // The one file-system look this service takes on the server's own thread (the folders of PATH, once a
+        // minute at most): timed by name, so a stall line can say whether a slow drive held it up here.
+        tools = timeBlockingWork('whatsapp:transcription-check', () => checkTranscription({ home: paths.transcriptionDir, enginePath: cfg.transcriptionEnginePath, modelPath: cfg.transcriptionModelPath, ffmpegPath: cfg.transcriptionFfmpegPath, env, platform }));
       } catch {
         tools = null;
       }
@@ -337,8 +345,9 @@ export function createWhatsAppService({
       computerUse: cfg.computerUse === true,
       // Which brain runs the WhatsApp conversation: null = same as the Assistant.
       brain: cfg.brain ? { provider: cfg.brain.provider, model: cfg.brain.model, effort: cfg.brain.effort || null } : null,
-      // A 440 / 403 the link keeps retrying: 'replaced' | 'forbidden' | null (its own field, so a clear re-reads every tab).
-      warning: state.warning?.kind || null,
+      // Why the link keeps retrying: 'replaced' (440) | 'forbidden' (403) | 'outdated_version' | 'connector_outdated' (405) | null
+      // (its own field, so a clear re-reads every tab).
+      warning: warningKind(),
       // Voice notes on and set up (no path, no list of what is missing: the status has those).
       transcription: (() => { const v = transcriptionView(cfg); return { enabled: v.enabled, available: v.available }; })(),
       rev: state.rev,
@@ -575,6 +584,33 @@ export function createWhatsAppService({
   function clearWarning() {
     clearWarningTimer();
     state.warning = null;
+    state.versionWarning = null;
+  }
+  // ── WhatsApp refuses the WhatsApp Web version the connector names (405) ────
+  // The host looks for a newer one by itself (conn.versionCheck says where it stands). One Activity
+  // line opens the episode and one more says when no newer version can be found; the checks and
+  // refused connections in between are in the server log, not here.
+  const VERSION_ACTIVITY = Object.freeze({
+    outdated_version: 'WhatsApp refused the WhatsApp Web version SynaBun uses (code 405); SynaBun is looking for a newer one and reconnects by itself',
+    connector_outdated: 'WhatsApp keeps refusing the connection (code 405) and no newer WhatsApp Web version was found: the WhatsApp connector needs an update. SynaBun keeps checking',
+  });
+  function noteVersionCheck(conn) {
+    // A link attempt has its own screen and its own end (link_expired): the warning is for a saved session.
+    const check = !state.link && conn.state !== 'open' && conn.versionCheck && typeof conn.versionCheck === 'object' ? conn.versionCheck : null;
+    // 'updated' (a newer version was found, connecting with it) says nothing new: the line of before stays until it connects.
+    const kind = !check ? null : check.state === 'updated' ? state.versionWarning?.kind || VERSION_WARNINGS.updated : VERSION_WARNINGS[check.state] || null;
+    if (!kind) {
+      state.versionWarning = null;
+      return;
+    }
+    if (state.versionWarning?.kind === kind) return;
+    const first = !state.versionWarning;
+    state.versionWarning = { kind, since: first ? now() : state.versionWarning.since };
+    if (first || kind === 'connector_outdated') record(kind === 'connector_outdated' ? 'error' : 'state', VERSION_ACTIVITY[kind]);
+  }
+  /** What Settings shows while the link retries: a refused version (405) first, it is what is happening now. */
+  function warningKind() {
+    return state.versionWarning?.kind || state.warning?.kind || null;
   }
   /** The connection is open: once it stays so for warningStableMs, the episode is over. */
   function armWarningClear() {
@@ -617,6 +653,7 @@ export function createWhatsAppService({
       if (prev?.state === 'open' && !episode) record('state', drop ? `Connection lost (code ${drop.code ?? 'none'}, ${drop.reason}); reconnecting` : 'Connection lost; reconnecting');
     }
     if (warned) noteWarning(warned);
+    noteVersionCheck(conn);
     // The link's phase follows the host: a QR/code on screen is "waiting", the phone accepting it is "scanned".
     // Terminal states only count once the host took the link request (a fresh host starts out "unlinked").
     const link = state.link;
@@ -1522,9 +1559,15 @@ export function createWhatsAppService({
       brainLimit: brainLimitView(cfg, sessionId),
       brainChoice: brainChoice(cfg),
       bridge: bridge ? { running: !!bridge.running, queued: bridge.queued || 0, pendingCards: bridge.pendingCards || 0, lastReplyAt: bridge.lastReplyAt || null } : null,
-      connection: tab.state === 'reconnecting' ? { attempt: state.reconnectAttempt, nextRetryAt: Number.isFinite(conn.retryInMs) ? state.lastStateAt + conn.retryInMs : null } : null,
-      // 'replaced' (440) | 'forbidden' (403) while the link retries one of them, until it is stable again.
-      warning: state.warning?.kind || null,
+      // versionCheck: only while WhatsApp refuses the WhatsApp Web version (405): { state: checking|updated|waiting|stale, checks }.
+      connection: tab.state === 'reconnecting' ? {
+        attempt: state.reconnectAttempt,
+        nextRetryAt: Number.isFinite(conn.retryInMs) ? state.lastStateAt + conn.retryInMs : null,
+        ...(conn.versionCheck && typeof conn.versionCheck === 'object' ? { versionCheck: { state: conn.versionCheck.state, checks: Number(conn.versionCheck.checks) || 0 } } : {}),
+      } : null,
+      // 'replaced' (440) | 'forbidden' (403) while the link retries one of them, until it is stable again;
+      // 'outdated_version' | 'connector_outdated' while WhatsApp refuses the WhatsApp Web version (405), until it connects.
+      warning: warningKind(),
       // Voice notes: on, and whether whisper-cli, the model and FFmpeg are found (what is missing when not).
       transcription: transcriptionView(cfg),
       counters: { ...(conn.counters || {}) },

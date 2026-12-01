@@ -29990,6 +29990,11 @@
   outline: 2px solid var(--stg-focus, #93c5fd);
   outline-offset: 2px;
 }
+/* Update surfaces and the loading overlay are siblings of the pending prompt, in either order. */
+:is(#loading-overlay:not(.hidden), .update-modal-overlay, #desktop-update-overlay, .update-check-toast) ~ #freeze-diagnostics-notice,
+#freeze-diagnostics-notice:has(~ :is(#loading-overlay:not(.hidden), .update-modal-overlay, #desktop-update-overlay, .update-check-toast)) {
+  display: none;
+}
 /* The notice after an automatic restart (ui-crash-notice.js): the same toast, until it is dismissed. It moves to
    the top right while another update toast (the desktop app's update notice, a check's answer) holds the bottom right. */
 .crash-notice { max-height: calc(100vh - 120px); overflow-y: auto; }
@@ -30001,6 +30006,13 @@
 }
 .crash-notice .crash-notice-lost { margin-top: 2px; }
 .crash-notice .crash-notice-lost li { overflow-wrap: anywhere; }
+/* Where the crash report of that end is (docs/crash-logs.md), and that the Assistant can explain it. */
+.crash-notice-report {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 0.5px solid var(--b-subtle);
+}
+.crash-notice-report-file { user-select: text; }
 .crash-notice-note { margin-top: 6px; }
 .crash-notice-note[hidden] { display: none; }
 .crash-notice .action-btn:focus-visible {

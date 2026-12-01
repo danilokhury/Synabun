@@ -52,6 +52,13 @@ export const CRASH_NOTICE_COPY = Object.freeze({
   lostTunnelUnknown: 'The public address, if it was on, may still be open: SynaBun could not end the cloudflared that served it. Ending that process, or restarting the computer, closes it.',
   openLogs: 'Open logs',
   openLogsFailed: 'The logs folder could not be opened.',
+  report: 'A crash report was saved: {file}',
+  reportHint: 'Ask the Assistant to "show me the crash log": it reads this report and explains it.',
+  copyReport: 'Copy report',
+  reportCopied: 'The report was copied.',
+  copyReportFailed: 'The report could not be copied. It is in the file named above.',
+  openReports: 'Open folder',
+  openReportsFailed: 'The crash reports folder could not be opened.',
   dismiss: 'Dismiss',
   label: 'Server restarted after a crash',
   exitCode: 'exit code {code}',
@@ -84,6 +91,15 @@ export function fillCrashNoticeCopy(key, params = {}) {
 }
 
 const ID = /^[0-9a-f]{16}$/;
+const REPORT_ID = /^\d{8}T\d{6}Z-[a-z][a-z-]{1,19}-[0-9a-f]{8}$/;
+
+/** The crash report a notice points to ({ id, file, dir }: lib/crash-notice-api.js crashReportOf), or null. */
+export function readCrashNoticeReport(report) {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
+  if (typeof report.id !== 'string' || !REPORT_ID.test(report.id)) return null;
+  const path = (value) => (typeof value === 'string' && value.length <= 1024 ? value : '');
+  return { id: report.id, file: path(report.file), dir: path(report.dir) };
+}
 
 /**
  * The notice in an answer of GET /api/system/crash-notice (or a `crash-notice:changed`
@@ -109,6 +125,7 @@ export function readCrashNotice(answer) {
       kind: typeof exit.kind === 'string' && /^[a-z][a-z-]{0,23}$/.test(exit.kind) ? exit.kind : '',
     },
     ...(notice.tunnel === 'unknown' ? { tunnel: 'unknown' } : {}),
+    ...(readCrashNoticeReport(notice.report) ? { report: readCrashNoticeReport(notice.report) } : {}),
   };
 }
 
@@ -136,9 +153,12 @@ export function crashTimeParts(at, { now = Date.now(), locale = undefined } = {}
 }
 
 /**
- * What the notice shows, or null: { id, label, title, when, how, lostTitle, lost[], actions[] }.
+ * What the notice shows, or null: { id, label, title, when, how, lostTitle, lost[], report, actions[] }.
  * `t(key, params)` is a sentence of CRASH_NOTICE_COPY in the page's language; `canOpenLogs`
  * says whether this page can open the logs folder (the desktop app, or a page on this computer).
+ * With a crash report (`notice.report`), `report` is { id, text, hint }: where its file is and that the
+ * Assistant can explain it; the notice then offers to copy the report, and the folder button opens the
+ * crash reports' folder instead of the logs' (it is inside it).
  */
 export function crashNoticeView(notice, { t = fillCrashNoticeCopy, now = Date.now(), locale = undefined, canOpenLogs = false } = {}) {
   if (!notice || typeof notice !== 'object' || !notice.id) return null;
@@ -146,6 +166,7 @@ export function crashNoticeView(notice, { t = fillCrashNoticeCopy, now = Date.no
   const many = notice.count > 1;
   const whenKey = `${many ? 'whenMany' : 'when'}${parts.today ? 'Today' : 'Earlier'}`;
   const exit = crashExitWords(notice.exit, t);
+  const report = readCrashNoticeReport(notice.report);
   return {
     id: notice.id,
     label: t('label'),
@@ -154,8 +175,10 @@ export function crashNoticeView(notice, { t = fillCrashNoticeCopy, now = Date.no
     how: exit ? t('how', { exit }) : '',
     lostTitle: t('lostTitle'),
     lost: CRASH_NOTICE_LOST.map((key) => t(key === 'lostTunnel' && notice.tunnel === 'unknown' ? 'lostTunnelUnknown' : key)),
+    report: report ? { id: report.id, text: report.file ? t('report', { file: report.file }) : '', hint: t('reportHint') } : null,
     actions: [
-      ...(canOpenLogs ? [{ id: 'logs', label: t('openLogs') }] : []),
+      ...(report ? [{ id: 'copy-report', label: t('copyReport') }] : []),
+      ...(canOpenLogs ? [report ? { id: 'reports', label: t('openReports') } : { id: 'logs', label: t('openLogs') }] : []),
       { id: 'dismiss', label: t('dismiss') },
     ],
   };

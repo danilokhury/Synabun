@@ -14,10 +14,12 @@ export const TOOL_CATALOG_VERSION = 1;
 export const ALWAYS_ON_TOOLS = Object.freeze([
   'remember', 'recall', 'reflect', 'forget', 'restore', 'memories',
   'category', 'sync', 'loop', 'tool_groups', 'choice',
+  // SynaBun's own crash reports, read-only (tools/crash-log.ts): any session can show and explain a crash.
+  'crash_log',
 ] as const);
 
 /** What a list may say for the always-on tools: accepted and dropped. */
-export const ALWAYS_ON_IDS = Object.freeze(['memory', 'category', 'sync', 'loop', 'tool_groups', 'choice'] as const);
+export const ALWAYS_ON_IDS = Object.freeze(['memory', 'category', 'sync', 'loop', 'tool_groups', 'choice', 'crash_log'] as const);
 
 /** tool_groups' old name: lists an older Neural Interface stored may still hold it (dropped like ALWAYS_ON_IDS). */
 const LEGACY_ALWAYS_ON_IDS: readonly string[] = Object.freeze(['profile']);
@@ -266,7 +268,7 @@ export const SELECTABLE_GROUP_IDS: readonly string[] = Object.freeze(TOOL_GROUPS
 /** The groups a role or a grant decides. */
 export const GATED_GROUP_IDS: readonly string[] = Object.freeze(TOOL_GROUPS.filter((group) => group.gate).map((group) => group.id));
 
-/** What a run that names nothing gets on dispatch: git, image and styleguide (11 + 3 tools). */
+/** What a run that names nothing gets on dispatch: git, image and styleguide (12 + 3 tools). */
 export const DEFAULT_TOOLS: readonly string[] = Object.freeze(['git', 'image', 'styleguide']);
 
 /**

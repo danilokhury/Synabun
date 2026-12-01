@@ -715,6 +715,13 @@ export function createPeerIdentity({ platform = process.platform, selfPid = proc
     try { log(line); } catch { /* a logger's own failure */ }
   };
   const say = (line) => { try { log(line); } catch { /* a logger's own failure */ } };
+  // What is true of this server for as long as it runs is said once, not once a minute.
+  const saidOnce = new Set();
+  const once = (key, line) => {
+    if (saidOnce.has(key)) return;
+    saidOnce.add(key);
+    say(line);
+  };
 
   // ── The state of the owner's authority (GET /api/health `ownerAuthority`, the page's banner) ──
   // On macOS readiness is pending until the start probe or a whole lookup settles.
@@ -1097,6 +1104,10 @@ export function createPeerIdentity({ platform = process.platform, selfPid = proc
       if (peer.kind === 'failed') {
         stats.failed++;
         note(`failed:${peer.reason}`, `[peer-identity] could not tell who is asking (${peer.reason}${peer.retried ? ', tried twice' : ''}): no page secret, owner authority or brain credential for it (503 PEER_UNAVAILABLE)`);
+      } else if (!supported) {
+        // The lookup never runs on this server (another platform than macOS): every request is answered this way, so
+        // one line says it. Once a minute, it was 7 of the 12 lines before a crash in a Windows log of 2026-12-01.
+        once(`unsupported:${peer.reason}`, `[peer-identity] could not tell who is asking (${peer.reason}); the page secret's rules from before apply to every request (said once)`);
       } else note(`unknown:${peer.reason}`, `[peer-identity] could not tell who is asking (${peer.reason}); the page secret's rules from before apply`);
     }
     if (peer.status === 'gone') { stats.gone++; note(`gone`, `[peer-identity] ${peer.reason || 'a connection closed before its request was identified'}: no owner authority for it`); }

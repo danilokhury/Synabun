@@ -60,6 +60,19 @@ export function writerUsage(event = {}, fallbackModel = null) {
   };
 }
 
+// What Claude Code says when it cannot sign in. It answers every start the same way until the person signs in again:
+// a Windows log of 2026-12-01 held 36 greeting one-shots in under three days, each one a Claude Code started to say
+// "Failed to authenticate: OAuth session expired and could not be refreshed".
+const SIGN_IN_FAILURE = /failed to authenticate|oauth (?:session|token)|not logged in|please run \/login|invalid api key|authentication_error/i;
+
+/** After Claude Code said it could not sign in, the one-shot starts none for this long (it would say it again). */
+export const SIGN_IN_HOLD_MS = 60 * 60_000;
+
+/** Whether a failure's message says Claude Code could not sign in (never a timeout, a refusal or a model error). */
+export function isSignInFailure(message) {
+  return SIGN_IN_FAILURE.test(String(message ?? ''));
+}
+
 /**
  * The isolated Claude one-shot. The statement writer below and the greeting writer
  * (greeting/writer.js) are this one call with their own system prompt and prompt: no setting
@@ -75,17 +88,33 @@ export function writerUsage(event = {}, fallbackModel = null) {
  * @param {string} [deps.label]             what timed out or was refused a tool, in the messages
  * @param {object} [deps.queryOptions]      more query options of the caller's own (the greeting writer turns
  *                                          thinking off); they never replace the isolation below
+ * @param {number} [deps.authHoldMs]        after a sign-in failure nothing is started for this long (0: never held)
+ * @param {() => number} [deps.now]
  */
-export function createOneShot({ claudeQuery = null, claudeExecutable = null, model = () => WRITER.fallbackModel, accountEnv = () => ({}), cwd = process.cwd(), env = process.env, childEnv = null, timeoutMs = WRITER.timeoutMs, log = () => {}, label = 'statement writer', logTag = 'user-context:writer-error', queryOptions = null } = {}) {
+export function createOneShot({ claudeQuery = null, claudeExecutable = null, model = () => WRITER.fallbackModel, accountEnv = () => ({}), cwd = process.cwd(), env = process.env, childEnv = null, timeoutMs = WRITER.timeoutMs, log = () => {}, label = 'statement writer', logTag = 'user-context:writer-error', queryOptions = null, authHoldMs = SIGN_IN_HOLD_MS, now = () => Date.now() } = {}) {
   function available() { return typeof claudeQuery === 'function'; }
   const oneShotEnv = (built) => { try { return typeof childEnv === 'function' ? childEnv(built) : built; } catch { return built; } };
+  // Until when no Claude Code is started, after one said it could not sign in (0: no such answer stands).
+  let signInHeldUntil = 0;
+  /** A failure's message, and whether it is the sign-in one: then nothing is started for `authHoldMs`, said once. */
+  function noteFailure(message, { logged = false } = {}) {
+    if (!isSignInFailure(message) || !(authHoldMs > 0)) {
+      if (logged) log(logTag, message);
+      return;
+    }
+    signInHeldUntil = now() + authHoldMs;
+    log(logTag, `${message}. Claude Code is not signed in for this account: the ${label} starts it again in ${Math.round(authHoldMs / 60_000)} min (sign in with "claude", then /login)`);
+  }
 
   /**
    * → { text, model, tokens, costUsd, ms } | { text: '', error, model?, tokens?, costUsd?, ms? }
-   * `tokens` are counted whenever the one-shot answered at all, a failed run included.
+   * `tokens` are counted whenever the one-shot answered at all, a failed run included. While a sign-in
+   * failure stands the answer is { text: '', error: 'not-signed-in' } and no Claude Code is started.
    */
   async function run({ system, prompt, timeoutMs: callTimeoutMs = timeoutMs } = {}) {
     if (!available()) return { text: '', error: 'no-writer' };
+    if (signInHeldUntil && now() < signInHeldUntil) return { text: '', error: 'not-signed-in' };
+    signInHeldUntil = 0;
     let executable = null;
     try { executable = typeof claudeExecutable === 'function' ? claudeExecutable() : null; } catch { executable = null; }
     let wanted = WRITER.fallbackModel;
@@ -129,10 +158,13 @@ export function createOneShot({ claudeQuery = null, claudeExecutable = null, mod
         if (event.subtype !== 'success') failure = String(event.errors?.[0] || event.error || event.subtype || 'failed');
         else raw = String(event.result || '');
       }
-      if (failure) return { text: '', error: failure.slice(0, 160), ...(usage || { model: wanted }), ms: Date.now() - started };
+      if (failure) {
+        noteFailure(failure);
+        return { text: '', error: failure.slice(0, 160), ...(usage || { model: wanted }), ms: Date.now() - started };
+      }
       return { text: raw, ...(usage || { model: wanted, tokens: null, costUsd: null }), ms: Date.now() - started };
     } catch (error) {
-      log(logTag, error?.message || String(error));
+      noteFailure(error?.message || String(error), { logged: true });
       return { text: '', error: String(error?.message || error).slice(0, 160), ...(usage || { model: wanted }), ms: Date.now() - started };
     } finally {
       clearTimeout(timer);

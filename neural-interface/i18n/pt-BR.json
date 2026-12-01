@@ -1986,7 +1986,7 @@
           },
           "maintenance": {
             "title": "Manutenção",
-            "purpose": "As pastas do SynaBun e um reinício quando algo precisar."
+            "purpose": "As pastas do SynaBun, seus relatórios de falha e um reinício quando algo precisar."
           }
         }
       },
@@ -3684,9 +3684,25 @@
           "label": "Abrir pasta de logs",
           "help": "Mostra a pasta com os logs do SynaBun, para relatar um problema."
         },
+        "sys015": {
+          "label": "Diagnóstico de travamentos",
+          "help": "Registra qual função o SynaBun executava ao travar por 5 segundos ou mais."
+        },
         "sys011": {
           "label": "Reiniciar o SynaBun",
           "help": "Reinicia o servidor do SynaBun: o mesmo que Restart Server no menu Apps."
+        },
+        "sys012": {
+          "label": "Abrir relatórios de falha",
+          "help": "Mostra a pasta com os relatórios de falha do SynaBun, para um relato de erro."
+        },
+        "sys013": {
+          "label": "Copiar o último relatório",
+          "help": "Copia o relatório de falha mais recente como texto. Ele não contém chaves, senhas, prompts nem mensagens."
+        },
+        "sys014": {
+          "label": "Limpar relatórios de falha",
+          "help": "Exclui todos os relatórios de falha deste computador. Clique duas vezes."
         },
         "aut062": {
           "label": "Hooks do SynaBun no Claude Code",
@@ -6225,7 +6241,9 @@
         },
         "warning": {
           "replaced": "Outra cópia está usando esta sessão do WhatsApp. O SynaBun tenta novamente a cada 5 minutos; feche a outra cópia ou desvincule e vincule novamente.",
-          "forbidden": "O WhatsApp recusou esta conta; ela pode estar restrita ou banida. O SynaBun tenta novamente a cada 5 minutos; confira o WhatsApp no celular."
+          "forbidden": "O WhatsApp recusou esta conta; ela pode estar restrita ou banida. O SynaBun tenta novamente a cada 5 minutos; confira o WhatsApp no celular.",
+          "outdated_version": "O WhatsApp recusou a versão do WhatsApp Web que o SynaBun usa. O SynaBun está procurando uma mais nova e reconecta sozinho; o vínculo é mantido.",
+          "connector_outdated": "O WhatsApp continua recusando a conexão e nenhuma versão mais nova do WhatsApp Web foi encontrada: o conector do WhatsApp precisa de uma atualização. O SynaBun continua verificando; atualize o SynaBun quando houver uma nova versão. O vínculo é mantido."
         },
         "activity": {
           "inbound": "Recebidas",
@@ -6589,7 +6607,7 @@
               "updates": "atualizar, atualização automática, automático, procurar, versão, upgrade, lançamento, baixar, instalar, selo",
               "startup": "iniciar ao entrar, inicialização, boot, itens de início, autostart, abrir, segundo plano, oculto, bandeja, minimizado, LaunchAgent, systemd",
               "window": "fechar, bandeja, barra de menus, sair, continuar em execução, aceleração de hardware, GPU, gráficos, piscar, janela em branco",
-              "maintenance": "pasta de dados, logs, arquivos de log, reiniciar, solução de problemas, diagnóstico, pasta, Finder, Explorer"
+              "maintenance": "pasta de dados, logs, arquivos de log, reiniciar, solução de problemas, diagnóstico, pasta, Finder, Explorer, falha, travou, relatório de falha, log de falhas, crash, relato de erro"
             }
           },
           "control": {
@@ -6837,8 +6855,27 @@
         "maintenance": {
           "openFailed": "Não foi possível abrir a pasta."
         },
+        "crash": {
+          "none": "Nenhum relatório de falha.",
+          "one": "1 relatório de falha, de {when}.",
+          "many": "{count} relatórios de falha, o mais recente de {when}.",
+          "manyRepeated": "{count} relatórios de falha, o mais recente de {when}. A mesma falha aconteceu {same} vezes.",
+          "hint": "Peça ao Assistente \"mostre o log de falhas\" para que ele explique um deles.",
+          "confirmClear": "Excluir todos?",
+          "copied": "O relatório de falha mais recente foi copiado.",
+          "copyFailed": "Não foi possível copiar o relatório.",
+          "cleared": "Os relatórios de falha foram excluídos.",
+          "clearFailed": "Não foi possível excluir os relatórios de falha."
+        },
         "remote": "Abra o SynaBun no computador em que ele roda para mudar isto.",
         "serverOld": "Estes controles chegam com um reinício do servidor do SynaBun.",
+        "freezeForced": "A variável SYNABUN_LOOP_STALL_STACK define esta opção.",
+        "freezePrompt": {
+          "body": "Quando o SynaBun trava por 5 segundos ou mais, ele pode registrar qual função estava executando. O registro fica no log deste computador. Nada é enviado. Você pode mudar isso depois em Ajustes → App.",
+          "on": "Ativar",
+          "later": "Agora não",
+          "close": "Fechar"
+        },
         "saveFailed": "Não foi possível salvar a configuração."
       }
     }
@@ -14243,6 +14280,13 @@
     "lostTunnelUnknown": "O endereço público, se estava ativo, pode continuar aberto: o SynaBun não conseguiu encerrar o cloudflared que o servia. Encerrar esse processo, ou reiniciar o computador, o fecha.",
     "openLogs": "Abrir logs",
     "openLogsFailed": "Não foi possível abrir a pasta de logs.",
+    "report": "Um relatório da falha foi salvo: {file}",
+    "reportHint": "Peça ao Assistente \"mostre o log de falhas\": ele lê este relatório e explica o que aconteceu.",
+    "copyReport": "Copiar relatório",
+    "reportCopied": "O relatório foi copiado.",
+    "copyReportFailed": "Não foi possível copiar o relatório. Ele está no arquivo indicado acima.",
+    "openReports": "Abrir pasta",
+    "openReportsFailed": "Não foi possível abrir a pasta dos relatórios de falha.",
     "dismiss": "Dispensar",
     "label": "Servidor reiniciado após uma falha",
     "exitCode": "código de saída {code}",

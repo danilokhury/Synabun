@@ -6,6 +6,14 @@
 // SYNABUN_PTY_HOST=inproc runs the same core inside the main process (no
 // fork, no socket handoff) — the kill switch and the fallback.
 
+import { appendFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { blackboxName, endedAsExpected, readSessionEnd } from '../../../lib/crash-blackbox.js';
+import { amendWithWindowsEvents, describeExit, discardBlackbox, reportProcessEnd } from '../../../lib/crash-process.js';
+import { amendCrashReport, crashPaths } from '../../../lib/crash-reports.js';
+import { redactSecrets } from '../../../lib/log-redact.js';
+import { lookupWindowsCrash } from '../../../lib/windows-crash-event.js';
+import { createRestartGuard } from '../../../lib/server-exit.js';
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { EV, OP, UPGRADE_HEADER_WHITELIST } from './protocol.js';
@@ -35,6 +43,8 @@ export function createPtyHostManager({
   mode = process.env.SYNABUN_PTY_HOST === 'inproc' ? 'inproc' : 'fork',
   execArgv = ['--disable-warning=ExperimentalWarning', '--max-old-space-size=1024'],
   hostPath = HOST_PATH,
+  dataHome = null, app = {}, platform = process.platform, forkHost = fork,
+  restartLimit = 5, watchdogMs = 60_000, windowsLookup = lookupWindowsCrash,
   log = console,
 } = {}) {
   const handlers = new Map();     // id → { onSpawned, onTap, onResized, onClients, onExit }
@@ -43,12 +53,18 @@ export function createPtyHostManager({
   const ptyPids = new Map();     // id → live PTY PID owned by the current host
   const requests = new Map();     // reqId → { resolve, reject, timer }
   let reqSeq = 0;
+  const restartGuard = createRestartGuard({ limit: restartLimit });
+  let watchdog = null;
+  let watchdogKind = null;
+  let gaveUp = false;
+  let previousReport = null;
   let child = null;
   let core = null;
   let ready = false;
   let queue = [];
   let heldSockets = [];
   let startedAt = 0;
+  let readyAt = 0;
   let restartIdx = 0;
   let restarts = 0;
   let restartTimer = null;
@@ -70,6 +86,7 @@ export function createPtyHostManager({
     switch (m.t) {
       case EV.READY:
         ready = true;
+        readyAt = Date.now();
         hostPid = m.pid || null;
         ptyAvailable = m.ptyAvailable !== false;
         ptyError = m.ptyError || null;
@@ -130,7 +147,7 @@ export function createPtyHostManager({
 
   // ── Lifecycle ──
   function start() {
-    if (shuttingDown || child || core) return;
+    if (shuttingDown || gaveUp || child || core || restartTimer) return;
     startedAt = Date.now();
     ready = false;
     if (mode === 'inproc') {
@@ -138,26 +155,58 @@ export function createPtyHostManager({
       core.init().then((info) => dispatch({ t: EV.READY, pid: process.pid, ...info }));
       return;
     }
-    const env = { ...process.env, SYNABUN_PTY_HOST_CONFIG: JSON.stringify(config) };
+    const crash = dataHome && { dataHome, app, spawnedAt: startedAt };
+    const env = { ...process.env, SYNABUN_PTY_HOST_CONFIG: JSON.stringify({ ...config, crash }) };
     if (env.NODE_OPTIONS) env.NODE_OPTIONS = env.NODE_OPTIONS.split(/\s+/).filter(o => o && !o.startsWith('--inspect')).join(' ');
-    const c = fork(hostPath, [], {
-      serialization: 'advanced',
-      execArgv,
-      env,
-      stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
-      windowsHide: true,
-    });
+    watchdogKind = null;
+    let c;
+    try {
+      c = forkHost(hostPath, [], {
+        serialization: 'advanced', execArgv, env,
+        stdio: ['ignore', 'inherit', 'inherit', 'ipc'], windowsHide: true,
+      });
+    } catch (err) {
+      onChildExit(null, null, err);
+      return;
+    }
     child = c;
+    if (previousReport && c.pid) {
+      amendCrashReport(dataHome, previousReport.id, { source: 'server', recovery: { ...previousReport.recovery, action: 'restarted' } }, { redact: redactSecrets });
+    }
+    previousReport = null;
+    async function probe() {
+      if (c !== child || shuttingDown) return;
+      if (ready) {
+        try {
+          await request(OP.PING, {}, watchdogMs);
+          if (child === c && !shuttingDown) watchdog = setTimeout(probe, watchdogMs);
+          return;
+        } catch { /* the host ended or stopped answering */ }
+      }
+      if (c !== child || shuttingDown) return;
+      watchdogKind = ready ? 'hang' : 'startup-failure';
+      c.kill('SIGKILL');
+    }
+    watchdog = setTimeout(probe, watchdogMs);
     c.on('message', (m) => { if (c === child) dispatch(m); });
     c.on('exit', (code, signal) => { if (c === child) onChildExit(code, signal); });
-    c.on('error', (err) => log.warn?.('[pty-host] child error:', err?.message));
+    c.on('error', (err) => {
+      log.warn?.('[pty-host] child error:', err?.message);
+      if (!c.pid && c === child) onChildExit(null, null, err);
+    });
   }
 
-  function onChildExit(code, signal) {
+  function onChildExit(code, signal, spawnError = null) {
+    clearTimeout(watchdog);
+    const pid = child?.pid;
+    const listened = ready;
+    const terminals = ptyPids.size;
+    let loopTerminals = 0;
+    for (const id of ptyPids.keys()) if (handlers.get(id)?.loopOwned) loopTerminals++;
     // A SIGKILL cannot run host.js's disconnect/shutdown handlers. In
     // particular, a macOS helper still attaching its terminal may survive
     // closing the PTY master. Reap only this host's still-owned children.
-    for (const pid of ptyPids.values()) killOwnedPty(pid);
+    for (const pid of ptyPids.values()) killOwnedPty(pid, { platform });
     ptyPids.clear();
     child = null;
     ready = false;
@@ -172,12 +221,47 @@ export function createPtyHostManager({
     handlers.clear();
     for (const [id] of lost) settleSpawn(id, new Error('pty-host exited'));
     spawnWaiters.clear();
-    if (shuttingDown) return;
-    log.warn?.(`[pty-host] terminal host exited (code ${code}, signal ${signal}) — ${lost.length} terminal(s) lost; restarting`);
+    const sessionEnd = !shuttingDown && dataHome && readSessionEnd(crashPaths(dataHome).blackbox);
+    if (sessionEnd && sessionEnd.at >= startedAt && endedAsExpected(sessionEnd, Date.now())) stopping();
+    if (shuttingDown) {
+      if (dataHome) discardBlackbox(dataHome, { role: 'pty-host', pid });
+      return;
+    }
+    if (listened && Date.now() - readyAt >= STABLE_MS) restartIdx = 0;
+    const burst = restartGuard.note();
+    // A startup watchdog alone takes a minute. Repeated failed starts must also be bounded outside the window.
+    const exceeded = burst.exceeded || restartIdx >= restartLimit;
+    gaveUp = exceeded;
+    if (exceeded) {
+      ptyAvailable = false;
+      ptyError = 'Terminal host repeatedly failed. Restart SynaBun to enable terminals.';
+    }
+    if (dataHome) {
+      const status = describeExit({ code, signal });
+      const recovery = { action: exceeded ? 'gave-up' : 'none', by: 'server', crashesInWindow: burst.count,
+        limit: restartGuard.limit, windowSec: restartGuard.windowMs / 1000,
+        ...(exceeded && !burst.exceeded ? { detail: 'The terminal host never stayed ready for one minute between retries.' } : {}) };
+      const windowsPending = platform === 'win32' && status.kind === 'native-crash';
+      const result = reportProcessEnd({
+        dataHome, app, role: 'pty-host', source: 'server', pid, startedAt, status, listened,
+        kind: watchdogKind || (listened && status.kind === 'stopped' ? 'killed' : null),
+        notes: spawnError ? [`The server could not fork the terminal host (${/^[A-Z0-9_]{1,32}$/.test(spawnError.code) ? spawnError.code : 'no error code'}).`] : [],
+        windowsPending,
+        lost: { running: { terminals, loopTerminals, interactiveTerminals: terminals - loopTerminals } },
+        recovery,
+      });
+      if (windowsPending && result.ok) {
+        windowsLookup({ pid, since: startedAt, platform }).then(found => {
+          if (found) amendWithWindowsEvents(dataHome, result.id, found);
+        }).catch(() => {});
+      }
+      previousReport = result.ok ? { id: result.id, recovery } : null;
+    }
+    log.warn?.(`[pty-host] terminal host exited (code ${code}, signal ${signal}) — ${lost.length} terminal(s) lost; ${exceeded ? ptyError : 'restarting'}`);
     for (const [id, h] of lost) {
       try { h?.onExit?.({ id, exitCode: -1, signal: null, reason: 'pty-host-exit' }); } catch {}
     }
-    if (Date.now() - startedAt > STABLE_MS) restartIdx = 0;
+    if (exceeded) return;
     const delay = BACKOFF_MS[Math.min(restartIdx, BACKOFF_MS.length - 1)];
     restartIdx++;
     restarts++;
@@ -209,7 +293,8 @@ export function createPtyHostManager({
   }
 
   function spawn(spec, h = {}, prepare = null) {
-    handlers.set(spec.id, h);
+    if (gaveUp) throw new Error(ptyError);
+    handlers.set(spec.id, { ...h, loopOwned: !!spec.loopOwned });
     const w = makeWaiter();
     spawnWaiters.set(spec.id, w);
     if (prepare) {
@@ -343,8 +428,24 @@ export function createPtyHostManager({
     return { ...data, mode, restarts };
   }
 
-  async function shutdown({ timeoutMs = 1500 } = {}) {
+  function stopping() {
+    if (shuttingDown) return;
     shuttingDown = true;
+    clearTimeout(watchdog);
+    if (child?.connected) {
+      try { child.send({ op: 'stopping' }); } catch {}
+    }
+    if (dataHome && child?.pid && process.env.SYNABUN_CRASH_BLACKBOX?.toLowerCase() !== 'off') {
+      const name = blackboxName({ role: 'pty-host', pid: child.pid, startedAt });
+      try {
+        appendFileSync(join(crashPaths(dataHome).blackbox, name),
+          JSON.stringify({ t: 'stopping', at: Date.now(), reason: 'server-stop' }) + '\n');
+      } catch {}
+    }
+  }
+
+  async function shutdown({ timeoutMs = 1500 } = {}) {
+    stopping();
     for (const id of preparing.keys()) settleSpawn(id, new Error('Terminal host is shutting down'));
     preparing.clear();
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
@@ -359,15 +460,18 @@ export function createPtyHostManager({
       await Promise.race([request(OP.SHUTDOWN, {}, timeoutMs), new Promise((r) => setTimeout(r, timeoutMs))]);
     } catch {}
     await Promise.race([exited, new Promise((r) => setTimeout(r, timeoutMs))]);
-    try { c.kill('SIGTERM'); } catch {}
+    if (child === c) {
+      // A stalled JS thread cannot handle SIGTERM. The stop intent is already on disk.
+      try { c.kill('SIGKILL'); } catch {}
+    }
   }
 
   function killNow() {
-    shuttingDown = true;
+    stopping();
     for (const id of preparing.keys()) settleSpawn(id, new Error('Terminal host is shutting down'));
     preparing.clear();
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
-    for (const pid of ptyPids.values()) killOwnedPty(pid);
+    for (const pid of ptyPids.values()) killOwnedPty(pid, { platform });
     ptyPids.clear();
     try { child?.kill('SIGTERM'); } catch {}
     try { core?.shutdownAll({ force: true }); } catch {}
@@ -386,6 +490,7 @@ export function createPtyHostManager({
     stats,
     shutdown,
     killNow,
+    stopping,
     get mode() { return mode; },
     get ready() { return ready; },
     get ptyAvailable() { return ptyAvailable; },

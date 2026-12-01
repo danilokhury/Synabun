@@ -2040,7 +2040,7 @@
           },
           "maintenance": {
             "title": "Maintenance",
-            "purpose": "SynaBun's folders, and a restart when something needs one."
+            "purpose": "SynaBun's folders, its crash reports, and a restart when something needs one."
           }
         }
       },
@@ -3734,6 +3734,10 @@
           "label": "Open logs folder",
           "help": "Shows the folder with SynaBun's logs, for a bug report."
         },
+        "sys015": {
+          "label": "Freeze diagnostics",
+          "help": "Log which function SynaBun was running when it freezes for 5 seconds or more."
+        },
         "sys011": {
           "label": "Restart SynaBun",
           "help": "Restarts SynaBun's server: the same as Restart Server in the Apps menu."
@@ -3837,6 +3841,18 @@
         "gen019": {
           "label": "Encrypt backups with a password",
           "help": "Every backup is encrypted, scheduled ones and pre-update copies included. Backups run without asking for the password; you need it only to restore."
+        },
+        "sys012": {
+          "label": "Open crash reports",
+          "help": "Shows the folder with SynaBun's crash reports, for a bug report."
+        },
+        "sys013": {
+          "label": "Copy latest report",
+          "help": "Copies the newest crash report as text. It holds no keys, passwords, prompts or messages."
+        },
+        "sys014": {
+          "label": "Clear crash reports",
+          "help": "Deletes every crash report on this computer. Click twice."
         }
       },
       "pane": {
@@ -6279,7 +6295,9 @@
         },
         "warning": {
           "replaced": "Another copy is using this WhatsApp session. SynaBun retries every 5 minutes; close the other copy or unlink and link again.",
-          "forbidden": "WhatsApp refused this account; it may be restricted or banned. SynaBun retries every 5 minutes; check WhatsApp on the phone."
+          "forbidden": "WhatsApp refused this account; it may be restricted or banned. SynaBun retries every 5 minutes; check WhatsApp on the phone.",
+          "outdated_version": "WhatsApp refused the WhatsApp Web version SynaBun uses. SynaBun is looking for a newer one and reconnects by itself; the link is kept.",
+          "connector_outdated": "WhatsApp keeps refusing the connection and no newer WhatsApp Web version was found: the WhatsApp connector needs an update. SynaBun keeps checking; update SynaBun when a new version is out. The link is kept."
         },
         "activity": {
           "inbound": "Received",
@@ -6643,7 +6661,7 @@
               "updates": "update, auto update, automatic, check, version, upgrade, release, download, install, badge",
               "startup": "start at login, startup, boot, login items, autostart, launch, background, hidden, tray, minimized, LaunchAgent, systemd",
               "window": "close, tray, menu bar, quit, keep running, hardware acceleration, GPU, graphics, flicker, blank window",
-              "maintenance": "data folder, logs, log files, restart, troubleshooting, diagnostics, folder, Finder, Explorer"
+              "maintenance": "data folder, logs, log files, restart, troubleshooting, diagnostics, folder, Finder, Explorer, crash, crashed, crash report, crash log, bug report"
             }
           },
           "control": {
@@ -6893,7 +6911,26 @@
         },
         "remote": "Open SynaBun on the computer it runs on to change these.",
         "serverOld": "These controls come with a restart of SynaBun's server.",
-        "saveFailed": "Could not save the setting."
+        "freezeForced": "SYNABUN_LOOP_STALL_STACK controls this setting.",
+        "freezePrompt": {
+          "body": "When SynaBun freezes for 5 seconds or more, it can record which function it was running. The record stays in the log on this computer. Nothing is sent. You can change this later in Settings → App.",
+          "on": "Turn on",
+          "later": "Not now",
+          "close": "Close"
+        },
+        "saveFailed": "Could not save the setting.",
+        "crash": {
+          "none": "No crash reports.",
+          "one": "1 crash report, from {when}.",
+          "many": "{count} crash reports, the latest from {when}.",
+          "manyRepeated": "{count} crash reports, the latest from {when}. The same crash happened {same} times.",
+          "hint": "Ask the Assistant to \"show me the crash log\" to have one explained.",
+          "confirmClear": "Delete them all?",
+          "copied": "The latest crash report was copied.",
+          "copyFailed": "The report could not be copied.",
+          "cleared": "The crash reports were deleted.",
+          "clearFailed": "The crash reports could not be deleted."
+        }
       }
     }
   },
@@ -14243,6 +14280,13 @@
     "lostTunnelUnknown": "The public address, if it was on, may still be open: SynaBun could not end the cloudflared that served it. Ending that process, or restarting the computer, closes it.",
     "openLogs": "Open logs",
     "openLogsFailed": "The logs folder could not be opened.",
+    "report": "A crash report was saved: {file}",
+    "reportHint": "Ask the Assistant to \"show me the crash log\": it reads this report and explains it.",
+    "copyReport": "Copy report",
+    "reportCopied": "The report was copied.",
+    "copyReportFailed": "The report could not be copied. It is in the file named above.",
+    "openReports": "Open folder",
+    "openReportsFailed": "The crash reports folder could not be opened.",
     "dismiss": "Dismiss",
     "label": "Server restarted after a crash",
     "exitCode": "exit code {code}",

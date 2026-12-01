@@ -19,7 +19,41 @@ export const RUNTIME_EXPORTS = Object.freeze([
 
 const QUOTED_MAX = 1000;
 export const DOWNLOAD_TIMEOUT_MS = 30_000;
-const VERSION_RECHECK_MS = 6 * 3600_000;
+
+/**
+ * WhatsApp Web version checks. One runs only after WhatsApp refused a connection with 405, never on
+ * an ordinary connect, and never more often than `retryMs` says (the wait after 0-1, 2, 3 … checks in
+ * a row that stored nothing newer; the last entry is the ceiling). A manual Reconnect skips that wait
+ * but not `forcedGapMs`. `staleAfter` checks in a row whose source answered with nothing newer mean
+ * no version can help: the connector itself needs an update. A record older than `forgetMs` is a past
+ * episode and counts for nothing.
+ */
+export const VERSION_CHECK = Object.freeze({
+  fetchTimeoutMs: 8_000,
+  retryMs: Object.freeze([30_000, 60_000, 120_000, 300_000, 600_000, 900_000]),
+  forcedGapMs: 10_000,
+  staleAfter: 2,
+  forgetMs: 3_600_000,
+  maxBodyBytes: 2 * 1024 * 1024,
+});
+// The live source: the service worker of WhatsApp Web names the revision the web client runs.
+// Measured 2026-11-30 from Node's fetch: a browser User-Agent WITHOUT `sec-fetch-site` is answered
+// 400 (an HTML page); the same with `sec-fetch-site: none` (what Baileys' own fetchLatestWaWebVersion
+// sends), and a request with no header of ours at all, are answered 200 with the script.
+const WA_WEB_SW_URL = 'https://web.whatsapp.com/sw.js';
+const WA_WEB_HEADERS = Object.freeze({
+  'sec-fetch-site': 'none',
+  'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+});
+// `"client_revision":1056633114`, also as it stands inside a JSON string (`\"client_revision\":…`).
+const CLIENT_REVISION_RE = /\\?"client_revision\\?"\s*:\s*(\d{1,12})(?!\d)/;
+// [2, 3000, revision]: the revision has had ten digits for years and only grows; each part is a uint32 on the wire.
+const WA_WEB_VERSION_PREFIX = Object.freeze([2, 3000]);
+const MIN_REVISION = 1_000_000_000;
+const MAX_UINT32 = 0xffffffff;
+const META_VERSION = 'wa_version';
+const META_CHECKED_AT = 'wa_version_checked_at';
+const META_ATTEMPT = 'wa_version_attempt';
 
 function adapterError(code, message, cause) {
   const err = new Error(message);
@@ -201,29 +235,240 @@ export function createWaSocket({ runtime, store, creds, mode, method = null, log
   return sock;
 }
 
-/** The cached WA Web version, if any (host-core decides when to refresh it). */
+// ── WhatsApp Web version ──
+
+/** A version WhatsApp could be told: three integers, [major, minor, revision], the revision in its ten-digit range. */
+export function saneVersion(v) {
+  if (!Array.isArray(v) || v.length !== 3 || !v.every(Number.isSafeInteger)) return false;
+  const [major, minor, revision] = v;
+  return major >= 1 && major <= 99 && minor >= 0 && minor <= 99_999 && revision >= MIN_REVISION && revision <= MAX_UINT32;
+}
+
+/** Order of two versions, part by part: below 0 when `a` is the older one. */
+export function compareVersions(a, b) {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/** The revision in the text of WhatsApp Web's service worker, or null. Page text is data: one number is read from it. */
+export function parseClientRevision(text) {
+  const match = typeof text === 'string' ? CLIENT_REVISION_RE.exec(text) : null;
+  if (!match) return null;
+  const revision = Number(match[1]);
+  return Number.isSafeInteger(revision) ? revision : null;
+}
+
+/** The cached WA Web version, if any (host-core decides when to refresh it). A stored value that is not sane counts as none. */
 export function cachedVersion(store) {
-  const v = store?.meta?.get('wa_version');
-  return Array.isArray(v?.version) && v.version.length === 3 ? v.version : null;
+  let v = null;
+  try { v = store?.meta?.get(META_VERSION); } catch { v = null; }
+  return saneVersion(v?.version) ? [...v.version] : null;
+}
+
+function sourceError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+/** At most `limit` bytes of a response body as text; a longer one is refused, not cut. */
+async function boundedText(response, limit) {
+  const declaredLength = Number(response.headers?.get?.('content-length'));
+  if (Number.isFinite(declaredLength) && declaredLength > limit) throw sourceError('too_large', 'the answer is too large');
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    const text = await response.text();
+    if (text.length > limit) throw sourceError('too_large', 'the answer is too large');
+    return text;
+  }
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      try { await reader.cancel(); } catch {}
+      throw sourceError('too_large', 'the answer is too large');
+    }
+    chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+const SOURCE_VERDICTS = new Set(['no_revision', 'bad_revision', 'too_large']);
+
+/**
+ * The revision WhatsApp Web runs right now, from its service worker: [2, 3000, revision].
+ * One GET with the headers Baileys' own helper sends; when that is answered with an HTTP error, one
+ * more with no header of ours (a network error or a timeout is not asked twice). No cookie, no
+ * account, nothing of the session. Throws an error with a `code`: timeout, network, http_<status>,
+ * no_revision, bad_revision or too_large.
+ */
+export async function fetchWaWebVersion({ fetchImpl = globalThis.fetch, timeoutMs = VERSION_CHECK.fetchTimeoutMs, maxBytes = VERSION_CHECK.maxBodyBytes } = {}) {
+  if (typeof fetchImpl !== 'function') throw sourceError('network', 'no fetch in this runtime');
+  let lastError = null;
+  for (const headers of [WA_WEB_HEADERS, null]) {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+    try {
+      const response = await fetchImpl(WA_WEB_SW_URL, { method: 'GET', signal: controller.signal, ...(headers ? { headers: { ...headers } } : {}) });
+      if (!response?.ok) {
+        try { await response?.body?.cancel?.(); } catch {}
+        lastError = sourceError(`http_${Number(response?.status) || 0}`, `sw.js answered ${Number(response?.status) || 'nothing'}`);
+        continue; // the other header set, once
+      }
+      const revision = parseClientRevision(await boundedText(response, maxBytes));
+      if (revision === null) throw sourceError('no_revision', 'sw.js names no client revision');
+      const version = [...WA_WEB_VERSION_PREFIX, revision];
+      if (!saneVersion(version)) throw sourceError('bad_revision', 'sw.js names a revision out of range');
+      return version;
+    } catch (err) {
+      if (SOURCE_VERDICTS.has(err?.code)) throw err;
+      throw sourceError(timedOut ? 'timeout' : 'network', timedOut ? 'sw.js did not answer in time' : 'sw.js could not be reached');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastError || sourceError('network', 'sw.js could not be reached');
 }
 
 /**
- * After a 405: fetch the current WA Web version at most once per 6 hours.
- * @returns {Promise<boolean>} true when a new version was stored
+ * The version of Baileys' development branch (its fetchLatestBaileysVersion reads a file on GitHub).
+ * On any failure that helper RETURNS the version it was built with, marked `isLatest: false`: that is
+ * no answer, and is refused here. It takes no abort signal, so the wait is bounded from outside.
  */
-export async function refreshVersion({ runtime, store, now = () => Date.now() }) {
-  const lastCheck = store.meta.get('wa_version_checked_at');
-  if (Number.isFinite(lastCheck) && now() - lastCheck < VERSION_RECHECK_MS) return false;
-  store.meta.set('wa_version_checked_at', now());
+async function fetchBaileysVersion({ mod, timeoutMs }) {
+  if (typeof mod?.fetchLatestBaileysVersion !== 'function') throw sourceError('network', 'the connector has no version helper');
+  let res;
   try {
-    const res = await runtime.mod.fetchLatestBaileysVersion();
-    const v = res?.version;
-    if (Array.isArray(v) && v.length === 3 && v.every(Number.isInteger)) {
-      store.meta.set('wa_version', { version: v, fetchedAt: now() });
-      return true;
+    res = await withTimeout(Promise.resolve().then(() => mod.fetchLatestBaileysVersion()), timeoutMs, 'version lookup');
+  } catch (err) {
+    throw sourceError(/timed out$/.test(String(err?.message)) ? 'timeout' : 'network', 'the Baileys version file could not be read');
+  }
+  if (res?.isLatest !== true) throw sourceError('network', 'the Baileys version file could not be read');
+  if (!saneVersion(res.version)) throw sourceError('bad_revision', 'the Baileys version file names no usable version');
+  return [...res.version];
+}
+
+function readAttempt(store, t) {
+  let a = null;
+  try { a = store.meta.get(META_ATTEMPT); } catch { a = null; }
+  if (!a || typeof a !== 'object' || !Number.isFinite(a.at)) return null;
+  // Written by a clock that was ahead, or long ago (an earlier episode): it holds nothing back.
+  if (a.at > t || t - a.at > VERSION_CHECK.forgetMs) return null;
+  const count = (n) => (Number.isSafeInteger(n) && n > 0 ? n : 0);
+  return { at: a.at, streak: count(a.streak), unchanged: count(a.unchanged), status: typeof a.status === 'string' ? a.status : null };
+}
+
+function retryWaitMs(streak) {
+  const ladder = VERSION_CHECK.retryMs;
+  return ladder[Math.min(Math.max(streak - 1, 0), ladder.length - 1)];
+}
+
+/**
+ * Where the version checks of the current 405 episode stand (read only; nothing is fetched):
+ *   retryInMs  how long until refreshVersion() would ask a source again (0: now)
+ *   streak     checks in a row that stored nothing newer
+ *   stale      `staleAfter` or more of them were answered with nothing newer: the connector needs an update
+ */
+export function versionCheckState(store, now = () => Date.now()) {
+  const t = now();
+  const a = store ? readAttempt(store, t) : null;
+  if (!a) return { retryInMs: 0, streak: 0, stale: false, lastStatus: null };
+  return { retryInMs: Math.max(0, a.at + retryWaitMs(a.streak) - t), streak: a.streak, stale: a.unchanged >= VERSION_CHECK.staleAfter, lastStatus: a.status };
+}
+
+/** The 405 episode is over (the connection stayed up): the next one starts with a check at once. */
+export function forgetVersionChecks(store) {
+  try { if (store?.meta?.get(META_ATTEMPT) != null) store.meta.delete(META_ATTEMPT); } catch {}
+}
+
+const versionChecksInFlight = new WeakMap(); // store → the check under way (two callers share one request)
+
+/**
+ * After a 405: look for a newer WhatsApp Web version. The live revision first (sw.js), Baileys' own
+ * helper only when that source failed. A version is stored only when it is sane and NEWER than the one
+ * in use (the cached one, else the runtime's own when it is known): an equal one is no update, a lower
+ * or malformed one is never stored. `wa_version_checked_at` is written after a source answered, never
+ * before the request and never for a failure. Checks that stored nothing wait retryMs before the next
+ * (see VERSION_CHECK); `force` (a manual Reconnect) skips that wait, down to forcedGapMs. Never throws.
+ * @returns {Promise<{status:'updated'|'unchanged'|'failed'|'held', version:number[]|null, source:'web'|'baileys'|null,
+ *   reason:string|null, retryInMs:number, stale:boolean}>}
+ *   updated: a newer version is stored (connect with it now); unchanged: a source answered, nothing newer;
+ *   failed: no source answered; held: asked too soon, nothing was requested. `version` is the one to connect with.
+ */
+export function refreshVersion({ runtime, store, now = () => Date.now(), force = false, fetchImpl, timeoutMs = VERSION_CHECK.fetchTimeoutMs } = {}) {
+  if (!store || typeof store !== 'object' || !store.meta) return Promise.resolve({ status: 'failed', version: null, source: null, reason: 'store', retryInMs: VERSION_CHECK.retryMs[0], stale: false });
+  const running = versionChecksInFlight.get(store);
+  if (running) return running;
+  const check = runVersionCheck({ runtime, store, now, force, fetchImpl, timeoutMs })
+    .catch(() => {
+      const state = versionCheckState(store, now);
+      return { status: 'failed', version: cachedVersion(store), source: null, reason: 'internal', retryInMs: state.retryInMs, stale: state.stale };
+    })
+    .finally(() => { if (versionChecksInFlight.get(store) === check) versionChecksInFlight.delete(store); });
+  versionChecksInFlight.set(store, check);
+  return check;
+}
+
+async function runVersionCheck({ runtime, store, now, force, fetchImpl, timeoutMs }) {
+  const current = cachedVersion(store);
+  const before = readAttempt(store, now());
+  if (before) {
+    const left = before.at + (force ? VERSION_CHECK.forcedGapMs : retryWaitMs(before.streak)) - now();
+    if (left > 0) return { status: 'held', version: current, source: null, reason: null, retryInMs: left, stale: before.unchanged >= VERSION_CHECK.staleAfter };
+  }
+  const mod = runtime?.mod;
+  // The fake runtime never reaches the network: its own scripted sw.js answers.
+  const webFetch = runtime?.fake ? mod?.fake?.webFetch : fetchImpl;
+  const sources = [
+    ['web', () => fetchWaWebVersion({ ...(webFetch ? { fetchImpl: webFetch } : {}), timeoutMs })],
+    ['baileys', () => fetchBaileysVersion({ mod, timeoutMs })],
+  ];
+  let found = null;
+  let source = null;
+  let reason = null;
+  for (const [name, read] of sources) {
+    try {
+      found = await read();
+      source = name;
+      break;
+    } catch (err) {
+      reason = reason || `${name}:${typeof err?.code === 'string' ? err.code : 'error'}`;
     }
-  } catch {}
-  return false;
+  }
+  const t = now();
+  // What the socket uses when nothing is cached, when the runtime says so (an entry that exports its defaults).
+  const builtIn = saneVersion(mod?.DEFAULT_CONNECTION_CONFIG?.version) ? mod.DEFAULT_CONNECTION_CONFIG.version : null;
+  const inUse = current || builtIn;
+  const newer = !!found && (!inUse || compareVersions(found, inUse) > 0);
+  const status = newer ? 'updated' : found ? 'unchanged' : 'failed';
+  const attempt = {
+    at: t,
+    streak: newer ? 0 : (before?.streak || 0) + 1,
+    unchanged: newer ? 0 : (before?.unchanged || 0) + (found ? 1 : 0),
+    status,
+  };
+  try {
+    if (newer) store.meta.set(META_VERSION, { version: found, fetchedAt: t, source });
+    if (found) store.meta.set(META_CHECKED_AT, t);
+    store.meta.set(META_ATTEMPT, attempt);
+  } catch {
+    // A store that cannot be written keeps nothing: the caller retries on its own ladder.
+    return { status: 'failed', version: current, source: null, reason: 'store', retryInMs: retryWaitMs(attempt.streak), stale: false };
+  }
+  return {
+    status,
+    version: newer ? [...found] : current,
+    source,
+    reason: found ? null : reason,
+    retryInMs: retryWaitMs(attempt.streak),
+    stale: attempt.unchanged >= VERSION_CHECK.staleAfter,
+  };
 }
 
 // ── Disconnects ──
@@ -272,6 +517,8 @@ function transportReason(err) {
  * 440 and 403 retry from the longest delay (`delay: 'long'`) and carry a
  * `warning` the service shows (CONN_WARNINGS). While linking (no saved
  * session) anything but 515, 405, 401 and 403 means the QR or code ran out.
+ * 405 is WhatsApp refusing the WhatsApp Web version the socket named (Baileys has no name for it):
+ * `refresh_version`, which host-core answers with refreshVersion() and a retry that never outruns it.
  * @returns {{action:'reconnect_now'|'refresh_version'|'backoff'|'stop', state:string, wipe:boolean, reason:string, code:number|null,
  *   delay?:'long', warning?:'replaced'|'forbidden'}}
  */
@@ -308,6 +555,8 @@ export function classifyDisconnect(err, { linking = false, DisconnectReason = {}
  * or an account WhatsApp refused, any drop waits the long delay (a refused
  * account may fail in other ways too, and two copies must not trade quick
  * retries), the same 10 minutes that end the warning Settings shows.
+ * `next({ atLeastMs })` (a 405 that found no newer version) waits at least
+ * that long, and still at most 300 s.
  */
 export function createReconnectPolicy({
   rng = Math.random,
@@ -318,14 +567,19 @@ export function createReconnectPolicy({
   let idx = 0;
   let attempts = 0;
   return {
-    /** @returns {{delayMs:number}} */
-    next({ long = false } = {}) {
+    /**
+     * `atLeastMs` (a 405 with nothing newer to connect with): not before the next version check is
+     * allowed, so a version WhatsApp refuses is not offered again and again; still never above maxMs.
+     * @returns {{delayMs:number}}
+     */
+    next({ long = false, atLeastMs = 0 } = {}) {
       if (long) idx = Math.max(idx, scheduleSec.length - 1);
       const base = scheduleSec[Math.min(idx, scheduleSec.length - 1)] * 1000;
       idx += 1;
       attempts += 1;
       const factor = 1 + (rng() * 2 - 1) * jitter;
-      return { delayMs: Math.min(maxMs, Math.max(0, Math.round(base * factor))) };
+      const floor = Number.isFinite(atLeastMs) && atLeastMs > 0 ? Math.ceil(atLeastMs) : 0;
+      return { delayMs: Math.min(maxMs, Math.max(0, Math.round(base * factor), floor)) };
     },
     /** Connected long enough: start the ladder over. */
     noteStable() { idx = 0; },
