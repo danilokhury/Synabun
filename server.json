@@ -16,13 +16,13 @@
       "sizes": ["512x512"]
     }
   ],
-  "version": "2.4.8",
+  "version": "2.4.9",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "synabun",
-      "version": "2.4.8",
+      "version": "2.4.9",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

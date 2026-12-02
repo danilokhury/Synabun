@@ -10174,6 +10174,14 @@ async function freeSharedOpencodePortIfHeld(check) {
   return moveSharedOpencodePort(opencodeProblemText({ check, port: _ocpPort }));
 }
 
+// Why the build's pre-flight refused a start of OpenCode, as one sentence for the panel: the serve it names and what
+// was found, without the paragraph about native browsers that leads the boundary's own message.
+function opencodePreflightRefusalText(err) {
+  const text = String(err?.message || 'OpenCode build verification failed.');
+  const at = text.indexOf('Blocking: ');
+  return at >= 0 ? `OpenCode was not started. ${text.slice(at + 'Blocking: '.length)}` : text;
+}
+
 // Tell every OpenCode panel that OpenCode cannot be used, and why.
 function reportOpencodeProblem(problem) {
   _ocpProblem = problem || 'OpenCode could not be started.';
@@ -10314,6 +10322,11 @@ async function ensureOpencodeServer({ allowDuringHistoryClear = false } = {}) {
         if (err?.sharedPreflight) {
           _ocpStartRefusal = err;
           reportOpencodeProblem(err.message);
+        } else if (err?.code === 'NATIVE_SERVE_UNVERIFIED') {
+          // The build's pre-flight refused this start (lib/opencode-native-boundary.js prepareBuild): said to the
+          // panel too, which was silently offline. One that only got no answer is `transient`, tried again at boot.
+          _ocpStartRefusal = err;
+          reportOpencodeProblem(opencodePreflightRefusalText(err));
         }
         return 'not-spawned';
       }

@@ -1,6 +1,6 @@
 {
   "name": "synabun",
-  "version": "2.4.8",
+  "version": "2.4.9",
   "mcpName": "io.github.danilokhury/synabun",
   "description": "Local-first persistent vector memory, MCP tooling, and multi-agent workflows for AI assistants",
   "license": "Apache-2.0",
@@ -73,6 +73,7 @@
     "lib/crash-blackbox.js",
     "lib/crash-process.js",
     "lib/crash-process.d.ts",
+    "docs/crash-logs.md",
     "lib/packaged-runtime.js",
     "lib/child-path.js",
     "lib/log-redact.js",

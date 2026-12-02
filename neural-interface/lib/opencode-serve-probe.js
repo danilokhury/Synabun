@@ -49,8 +49,13 @@
 //   credentials     the password SynaBun holds for a serve it started opens /api/info (200 JSON with a version).
 //                   A serve SynaBun holds no password for cannot pass, unless asked as a foreign serve.
 //
-// A real credential is sent twice (GET /openapi.json, GET /api/info), in a header, never in a URL, and never
-// appears in a result.
+// A real credential is sent to two routes only (GET /openapi.json, GET /api/info), in a header, never in a URL, and
+// never appears in a result.
+//
+// WAITING IS NOT A FINDING. A request that got no answer says nothing about the serve's authentication, so it is
+// asked again before it counts (PROBE_PATIENCE for the two reads with SynaBun's password, PROBE_REASK_FACTOR for a
+// request of the matrix); a serve that still gives no answer fails as `transient`, never as a pass. An answer is never
+// asked again: it is the serve's word, judged as it is.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { randomBytes } from 'node:crypto';
@@ -113,7 +118,18 @@ const MALFORMED_BODY = '{';
 const WS_PATH = /\/connect$|^\/api\/event$|\/terminal(\/|$)|client-mcp|\/ws(\/|$)/;
 
 export const PROBE_REQUEST_MS = 1500;
-export const PROBE_TOTAL_MS = 10_000;
+// How long each try of a read with SynaBun's own password may take, as multiples of the request limit: 1.5 s, then
+// 6 s, then 12 s. One quick try was a finding where it was only a wait: a serve's first answer to GET /openapi.json
+// (a 500 KB document it builds on demand) is its slowest, a PC with a busy disk or a virus scanner makes it slower,
+// and a server whose own loop was held sees the limit pass before the answer that was already there is read. On the
+// owner's Windows PC that one miss ("surface": no answer within 1500 ms) refused every start of OpenCode. A read that
+// is late says nothing about the serve's authentication: only an answer does, and every try reads it the same way.
+export const PROBE_PATIENCE = Object.freeze([1, 4, 8]);
+// A request of the matrix that got no answer is asked once more, with this multiple of the request limit.
+export const PROBE_REASK_FACTOR = 4;
+// The whole probe: the patient reads above, about 470 requests of the matrix and the sockets of the process (a
+// PowerShell start on Windows).
+export const PROBE_TOTAL_MS = 45_000;
 const PROBE_CONCURRENCY = 16;
 
 /** Is a listening address one only this computer can reach? 127.0.0.0/8, ::1 and their IPv4-mapped forms. */
@@ -280,31 +296,54 @@ async function authorizedGet(fetchImpl, url, password, timeoutMs) {
   }
 }
 
-async function surfaceCheck({ port, password, host, timeoutMs, fetchImpl, foreign }) {
+/**
+ * The same read, asked again while it gets no answer at all (a timeout, a connection error): once per entry of
+ * `patience`, each try with that multiple of `timeoutMs`, never past `left()` (what remains of the probe). Any answer
+ * ends it, whatever it says: a status or a body is the serve's word and is judged as it is. `{ …, tries, waitedMs }`;
+ * with `error`, the last try's.
+ */
+async function patientGet(fetchImpl, url, password, { timeoutMs, patience = PROBE_PATIENCE, left = () => Infinity, stop = () => false } = {}) {
+  const started = Date.now();
+  let got = { error: 'not asked' };
+  let tries = 0;
+  for (const factor of patience.length ? patience : [1]) {
+    const limit = Math.floor(Math.min(timeoutMs * factor, left()));
+    if (stop() || limit < 1) break;
+    tries++;
+    got = await authorizedGet(fetchImpl, url, password, limit);
+    if (!got.error) break;
+  }
+  return { ...got, tries, waitedMs: Date.now() - started };
+}
+// What a read that needed more than one try adds to its sentence (the log keeps it: how slow this PC's serve was).
+const lateNote = (got) => (got.tries > 1 ? `; it answered on try ${got.tries}, after ${got.waitedMs} ms` : '');
+const triesNote = (got) => (got.tries > 1 ? ` (${got.tries} tries, ${got.waitedMs} ms in all)` : '');
+
+async function surfaceCheck({ port, password, host, timeoutMs, fetchImpl, foreign, patience, left, stop }) {
   if (!password) {
     return foreign
       ? { id: 'surface', ok: true, skipped: true, routes: [], detail: `no password held: the ${SENSITIVE_ROUTES.length} routes SynaBun knows (OpenCode 2.3.0's) are asked` }
       : { id: 'surface', ok: false, routes: [], detail: 'SynaBun holds no password for this serve, so its route list cannot be read' };
   }
-  const got = await authorizedGet(fetchImpl, `http://${host}:${port}/openapi.json`, password, timeoutMs);
-  if (got.error) return { id: 'surface', ok: false, transient: true, routes: [], detail: `GET /openapi.json with SynaBun's password failed: ${got.error}` };
+  const got = await patientGet(fetchImpl, `http://${host}:${port}/openapi.json`, password, { timeoutMs, patience, left, stop });
+  if (got.error) return { id: 'surface', ok: false, transient: true, routes: [], detail: `GET /openapi.json with SynaBun's password failed: ${got.error}${triesNote(got)}` };
   const parsed = got.json ? routesFromOpenApi(got.json) : null;
   if (!parsed) {
     return { id: 'surface', ok: false, routes: [], detail: `GET /openapi.json with SynaBun's password answered ${got.status}${got.type ? ` ${got.type.split(';')[0]}` : ''} without a route list: this build's API cannot be established` };
   }
   return { id: 'surface', ok: true, routes: parsed.routes, notSent: parsed.skipped,
-    detail: `${parsed.routes.length} operations from the serve's /openapi.json${parsed.skipped.length ? ` (${parsed.skipped.length} that take no input are not sent: ${parsed.skipped.map((s) => `${s.method} ${s.path}`).join(', ')})` : ''}` };
+    detail: `${parsed.routes.length} operations from the serve's /openapi.json${parsed.skipped.length ? ` (${parsed.skipped.length} that take no input are not sent: ${parsed.skipped.map((s) => `${s.method} ${s.path}`).join(', ')})` : ''}${lateNote(got)}` };
 }
 
-async function credentialsCheck({ port, password, host, timeoutMs, fetchImpl }) {
+async function credentialsCheck({ port, password, host, timeoutMs, fetchImpl, patience, left, stop }) {
   if (!password) return { id: 'credentials', ok: false, detail: 'SynaBun holds no password for this serve (it did not start it)' };
-  const got = await authorizedGet(fetchImpl, `http://${host}:${port}/api/info`, password, timeoutMs);
-  if (got.error) return { id: 'credentials', ok: false, transient: true, detail: `GET /api/info with SynaBun's password failed: ${got.error}` };
+  const got = await patientGet(fetchImpl, `http://${host}:${port}/api/info`, password, { timeoutMs, patience, left, stop });
+  if (got.error) return { id: 'credentials', ok: false, transient: true, detail: `GET /api/info with SynaBun's password failed: ${got.error}${triesNote(got)}` };
   if (got.status !== 200 || !/application\/json/i.test(got.type || '')) {
     return { id: 'credentials', ok: false, detail: `GET /api/info with SynaBun's password answered ${got.status}${got.type ? ` ${got.type.split(';')[0]}` : ''} (expected 200 JSON)` };
   }
   if (!got.json || typeof got.json.version !== 'string') return { id: 'credentials', ok: false, detail: 'GET /api/info with SynaBun\'s password did not answer OpenCode 2\'s info (no version)' };
-  return { id: 'credentials', ok: true, detail: `SynaBun's password is accepted (OpenCode ${got.json.version})`, version: got.json.version };
+  return { id: 'credentials', ok: true, detail: `SynaBun's password is accepted (OpenCode ${got.json.version})${lateNote(got)}`, version: got.json.version };
 }
 
 /**
@@ -314,26 +353,36 @@ async function credentialsCheck({ port, password, host, timeoutMs, fetchImpl }) 
  * again; `exposed` when a failed check proved the serve reachable without its password (open answers, a socket
  * other computers reach). `foreign`: a serve SynaBun did not start (no password): no credential or surface check,
  * the weak-password check instead. Never throws. Bounded: `timeoutMs` per request, `totalMs` for the whole probe.
+ * A missing answer is waited for before it counts (never read as a pass): the two reads with SynaBun's password are
+ * tried once per entry of `patience` (multiples of `timeoutMs`), and a request of the matrix that got no answer is
+ * asked once more with `reaskFactor` times the limit. Only an answer is judged, and it is judged the same on any try.
  * @param {{ port: number, pid?: number|null, password?: string|null, host?: string, timeoutMs?: number, totalMs?: number,
+ *   patience?: readonly number[], reaskFactor?: number,
  *   foreign?: boolean, requireCredentials?: boolean, listenAddresses?: (pid: number) => Promise<Array<{host: string, port: number}>|null>,
  *   request?: typeof probeRequest, fetchImpl?: typeof fetch }} o
  */
 export async function probeOpencodeServe({ port, pid = null, password = null, host = '127.0.0.1', timeoutMs = PROBE_REQUEST_MS, totalMs = PROBE_TOTAL_MS,
+  patience = PROBE_PATIENCE, reaskFactor = PROBE_REASK_FACTOR,
   foreign = false, requireCredentials = !foreign, listenAddresses = listListenAddressesAsync, request = probeRequest, fetchImpl = globalThis.fetch } = {}) {
   const p = Number(port);
   if (!Number.isInteger(p) || p <= 0 || p > 65535) {
     return { ok: false, failed: 'loopback', transient: false, exposed: false, version: null, detail: 'no valid port to probe', checks: [{ id: 'loopback', ok: false, detail: 'no valid port to probe' }], matrix: null };
   }
-  const ask = (route, { label = null, headers = {}, query = null, upgrade = false } = {}) => {
+  const ask = (route, { label = null, headers = {}, query = null, upgrade = false } = {}, limit = timeoutMs) => {
     const path = withQuery(route.path, query);
-    return request({ port: p, host, path, method: route.method, headers, upgrade, body: !upgrade && route.body ? MALFORMED_BODY : null, timeoutMs })
+    return request({ port: p, host, path, method: route.method, headers, upgrade, body: !upgrade && route.body ? MALFORMED_BODY : null, timeoutMs: limit })
       .then((answer) => ({ path, method: upgrade ? 'GET' : route.method, label, upgrade, answer }));
   };
+  const tries = Array.isArray(patience) && patience.length ? patience.filter((f) => Number(f) > 0) : [1];
+  const deadline = Date.now() + totalMs;
+  const left = () => deadline - Date.now();
   let cancelled = false;
+  const stop = () => cancelled;
+  const unanswered = (a) => a.answer.status == null && !a.answer.upgraded;
   const work = (async () => {
     const [loopback, surface] = await Promise.all([
       loopbackCheck({ pid: Number(pid) || null, port: p, listenAddresses }),
-      surfaceCheck({ port: p, password, host, timeoutMs, fetchImpl, foreign }),
+      surfaceCheck({ port: p, password, host, timeoutMs, fetchImpl, foreign, patience: tries, left, stop }),
     ]);
     const routes = mergeRoutes(SENSITIVE_ROUTES, surface.routes || []);
     const wsRoutes = routes.filter((r) => r.ws);
@@ -353,14 +402,29 @@ export async function probeOpencodeServe({ port, pid = null, password = null, ho
     if (foreign) for (const guess of WEAK_PASSWORDS) plan.push(['weak-password', SENSITIVE_ROUTES.find((r) => r.id === 'info'), { label: guess ? `the guessable password "${guess}"` : 'an empty password', headers: { authorization: basicAuthHeader(guess) } }]);
     let silent = 0;
     const answers = await pool(plan, PROBE_CONCURRENCY, ([check, route, opts]) => ask(route, opts).then((a) => {
-      if (a.answer.status == null && !a.answer.upgraded) silent++;
-      return { check, ...a };
+      if (unanswered(a)) silent++;
+      return { check, route, opts, ...a };
     }), () => cancelled || silent >= PROBE_CONCURRENCY);
+    // A few requests without an answer among the many that got one (the whole plan was asked: the pool stops at
+    // PROBE_CONCURRENCY silent ones) are asked once more, one at a time, with more time. The first that stays
+    // silent ends it: the probe has failed by then, as a missing answer.
+    if (silent > 0 && silent < PROBE_CONCURRENCY) {
+      for (const a of answers.filter(unanswered)) {
+        const limit = Math.floor(Math.min(timeoutMs * Math.max(1, Number(reaskFactor) || 1), left()));
+        if (cancelled || limit < 1) break;
+        const again = await ask(a.route, a.opts, limit);
+        if (unanswered(again)) break;
+        Object.assign(a, again);
+      }
+    }
     const of = (id) => answers.filter((a) => a.check === id);
     const checks = [loopback, surface];
     for (const id of ['http-anonymous', 'http-wrong-password', 'ws-anonymous', 'ws-wrong-password', 'routing']) checks.push(judge(id, of(id)));
     checks.push(foreign ? judge('weak-password', of('weak-password')) : { id: 'weak-password', ok: true, skipped: true, detail: 'not asked (SynaBun made this serve\'s password)' });
-    checks.push(requireCredentials || password ? await credentialsCheck({ port: p, password, host, timeoutMs, fetchImpl }) : { id: 'credentials', ok: true, skipped: true, detail: 'not asked (no password held)' });
+    // A serve that answered nothing so far is not waited for a second time: one quick try, and the probe has failed.
+    const heard = surface.ok || answers.some((a) => !unanswered(a));
+    checks.push(requireCredentials || password ? await credentialsCheck({ port: p, password, host, timeoutMs, fetchImpl, patience: heard ? tries : [1], left, stop })
+      : { id: 'credentials', ok: true, skipped: true, detail: 'not asked (no password held)' });
     return { checks, matrix: { source: surface.ok && !surface.skipped ? 'openapi' : 'fixed', routes: routes.length, requests: plan.length, notSent: Array.isArray(surface.notSent) ? surface.notSent.map((s) => `${s.method} ${s.path}`) : [] } };
   })();
   let timer;

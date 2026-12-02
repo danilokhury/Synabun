@@ -1,3 +1,19 @@
+# SynaBun v.2.4.9
+
+This release fixes OpenCode dropping to offline again and again on a computer that answers one of SynaBun's start-up checks slowly, as reported on a Windows PC. It also adds a guide to crash reports.
+
+## ✨ New
+
+- **A guide to crash reports.** SynaBun now comes with a short manual about the crash reports added in 2.4.8: where they are kept, what is in them, what is never in them, and how to have the Assistant read one.
+
+## 🛠 Fixed
+
+- **OpenCode no longer drops to offline on a slow computer.** Every time SynaBun starts OpenCode, it first checks that the OpenCode server is protected by its password. One step of that check waited a second and a half for an answer, once, and treated a late answer as a failed check. On a computer that answers slowly, OpenCode was then refused at every start: the panel flipped between offline and reconnecting, and the Assistant and workers on OpenCode could not start. SynaBun now waits longer and asks again before a missing answer counts.
+- **One late answer no longer stops an OpenCode server that works.** With an AI browser attached, a single late answer during a later check stopped a running OpenCode server and disconnected the browser, and the same thing could happen again right after the restart. The check is now run again first. Nothing about the protection changed: a server that gives a wrong answer is still stopped at once, and one that never answers is still refused.
+- **The OpenCode panel says why OpenCode was not started.** When the check refuses a start, the panel now shows the reason instead of only "offline", and SynaBun tries again by itself when the check simply got no answer. Settings → Executable paths → Verify OpenCode shows when a step needed more than one try and how long it took.
+
+---
+
 # SynaBun v.2.4.8
 
 SynaBun now keeps a report of every crash on your computer, and the Assistant can read it and explain what happened. This release also adds optional freeze diagnostics, brings a closed AI browser back by itself in extension mode, and lets WhatsApp reconnect when WhatsApp stops accepting the version SynaBun uses.

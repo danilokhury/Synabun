@@ -19,7 +19,9 @@
 //     attachment is refused, and contexts already attached are revoked (one page emptied to about:blank, every other
 //     page closed, the browser disconnected: the profile's window is kept, revokeNativeContext). A failure that is only
 //     a missing answer (a timeout) stops the serve when a native context is held; otherwise it blocks native
-//     attachment and is asked again.
+//     attachment and is asked again. A missing answer counts only once the check was run again and stayed
+//     unanswered (NATIVE_TRANSIENT_RETRY_MS), and it is never a finding about the build: only a definitive failure
+//     withdraws a build's pre-flight.
 //   - Serves SynaBun did not start (a terminal, another app, an earlier SynaBun), on any port: found by the processes
 //     listening on TCP (lib/opencode-serve-scan.js) whenever a context is attached and every NATIVE_WATCH_MS while one
 //     is. SynaBun holds no password for them, so the probe asks them as `foreign`: loopback only, every route of the
@@ -52,6 +54,16 @@ export const NATIVE_EXIT_GRACE_MS = 3_000;
 export const NATIVE_VERSION_GRACE_MS = 60_000;
 // How long a watch pass waits for a look that is still under way before it treats "not finished" as a failure.
 export const NATIVE_CHECK_PATIENCE_MS = 20_000;
+// A check of a serve SynaBun started that only got no answer (a timeout, a process the OS could not read just then)
+// is run again before it counts, after each of these waits: three checks in all. One late answer used to be a
+// verdict: it refused the start of OpenCode (the build pre-flight is such a check) and, with a browser attached,
+// stopped a serve that worked and took the browser's contexts away. The serve is 'verifying' meanwhile (no new
+// browser is admitted on it); one that still gives no answer after the last check fails as before.
+export const NATIVE_TRANSIENT_RETRY_MS = Object.freeze([2_000, 5_000]);
+// No further check is started once this long has passed since the first one began: a check that was itself patient
+// for a long time (the probe waits up to about 20 s for one read) is run again once, not twice, so a serve that never
+// answers is given up on in well under a minute. A start of OpenCode waits for its build's pre-flight that long.
+export const NATIVE_TRANSIENT_BUDGET_MS = 20_000;
 
 /** "2.3.0", "v2.3.0", "opencode v2.3.0" → "2.3.0"; null for anything else (a prerelease, four parts, extra words). */
 export function nativeServeVersionOf(version) {
@@ -135,6 +147,7 @@ function describeOffender(o) {
     case 'foreign': return `${head}: not started by SynaBun, and failed SynaBun's runtime authentication check "${o.check || 'unknown'}": ${o.detail || 'not verified'}. SynaBun never stops a serve it did not start. Fix: stop it yourself${pid ? ` (kill ${pid})` : ''}, update to OpenCode ${NATIVE_SERVE_MIN_VERSION} or newer (opencode upgrade), or choose another executable under Settings → Executable paths. Start it on 127.0.0.1 with both OPENCODE_PASSWORD and OPENCODE_SERVER_PASSWORD unset so it generates a private password. If the check still fails, report the incompatibility and this failed check`;
     case 'foreign-checking': return `${head}: an OpenCode serve SynaBun did not start is being checked; try again in a moment`;
     case 'foreign-scan': return `SynaBun could not tell which OpenCode serves run on this computer: ${o.detail || 'the listening processes could not be read'}. Fix: check that lsof works (lsof -nP -iTCP -sTCP:LISTEN), then try again`;
+    case 'preflight-unanswered': return `${head}: its automatic pre-flight check got no answer in time (check "${o.check || 'unknown'}": ${o.detail || 'no answer'}). Nothing was found wrong with this OpenCode: the check is run again at the next start. If it keeps happening, this computer answers the check too slowly; Settings → Executable paths → Verify OpenCode shows each step`;
     case 'unverified-build': return `${head}: this build has not completed automatic pre-flight verification. A native browser is attached, so the unverified build is not started. Verification runs before browser admission or after attached contexts finish; MoreLogin port protection alone cannot isolate it (0.0.0.0 bypass). ${o.detail || ''}`;
     case 'version-old': return `${head}: OpenCode older than ${NATIVE_SERVE_MIN_VERSION} was never checked by SynaBun. Fix: update OpenCode (opencode upgrade), or ${remedy(o)}`;
     case 'version-unreadable': return `${head}: its version cannot be read as MAJOR.MINOR.PATCH, so SynaBun does not admit it. Fix: ${remedy(o)}`;
@@ -333,7 +346,8 @@ export function createNativeServeBoundary({ probe = probeOpencodeServe, identify
   signalPid = (pid, signal) => process.kill(pid, signal), revoke = revokeNativeContext, platform = process.platform,
   now = Date.now, retryMs = 5_000, termMs = 3_000, killMs = 3_000, gonePollMs = 100, refreshMs = 8_000, foreignTtlMs = 5 * 60_000,
   watchMs = NATIVE_WATCH_MS, exitGraceMs = NATIVE_EXIT_GRACE_MS, exitPollMs = 250, versionGraceMs = NATIVE_VERSION_GRACE_MS,
-  checkPatienceMs = NATIVE_CHECK_PATIENCE_MS, preflight = null, log = () => {} } = {}) {
+  checkPatienceMs = NATIVE_CHECK_PATIENCE_MS, transientRetries = NATIVE_TRANSIENT_RETRY_MS, transientBudgetMs = NATIVE_TRANSIENT_BUDGET_MS,
+  preflight = null, log = () => {} } = {}) {
   const processes = new Map();
   // Process-local admission evidence: persisted diagnostic verdicts and ordinary runtime passes cannot grant it.
   const builds = new Map(), buildChecks = new Map();
@@ -421,8 +435,13 @@ export function createNativeServeBoundary({ probe = probeOpencodeServe, identify
 
   function onFailure(proc, entry, verdict) {
     const held = contexts.size > 0;
-    builds.delete(entry.launchKey);
-    verificationEpoch++;
+    // A finding about this serve is a finding about its build: its pre-flight no longer admits a launch, and one
+    // under way is void. A missing answer is no finding (it was asked again first, startProbe): the build keeps what
+    // its pre-flight established, and this serve alone stays unverified.
+    if (!verdict.transient) {
+      builds.delete(entry.launchKey);
+      verificationEpoch++;
+    }
     log(`OpenCode serve pid ${entry.pid || proc.pid || '?'} port ${entry.port} (version ${entry.version || '?'}) failed the runtime check "${verdict.failed}": ${verdict.detail}`);
     // A definitive failure is a serve SynaBun cannot vouch for: stopped. A missing answer stops it only while a
     // native context relies on the boundary (otherwise it blocks attachment and is asked again).
@@ -449,9 +468,33 @@ export function createNativeServeBoundary({ probe = probeOpencodeServe, identify
   }
 
   // Probe one tracked serve (one probe at a time per serve), bound to the process and sockets read before and after.
+  // A check that only got no answer is run again (transientRetries: the wait before each further check) while the
+  // serve is still tracked, its process runs and transientBudgetMs has not passed since the first check began; the
+  // last check's verdict is the one that counts. An answer that fails, or that passes, is never asked again.
   function startProbe(proc, entry) {
     if (entry.probing) return entry.probing;
+    const waits = Array.isArray(transientRetries) ? transientRetries.filter((ms) => Number(ms) >= 0) : [];
     const run = (async () => {
+      const began = now();
+      let verdict;
+      for (let attempt = 0; ; attempt++) {
+        verdict = await probeOnce(proc, entry);
+        if (processes.get(proc) !== entry) return verdict;
+        if (verdict.ok || !verdict.transient || attempt >= waits.length || exited(proc) || now() - began >= transientBudgetMs) break;
+        log(`OpenCode serve pid ${entry.pid || proc.pid || '?'} port ${entry.port}: the runtime check "${verdict.failed}" got no answer (${verdict.detail}); checking again in ${Math.round(waits[attempt] / 100) / 10} s (check ${attempt + 2} of ${waits.length + 1})`);
+        await defaultSleep(waits[attempt]);
+        if (processes.get(proc) !== entry) return verdict;
+      }
+      entry.verdict = verdict;
+      if (!verdict.transient) verdicts.set(entry.launchKey, verdict);
+      if (!verdict.ok) onFailure(proc, entry, verdict);
+      return verdict;
+    })().finally(() => { entry.probing = null; });
+    entry.probing = run;
+    return run;
+  }
+  function probeOnce(proc, entry) {
+    return (async () => {
       const before = await Promise.resolve().then(() => readGeneration(entry.pid)).catch(() => null);
       let result;
       try { result = await probe({ port: entry.port, pid: entry.pid, password: entry.password }); }
@@ -481,14 +524,8 @@ export function createNativeServeBoundary({ probe = probeOpencodeServe, identify
         checks: [...(Array.isArray(result.checks) ? result.checks : []), ...extra.map(({ id, ok: pass, detail }) => ({ id, ok: pass, detail }))],
         at: now(), version: entry.version || null, generation: after, matrix: result.matrix || null,
       };
-      if (processes.get(proc) !== entry) return verdict;
-      entry.verdict = verdict;
-      if (!verdict.transient) verdicts.set(entry.launchKey, verdict);
-      if (!verdict.ok) onFailure(proc, entry, verdict);
       return verdict;
-    })().finally(() => { entry.probing = null; });
-    entry.probing = run;
-    return run;
+    })();
   }
 
   // Where a tracked serve stands now: 'refused' (never admissible), 'starting', 'verifying', 'verified' or 'failed'.
@@ -893,6 +930,11 @@ export function createNativeServeBoundary({ probe = probeOpencodeServe, identify
       })).then(result => {
         if (!result?.ok || result.version !== info.version || !sameIdentity(identify(info.path), info.identity) || epoch !== verificationEpoch) {
           builds.delete(key);
+          // Every check of the throwaway serve got no answer (each was run again first): nothing was found wrong, so
+          // the refusal says so and is `transient` (a start at boot tries again, lib/opencode-build-preflight.js).
+          if (result && !result.ok && result.transient === true) {
+            throw Object.assign(nativeServeError([{ ...info, reason: 'preflight-unanswered', check: result.failed, detail: result.detail }]), { transient: true });
+          }
           throw nativeServeError([{ ...info, reason: 'unverified-build', detail: result?.detail || 'The pre-flight failed or verification changed while it ran; retry.' }]);
         }
         // preflight resolves only after its process AND listener are confirmed gone.
@@ -938,7 +980,8 @@ export function createNativeServeBoundary({ probe = probeOpencodeServe, identify
         verdicts.delete(e.launchKey);
         e.verdict = null;
         runs.push((e.probing ? e.probing.then(() => startProbe(proc, e)) : startProbe(proc, e)).then(v => {
-          if (epoch === verificationEpoch && v.ok && priorBuilds.has(e.launchKey) && sameIdentity(identify(e.path), e.identity)) builds.set(e.launchKey, priorBuilds.get(e.launchKey));
+          // A check that got no answer is no finding about the build (onFailure): its pre-flight stands.
+          if (epoch === verificationEpoch && (v.ok || v.transient) && priorBuilds.has(e.launchKey) && sameIdentity(identify(e.path), e.identity)) builds.set(e.launchKey, priorBuilds.get(e.launchKey));
         }));
       }
       foreign.verdicts.clear();
