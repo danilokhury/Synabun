@@ -40,6 +40,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import vm from 'node:vm';
+import { sayMachine } from '../desktop/machine-word.js';
 import { PathConfineError, isInside, realPathOf } from '../path-confine.js';
 import { readConfinedFile, replaceFileAtomic, writeConfinedFile } from '../confined-fs.js';
 import { EVALS_PATH, EVAL_CONFIG_DIRS, EVAL_CONFIG_FILES, EVAL_INSTRUCTION_FILES, evalConfigPathProblem, evalFixturePathProblem, fixtureSegmentName, readSuite } from '../../public/shared/skills/ss-evals.js';
@@ -60,8 +61,8 @@ const TRIAL_ID_RE = /^t[0-9]{3,4}$/;
 const REVISION_RE = /^rev_[0-9a-f]{20}$/;
 export const isTrialId = (v) => typeof v === 'string' && TRIAL_ID_RE.test(v);
 export const CODEX_TRUST_SCHEMA = 'synabun-codex-trust/1';
-/** Why Codex needs the owner's confirmation, in the words the page, the refusal and the Assistant all use. */
-export const CODEX_OPT_IN_WARNING = 'Codex can read files on this Mac while it tests; only use it on skills you trust.';
+/** Resolve the warning when it is needed: the server sets the host word after importing this module. */
+export const CODEX_OPT_IN_WARNING = () => sayMachine('Codex can read files on this Mac while it tests; only use it on skills you trust.');
 
 export const EVALS_DEFAULTS = Object.freeze({
   maxActive: 1,          // evaluation runs at once; the others wait in the queue
@@ -374,7 +375,7 @@ export function createSkillEvals({
   function codexTrustOf(revisionIds) {
     return [...new Set((revisionIds || []).filter((x) => typeof x === 'string' && REVISION_RE.test(x)))].map((revisionId) => {
       let digest = null;
-      try { digest = library.getRevision(revisionId).contentDigest; } catch { digest = null; }
+      try { digest = library.checkedRevisionFolder(revisionId).revision.contentDigest; } catch { digest = null; }
       const t = trustMap().get(revisionId);
       return { revisionId, trusted: !!t && !!digest && t.contentDigest === digest, at: t?.at || null };
     });
@@ -447,12 +448,24 @@ export function createSkillEvals({
     return changed;
   }
 
+  // Revoking trust while a run waits saves the refusal in its history. Older records say "Mac".
+  function displayError(error) {
+    if (error?.code !== 'codex_not_confirmed') return error || null;
+    const message = sayMachine(error.message);
+    return message === error.message ? error : { ...error, message };
+  }
+
   function view(run, { compact = false } = {}) {
     if (!run) return null;
     let recovered = false;
     for (const trial of run.trials || []) recovered = hydrateTrialRuntime(run, trial) || recovered;
     if (recovered) run.summary = summarizeRun(run, readCases(run));
     const pos = queue.indexOf(run.evalRunId);
+    const error = displayError(run.error);
+    let events = compact ? (run.events || []).slice(-12) : run.events || [];
+    if (error?.message !== run.error?.message) {
+      events = events.map((e) => e.kind === 'failed' && e.text === run.error.message ? { ...e, text: error.message } : e);
+    }
     return {
       evalRunId: run.evalRunId, state: run.state, version: run.version, createdAt: run.createdAt, updatedAt: run.updatedAt, startedAt: run.startedAt || null, finishedAt: run.finishedAt || null,
       by: run.by, assistantSessionId: run.assistantSessionId || null, skill: run.skill, suite: run.suite, request: run.request, grader: run.grader, helpers: run.helpers || [],
@@ -463,7 +476,7 @@ export function createSkillEvals({
         ? (run.trials || []).map((t) => ({ trialId: t.trialId, caseId: t.caseId, kind: t.kind, split: t.split, configuration: t.configuration, runtime: t.runtime, actualRuntime: t.actualRuntime || null, repetition: t.repetition, status: t.status, passRate: t.grade?.passRate ?? null, observed: t.trigger?.observed ?? null, costUsd: t.costUsd ?? null, variant: t.variant ?? null }))
         : (run.trials || []).map((t) => trialView(t)),
       comparisons: run.comparisons || [], summary: run.summary || null, optimise: run.optimise || null,
-      feedback: run.feedback || {}, events: compact ? (run.events || []).slice(-12) : run.events || [], error: run.error || null,
+      feedback: run.feedback || {}, events, error,
       stopReason: run.stopReason || null, baseline: run.baseline || null, workspaceRemoved: !!run.workspaceRemoved,
       damaged: run.damaged || null, compacted: !!run.compacted,
     };
@@ -526,10 +539,10 @@ export function createSkillEvals({
     load();
     const first = normalizeEvalRequest(body, { cases: [] });
     if (!first.request.revisionId) throw new EvalError(400, 'Name the revision to evaluate (revisionId).', 'invalid_request', { problems: first.problems });
-    let revision;
-    try { revision = library.getRevision(first.request.revisionId); } catch (err) { throw new EvalError(Number(err?.status) || 404, err?.message || 'There is no such revision.', err?.code || 'revision_not_found'); }
+    let read;
+    try { read = await library.readRevisionFiles(first.request.revisionId); } catch (err) { throw new EvalError(Number(err?.status) || 404, err?.message || 'There is no such revision.', err?.code || 'revision_not_found'); }
+    const { revision } = read;
     const skill = library.getSkill(revision.skillId);
-    const read = library.readRevisionFiles(revision.revisionId);
     const suiteEntry = revision.manifest.files.find((f) => f.path === EVALS_PATH);
     if (!suiteEntry) throw new EvalError(409, `This version has no test prompts (${EVALS_PATH}).`, 'no_suite');
     const suiteFile = read.files.find((f) => f.path === EVALS_PATH);
@@ -559,11 +572,11 @@ export function createSkillEvals({
     const codexOk = codexTrustOf(codexRevisions).every((r) => r.trusted);
     const grader = needsGrader ? chooseGrader(request.grader, authorProvider, rows, { codexOk }) : null;
     const usesCodex = request.runtimes.some((r) => r.provider === 'codex') || grader?.provider === 'codex';
-    const codex = { required: usesCodex, confirmed: !usesCodex || codexOk, revisions: usesCodex ? codexTrustOf(codexRevisions) : [], warning: CODEX_OPT_IN_WARNING };
+    const codex = { required: usesCodex, confirmed: !usesCodex || codexOk, revisions: usesCodex ? codexTrustOf(codexRevisions) : [], warning: CODEX_OPT_IN_WARNING() };
     let baseline = null;
     if (request.baseline === 'revision') {
       if (!skill.revisions.includes(request.baselineRevisionId)) throw new EvalError(400, 'The baseline revision is not one of this skill\'s.', 'invalid_request', { problems: [{ field: 'baselineRevisionId', code: 'baseline-not-this-skill' }] });
-      const b = library.readRevisionFiles(request.baselineRevisionId);
+      const b = library.checkedRevisionFolder(request.baselineRevisionId);
       baseline = { revisionId: request.baselineRevisionId, contentDigest: b.revision.contentDigest, files: b.files };
     }
     const testCases = suite.cases.filter((c) => c.split === 'test' && request.kinds.includes(c.kind));
@@ -608,7 +621,7 @@ export function createSkillEvals({
   /** The refusal of a run that would put Codex on a version the owner has not confirmed for it. */
   function codexRefusal(codex) {
     const unconfirmed = (codex?.revisions || []).filter((r) => !r.trusted).map((r) => r.revisionId);
-    return new EvalError(409, `${CODEX_OPT_IN_WARNING} Codex runs a skill version only after the owner confirms it in Skills Studio's Test tab${unconfirmed.length > 1 ? ' (this version and the earlier one it is compared with)' : ''}.`, 'codex_not_confirmed', { codex });
+    return new EvalError(409, `${codex.warning} Codex runs a skill version only after the owner confirms it in Skills Studio's Test tab${unconfirmed.length > 1 ? ' (this version and the earlier one it is compared with)' : ''}.`, 'codex_not_confirmed', { codex });
   }
 
   /** What a request would run and may cost, without starting it. */
@@ -1217,8 +1230,8 @@ export function createSkillEvals({
     if (best > 0 && m.variants[best]) {
       try {
         const files = m.allFiles.map((f) => (f.path === 'SKILL.md' ? { ...f, bytes: Buffer.from(m.variants[best], 'utf-8') } : f));
-        const read = library.readRevisionFiles(run.skill.revisionId);
-        const rev = library.putRevision(run.skill.skillId, {
+        const read = library.checkedRevisionFolder(run.skill.revisionId);
+        const rev = await library.putRevision(run.skill.skillId, {
           files, dirs: read.dirs, parentRevisionId: run.skill.revisionId, asCandidate: true,
           source: { kind: 'assistant', uri: `synabun://skill-evals/${run.evalRunId}`, name: 'description-optimiser' },
           author: { kind: 'agent', provider: run.request.runtimes[0].provider, ...(run.request.runtimes[0].model ? { model: run.request.runtimes[0].model } : {}) },
@@ -1260,7 +1273,7 @@ export function createSkillEvals({
   /** The cases of a run's suite, read again from its revision (for a summary of a record). */
   function readCases(run) {
     try {
-      const read = library.readRevisionFiles(run.skill.revisionId);
+      const read = library.checkedRevisionFolder(run.skill.revisionId);
       const f = read.files.find((x) => x.path === EVALS_PATH);
       return f ? readSuite(f.bytes.toString('utf-8')).cases : [];
     } catch { return []; }
@@ -1314,7 +1327,7 @@ export function createSkillEvals({
         evalRunId: r.evalRunId, state: r.state, createdAt: r.createdAt, finishedAt: r.finishedAt, by: r.by, assistantSessionId: r.assistantSessionId || null,
         skill: r.skill, suite: { digest: r.suite?.digest, counts: r.suite?.counts }, request: r.request, experiment: { digest: r.experiment?.digest },
         spend: r.spend, estimate: r.estimate, progress: progressOf(r), summary: r.summary, optimise: r.optimise ? { exitReason: r.optimise.exitReason, best: r.optimise.best, test: r.optimise.test, proposal: r.optimise.proposal } : null,
-        queuePosition: queue.indexOf(r.evalRunId) >= 0 ? queue.indexOf(r.evalRunId) + 1 : null, stopReason: r.stopReason || null, error: r.error || null,
+        queuePosition: queue.indexOf(r.evalRunId) >= 0 ? queue.indexOf(r.evalRunId) + 1 : null, stopReason: r.stopReason || null, error: displayError(r.error),
         damaged: r.damaged || null,
       }));
   }
@@ -1410,7 +1423,7 @@ export function createSkillEvals({
       ...run.trials.filter((t) => t.kind === 'task' && t.status === 'completed' && t.grade).map((t) => ({ path: `grading/${exportRunId(t, run)}.json`, text: JSON.stringify(exportGrading(t), null, 2) })),
     ];
     try {
-      const read = library.readRevisionFiles(run.skill.revisionId);
+      const read = library.checkedRevisionFolder(run.skill.revisionId);
       const f = read.files.find((x) => x.path === EVALS_PATH);
       if (f) {
         const sc = exportSkillCreator(JSON.parse(f.bytes.toString('utf-8')));
@@ -1436,13 +1449,13 @@ export function createSkillEvals({
 
   async function options() {
     load();
-    return { runtimes: runtimeRows(await readCatalog()), queue: queueView(), limits: { concurrency: limits.concurrency, maxActive: limits.maxActive, queueMax: limits.queueMax, trialMinutes: limits.trialMinutes }, capability: EVALS_CAPABILITY, confinement: EVAL_CONFINEMENT_VERSION, grading: GRADING_VERSION, codexWarning: CODEX_OPT_IN_WARNING };
+    return { runtimes: runtimeRows(await readCatalog()), queue: queueView(), limits: { concurrency: limits.concurrency, maxActive: limits.maxActive, queueMax: limits.queueMax, trialMinutes: limits.trialMinutes }, capability: EVALS_CAPABILITY, confinement: EVAL_CONFINEMENT_VERSION, grading: GRADING_VERSION, codexWarning: CODEX_OPT_IN_WARNING() };
   }
 
   /** Whether Codex is confirmed for these revisions (the Test tab's warning line). */
   function codexTrust(revisionIds) {
     load();
-    return { revisions: codexTrustOf(Array.isArray(revisionIds) ? revisionIds : [revisionIds]), warning: CODEX_OPT_IN_WARNING };
+    return { revisions: codexTrustOf(Array.isArray(revisionIds) ? revisionIds : [revisionIds]), warning: CODEX_OPT_IN_WARNING() };
   }
 
   /** The owner confirms Codex for revisions (or takes it back): Codex runs, grades or judges only a confirmed version. */
@@ -1452,13 +1465,13 @@ export function createSkillEvals({
     if (!ids.length || ids.length > 10 || ids.some((x) => !REVISION_RE.test(x))) throw new EvalError(400, 'Name the version(s) to confirm Codex for (revisionIds).', 'invalid_request');
     for (const id of ids) {
       let rev;
-      try { rev = library.getRevision(id); } catch (err) { throw new EvalError(Number(err?.status) || 404, err?.message || 'There is no such revision.', err?.code || 'revision_not_found'); }
+      try { rev = library.checkedRevisionFolder(id).revision; } catch (err) { throw new EvalError(Number(err?.status) || 404, err?.message || 'There is no such revision.', err?.code || 'revision_not_found'); }
       if (trusted === false) trustMap().delete(id);
       else trustMap().set(id, { contentDigest: rev.contentDigest, at: iso(now()) });
     }
     saveTrust();
     log('evals:codex-trust', `${trusted === false ? 'withdrawn' : 'confirmed'} ${ids.join(', ')}`);
-    return { revisions: codexTrustOf(ids), warning: CODEX_OPT_IN_WARNING };
+    return { revisions: codexTrustOf(ids), warning: CODEX_OPT_IN_WARNING() };
   }
 
   /** The server is stopping: every evaluation's runs are stopped and the evaluation is interrupted, its measures kept. */

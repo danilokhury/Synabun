@@ -10,11 +10,12 @@
 //   antigravity        → ~/.synabun/data/assistant-hidden-models.json
 //   opencode           → the Settings → OpenCode store (lib/opencode-hidden-models.js),
 //                        so both screens edit the same list
-// Matching (lib/assistant-catalog.js hiddenModelId): the id, or the row's
-// resolved model at the same context window, case-insensitive; context
-// variants ("opus" / "opus[1m]", "gpt-x" / "gpt-x[extended]") hide
-// independently. OpenCode ids match full or bare. Re-read when the file
-// changes (time, size or inode); writes are atomic.
+// Matching (lib/assistant-catalog.js hiddenModelId): the id, case-insensitive,
+// and nothing else: every row is its own switch. An alias ("default", "opus")
+// is off only when the alias is on the list, and a concrete model that is off
+// never takes an alias with it. Context variants ("opus" / "opus[1m]",
+// "gpt-x" / "gpt-x[extended]") are separate ids. OpenCode ids match full or
+// bare. Re-read when the file changes (time, size or inode); writes are atomic.
 //
 // Every save is one read-modify-write of the file as it is on disk at that
 // moment, alone among SynaBun's writers (two servers can share a data home):
@@ -32,27 +33,38 @@
 // that knows nothing of pins still reads the lists). Each catalog build settles
 // the pins against the rows the provider lists (reconcile → planHiddenPins):
 //   the alias still names the pinned model  → hidden, as before
-//   the alias names another model           → the alias is shown again and the
-//                                             pinned model stays hidden under
-//                                             its own id (the entry is rewritten)
+//   the alias names another model           → the alias stays off (the owner
+//                                             switched off that row) and the
+//                                             entry notes once what it names now
+//                                             (`names`, `movedAt`); the model it
+//                                             named is not switched off for it
+//   the alias names the pinned model again  → the note goes, the entry stays
 //   an alias entry with no pin (written by  → pinned to what the alias names
 //   an older build, or hidden while the       now, marked `inferred`
 //   list was not a verified one)
-//   an entry already rewritten, whose model → the entry takes the id the model is
-//   is listed under another id                listed by (it was absent, or respelled)
-// A pinned entry hides its own row only. What an alias names comes from the
-// row's `upstream`, which is the `resolvedModel` the Claude Code CLI reports
-// for it. Nothing is decided without it: while the list is the static
+//   an entry an earlier build rewrote to    → the entry takes the id the model is
+//   its model's id (`alias` says from where)  listed by (it was absent, or respelled)
+// Every entry switches off its own row only, pinned or not (since 2026-12-02;
+// before, an entry without a pin also took every alias that named its model).
+// The id of an entry never changes for what an alias names (since 2026-12-03;
+// before, the entry moved from the alias to the model the alias had named, which
+// switched the alias back on and a row the owner never touched off). What an alias names comes
+// from the row's `upstream`, which is the `resolvedModel` the Claude Code CLI
+// reports for it. Nothing is decided without it: while the list is the static
 // stand-in, the provider does not answer, the alias is not listed, or the CLI
 // names no versioned model behind it, an entry keeps hiding the alias by name.
 
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname } from 'node:path';
 import { Router } from 'express';
 import { CATALOG_PROVIDERS, aliasTargetOf, baseModelId, canonicalModelId, contextSuffix, contextVariantOf, modelIdentity, pinnedModelId, sameModelPin } from './assistant-catalog.js';
 import { HIDDEN_MODELS_SYNC_TYPE as OPENCODE_SYNC_TYPE } from './opencode-hidden-models.js';
 import { createWriterLock } from './rulesets/lock.js';
+import { describeHiddenModelsCaller, fileStamp, hiddenModelsLockPath, readLastGood, replaceFileAtomic, saveLastGood, sleepSync } from './hidden-models-file.js';
+
+// The mutex that goes with a hidden-models file (lib/hidden-models-file.js; the OpenCode store uses it too).
+export { hiddenModelsLockPath };
 
 export const ASSISTANT_HIDDEN_SYNC_TYPE = 'assistant:hidden-models-changed';
 export const OWN_PROVIDERS = Object.freeze(['claude-code', 'codex', 'antigravity']);
@@ -66,18 +78,6 @@ export const HIDDEN_SAVE_ATTEMPTS = 3;
 
 const FILE_IO = Object.freeze({ mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync });
 const NO_FILE = 'absent';
-
-/**
- * The mutex that goes with a hidden-models file: <data home>/runtime/<name>.mutex
- * for <data home>/data/<name>.json, outside data/ so no backup or restore ever
- * opens it (see lib/rulesets/lock.js on why nothing may), and beside the file
- * for any other layout.
- */
-export function hiddenModelsLockPath(file) {
-  const dir = dirname(file);
-  const name = `${basename(file).replace(/\.json$/i, '')}.mutex`;
-  return basename(dir) === 'data' ? join(dirname(dir), 'runtime', name) : join(dir, name);
-}
 
 function hiddenError(code, message, status = 400, extra = {}) {
   const error = new Error(message);
@@ -102,7 +102,11 @@ export function normalizeModelIds(list) {
 
 const text = (value, max = 300) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null);
 
-/** One pin record, or null when it names no model: { model, variant, label, at, alias?, movedAt?, inferred? }. */
+/**
+ * One pin record, or null when it names no model: { model, variant, label, at, alias?, names?, movedAt?, inferred? }.
+ * `names` + `movedAt`: the alias names another model now (since then); `alias`: an entry an earlier build
+ * rewrote from an alias to its model's own id.
+ */
 export function normalizePin(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const model = text(baseModelId(text(raw.model) || ''))?.toLowerCase() || null;
@@ -110,6 +114,7 @@ export function normalizePin(raw) {
   const variant = contextVariantOf(`x[${String(raw.variant || '').toLowerCase()}]`);
   const pin = { model, variant, label: text(raw.label, 200), at: text(raw.at, 40) };
   if (text(raw.alias)) pin.alias = text(raw.alias);
+  if (text(raw.names)) pin.names = text(raw.names);
   if (text(raw.movedAt, 40)) pin.movedAt = text(raw.movedAt, 40);
   if (raw.inferred === true) pin.inferred = true;
   return pin;
@@ -180,7 +185,11 @@ export function planHiddenPins({ ids = [], pins = {}, rows = [], source = null, 
       pinned.push(id);
       continue;
     }
-    if (sameModelPin(pin, target)) { keep(id, pin); continue; }
+    if (sameModelPin(pin, target)) {
+      // Back on the model it named when it was switched off: what it said about another model is gone.
+      if (pin.names || pin.movedAt) { const { names: _n, movedAt: _m, ...back } = pin; keep(id, back); } else keep(id, pin);
+      continue;
+    }
     movedOn.push({ id, pin, target });
   }
   // After every entry that stays, so an entry the user made for the old model keeps its own meaning.
@@ -190,11 +199,15 @@ export function planHiddenPins({ ids = [], pins = {}, rows = [], source = null, 
     const own = ownRowOf(pin);
     keep(own ? String(own.id) : id, pin);
   }
+  // The alias names another model now. The owner switched off this row, so this row stays off: the entry keeps
+  // its id and its pin (what the alias named when it was switched off), and says once what the alias names now
+  // (`names`, `movedAt`). No other row goes off in its place; the model it named keeps its own switch.
   for (const { id, pin, target } of movedOn) {
+    const names = pinnedModelId(target);
+    if (pin.names && pin.names.toLowerCase() === names.toLowerCase()) { keep(id, pin); continue; }
     const own = ownRowOf(pin);
-    const concrete = own ? String(own.id) : pinnedModelId(pin);
-    keep(concrete, { model: pin.model, variant: pin.variant, label: pin.label, at: pin.at, alias: String(id), movedAt: at });
-    moved.push({ alias: String(id), from: concrete, to: pinnedModelId(target), listed: !!own });
+    keep(id, { ...pin, names, movedAt: at });
+    moved.push({ alias: String(id), from: own ? String(own.id) : pinnedModelId(pin), to: names, listed: !!own });
   }
   const sameIds = normalizeModelIds(nextIds).join('\n') === normalizeModelIds(ids).join('\n');
   const finalPins = normalizePins(nextPins, nextIds);
@@ -208,20 +221,60 @@ export function planHiddenPins({ ids = [], pins = {}, rows = [], source = null, 
  * (Antigravity rows are their own models: no alias, so nothing of theirs is ever pinned.)
  */
 export function createAssistantHiddenModelsStore({
-  path, now = Date.now, log = () => {},
+  path, now = Date.now, log = () => {}, audit = null,
   lockPath = path ? hiddenModelsLockPath(path) : null, lockTimeoutMs = HIDDEN_LOCK_TIMEOUT_MS,
-  // The file calls (node:fs by default): a seam for tests that save between two of them.
-  fs: io = FILE_IO,
+  // The file calls (node:fs by default): a seam for tests that save between two of them. `sleep`: the wait
+  // between two tries of the rename (Windows).
+  fs: io = FILE_IO, sleep = sleepSync,
 } = {}) {
   if (!path) throw new Error('createAssistantHiddenModelsStore requires path');
   const emptyProviders = () => Object.fromEntries(OWN_PROVIDERS.map((p) => [p, []]));
   const emptyPins = () => Object.fromEntries(OWN_PROVIDERS.map((p) => [p, {}]));
   const empty = Object.freeze({ providers: emptyProviders(), pins: emptyPins(), version: 0, updatedAt: null });
-  let cached = null; // { stamp, value }
+  let cached = null; // { stamp, value, readable }
+  let unreadableSaid = null; // the reading last reported as unreadable (said once, not on every read)
   const listeners = new Set();
 
-  /** Which file is there, by stat alone: '' when there is none. An atomic save is a new inode even inside one clock tick. */
-  function stamp() { try { const info = io.statSync(path); return `${info.mtimeMs}:${info.size}:${info.ino}`; } catch { return ''; } }
+  /**
+   * Which file is there, by stat alone: '' when there is none, null when the look itself failed (which says
+   * nothing about the file). An atomic save is a new inode even inside one clock tick.
+   */
+  function stamp() { const seen = fileStamp(path, io); return seen.state === 'unknown' ? null : seen.stamp; }
+  function parse(raw) {
+    // A byte order mark in front (a hand edit saved by a Windows editor) is not part of the document.
+    const doc = JSON.parse(raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw);
+    const problem = assistantHiddenShapeProblem(doc);
+    if (problem) throw new Error(problem);
+    const providers = emptyProviders();
+    const pins = emptyPins();
+    for (const p of OWN_PROVIDERS) {
+      providers[p] = normalizeModelIds(doc.providers?.[p]);
+      pins[p] = normalizePins(doc.pins?.[p], providers[p]);
+    }
+    return { providers, pins, version: Number(doc.version) || 0, updatedAt: doc.updatedAt || null };
+  }
+  /**
+   * The lists to go by while the file is there and cannot be read: the last this process saw, else the copy
+   * of the last save (<file>.bak), else none, marked `unknown`: an unknown list is never "nothing is off", and
+   * the Assistant routes and dispatches nothing to these providers until the file is fixed
+   * (lib/assistant-catalog.js hiddenListUnknown). Never a reason to save: `change` refuses an unreadable file.
+   */
+  function lastGood(why) {
+    let value = cached?.value && !cached.value.unknown ? cached.value : null;
+    let from = value ? 'memory' : null;
+    if (!value) {
+      const raw = readLastGood(path);
+      if (raw !== null) { try { value = parse(raw); from = 'backup'; } catch { value = null; } }
+    }
+    if (!value) { value = { ...empty, unknown: true, unknownReason: `${basename(path)} could not be read (${why}) and no copy of a last save exists` }; from = 'nothing'; }
+    if (unreadableSaid !== why) {
+      unreadableSaid = why;
+      const detail = `${path} could not be read (${why}); the lists in use are ${from === 'memory' ? 'the last ones read' : from === 'backup' ? 'the copy of the last save' : 'unknown until the file is fixed (the Assistant routes and dispatches nothing to Claude Code, Codex or Antigravity meanwhile)'}, and nothing is saved over the file`;
+      try { log('hidden-models:unreadable', detail); } catch { /* nothing to say it to */ }
+      try { audit?.note?.({ store: 'assistant', reason: 'unreadable', detail }); } catch { /* the record is a help */ }
+    }
+    return value;
+  }
   /** The revision of the file on disk: a digest of its bytes, NO_FILE when there is none. */
   function revisionOf(raw) { return createHash('sha256').update(raw).digest('hex'); }
   function revisionOnDisk() {
@@ -234,30 +287,30 @@ export function createAssistantHiddenModelsStore({
     try { raw = io.readFileSync(path, 'utf8'); }
     catch (error) {
       if (error?.code === 'ENOENT') return { value: empty, rev: NO_FILE, readable: true };
-      log('hidden-models:unreadable', error?.message || String(error));
-      return { value: cached?.value || empty, rev: `unreadable:${error?.code || 'read'}`, readable: false };
+      return { value: lastGood(error?.code || 'read error'), rev: `unreadable:${error?.code || 'read'}`, readable: false };
     }
     try {
-      const doc = JSON.parse(raw) || {};
-      const providers = emptyProviders();
-      const pins = emptyPins();
-      for (const p of OWN_PROVIDERS) {
-        providers[p] = normalizeModelIds(doc.providers?.[p]);
-        pins[p] = normalizePins(doc.pins?.[p], providers[p]);
-      }
-      return { value: { providers, pins, version: Number(doc.version) || 0, updatedAt: doc.updatedAt || null }, rev: revisionOf(raw), readable: true };
+      const value = parse(raw);
+      unreadableSaid = null;
+      return { value, rev: revisionOf(raw), readable: true };
     } catch (error) {
-      log('hidden-models:unreadable', error?.message || String(error));
-      return { value: cached?.value || empty, rev: revisionOf(raw), readable: false };
+      return { value: lastGood(error?.message || 'not JSON'), rev: revisionOf(raw), readable: false };
     }
   }
   function read() {
     const s = stamp();
-    if (cached && cached.stamp === s) return cached.value;
-    const value = s ? load().value : empty;
-    cached = { stamp: s, value };
-    return value;
+    // The look itself failed (a folder locked for a moment, a file being replaced on Windows): the lists
+    // stay as they were read last. That is never "no file", which would show every model as switched on.
+    if (s === null && cached) return cached.value;
+    if (cached && s !== null && cached.stamp === s) return cached.value;
+    const found = s === '' ? { value: empty, readable: true } : load();
+    cached = { stamp: s, value: found.value, readable: found.readable };
+    return found.value;
   }
+  /** Whether the file, when there is one, could be read at the last look. */
+  function readable() { read(); return cached.readable !== false; }
+  /** Why the lists are unknown (a sentence), or null while they are known. */
+  function unknownReason() { const value = read(); return value.unknown ? (value.unknownReason || `${basename(path)} could not be read`) : null; }
   function list(provider) { return read().providers[provider] || []; }
   function pins(provider) { return read().pins?.[provider] || {}; }
 
@@ -283,7 +336,7 @@ export function createAssistantHiddenModelsStore({
    * the wait for another process that is saving (the server's event loop stands still meanwhile).
    * Returns { providers, pins, version, updatedAt, changed }.
    */
-  function change(provider, decide, { reason = null, waitMs = lockTimeoutMs } = {}) {
+  function change(provider, decide, { reason = null, waitMs = lockTimeoutMs, caller = null, note = null } = {}) {
     if (!OWN_PROVIDERS.includes(provider)) throw hiddenError('PROVIDER_INVALID', `provider must be one of ${OWN_PROVIDERS.join(', ')}`);
     const saved = alone(() => {
       for (let attempt = 1; ; attempt += 1) {
@@ -295,7 +348,7 @@ export function createAssistantHiddenModelsStore({
         const nextPins = wanted ? normalizePins(wanted.pins === undefined ? current.pins?.[provider] : wanted.pins, nextList) : null;
         const changed = !!wanted && (current.providers[provider].join('\n') !== nextList.join('\n')
           || JSON.stringify(nextPins) !== JSON.stringify(current.pins?.[provider] || {}));
-        if (!changed) return { value: current, changed: false };
+        if (!changed) return { value: current, changed: false, added: [], removed: [] };
         const next = {
           version: current.version + 1, updatedAt: new Date(now()).toISOString(),
           providers: { ...current.providers, [provider]: nextList },
@@ -303,8 +356,9 @@ export function createAssistantHiddenModelsStore({
         };
         io.mkdirSync(dirname(path), { recursive: true });
         const tmp = `${path}.${process.pid}.${now()}.tmp`;
+        const body = JSON.stringify(next, null, 2) + '\n';
         try {
-          io.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
+          io.writeFileSync(tmp, body, 'utf8');
           // Once more, with the new file ready: a writer outside the mutex (a hand edit, an older build) may
           // have saved since `found` was read. Its document is the newer one and is never replaced by a
           // decision made without it.
@@ -312,16 +366,25 @@ export function createAssistantHiddenModelsStore({
             if (attempt >= HIDDEN_SAVE_ATTEMPTS) throw hiddenError('HIDDEN_BUSY', 'The hidden-models file kept changing while SynaBun was saving it, so it was left as it is. Try again in a moment.', 503, { retryable: true });
             continue;
           }
-          io.renameSync(tmp, path);
+          // One rename, tried again on Windows while another program holds the old file open.
+          replaceFileAtomic(tmp, path, { io, sleep });
         } finally {
           try { io.rmSync(tmp, { force: true }); } catch {}
         }
-        cached = { stamp: stamp(), value: next };
-        return { value: next, changed: true };
+        saveLastGood(path, body);
+        cached = { stamp: stamp(), value: next, readable: true };
+        const lower = (id) => String(id).toLowerCase();
+        const before = new Set(current.providers[provider].map(lower));
+        const after = new Set(nextList.map(lower));
+        return { value: next, changed: true, added: nextList.filter((id) => !before.has(lower(id))), removed: current.providers[provider].filter((id) => !after.has(lower(id))) };
       }
     }, waitMs);
-    // Outside the mutex: a listener may read or save in its turn.
-    if (saved.changed) for (const listener of listeners) { try { listener(saved.value, { provider, changed: true, reason }); } catch {} }
+    if (saved.changed) {
+      // Who changed the list, and which ids: a model found off later names what did it.
+      try { audit?.record?.({ store: 'assistant', provider, reason: reason || 'user', added: saved.added, removed: saved.removed, total: saved.value.providers[provider].length, version: saved.value.version, caller, note: typeof note === 'function' ? note() : note }); } catch { /* the record is a help */ }
+      // Outside the mutex: a listener may read or save in its turn.
+      for (const listener of listeners) { try { listener(saved.value, { provider, changed: true, reason, added: saved.added, removed: saved.removed }); } catch {} }
+    }
     return { ...saved.value, changed: saved.changed };
   }
 
@@ -330,12 +393,34 @@ export function createAssistantHiddenModelsStore({
    * a pin whose id left the list goes with it. `reason` reaches the listeners.
    * Returns { providers, pins, version, updatedAt, changed }.
    */
-  function set(provider, ids, { pins: nextPinsRaw = undefined, reason = null } = {}) {
-    return change(provider, () => ({ ids, pins: nextPinsRaw }), { reason });
+  function set(provider, ids, { pins: nextPinsRaw = undefined, reason = null, caller = null } = {}) {
+    return change(provider, () => ({ ids, pins: nextPinsRaw }), { reason, caller });
   }
 
   function onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); }
-  return { read, list, pins, set, change, onChange, path, lockPath };
+  return { read, list, pins, readable, unknownReason, set, change, onChange, path, lockPath };
+}
+
+/**
+ * What is wrong with a parsed document of the Assistant's lists, or null for a good one: a JSON object whose
+ * `providers` is an object, each of Claude Code's, Codex's and Antigravity's lists (when there: a file from
+ * before a provider has no key for it) an array of strings, and `version` (when there) a whole number ≥ 0.
+ * Anything else ({"providers": null}, a list of numbers) is a file that cannot be read, never an empty list.
+ * `pins` is not checked here: a pin never decides what is off (every row is its own switch), so a pin record
+ * that is not one is dropped (normalizePins) and the lists still read.
+ */
+export function assistantHiddenShapeProblem(doc) {
+  const isObject = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+  if (!isObject(doc)) return 'not a JSON object';
+  if (!isObject(doc.providers)) return '"providers" is not an object';
+  for (const p of OWN_PROVIDERS) {
+    const ids = doc.providers[p];
+    if (ids === undefined) continue;
+    if (!Array.isArray(ids)) return `"providers.${p}" is not a list`;
+    if (ids.some((id) => typeof id !== 'string')) return `"providers.${p}" holds something that is not an id`;
+  }
+  if (doc.version !== undefined && doc.version !== null && !(Number.isInteger(doc.version) && doc.version >= 0)) return '"version" is not a whole number';
+  return null;
 }
 
 /**
@@ -352,8 +437,8 @@ export function createAssistantHiddenModelsStore({
  * OpenCode ids are "provider/model" (its store drops anything else); callers
  * resolve bare ids first (the router does, from the catalog).
  */
-export function createHiddenModels({ file, opencodeStore = null, now = Date.now, log = () => {}, lockPath = undefined, lockTimeoutMs = undefined, fs = undefined } = {}) {
-  const own = createAssistantHiddenModelsStore({ path: file, now, log, lockPath, lockTimeoutMs, fs });
+export function createHiddenModels({ file, opencodeStore = null, now = Date.now, log = () => {}, lockPath = undefined, lockTimeoutMs = undefined, fs = undefined, audit = null, sleep = undefined } = {}) {
+  const own = createAssistantHiddenModelsStore({ path: file, now, log, lockPath, lockTimeoutMs, fs, audit, sleep });
   const listeners = new Set();
   let settling = null; // what reconcile is saving right now, for its change event
   const emit = (provider, reason = null) => {
@@ -387,15 +472,24 @@ export function createHiddenModels({ file, opencodeStore = null, now = Date.now,
           plan = settle(doc.providers[provider], doc.pins?.[provider] || {});
           settling = plan;
           return plan.changed ? { ids: plan.ids, pins: plan.pins } : null;
-        }, { reason: 'pins', waitMs: HIDDEN_MIGRATION_WAIT_MS });
+        }, {
+          reason: 'pins', waitMs: HIDDEN_MIGRATION_WAIT_MS, caller: { via: 'catalog build', source: 'reconcile' },
+          // What the build settled, in words: nobody clicked for this one.
+          note: () => [
+            ...plan.moved.map((m) => `alias "${m.alias}" now names ${m.to} (it named ${m.from} when it was switched off): it stays off, and ${m.from} keeps its own switch`),
+            ...(plan.pinned.length ? [`pinned to what they name now: ${plan.pinned.join(', ')}`] : []),
+          ].join('; ') || 'pins settled against what the provider lists (an alias names its pinned model again, or an entry an earlier build rewrote took the id its model is listed by)',
+        });
       } catch (error) { log('hidden-models:pins-unsaved', error?.message || String(error)); }
       finally { settling = null; }
-      for (const m of plan.moved) log('hidden-models:alias-moved', `${provider}: "${m.alias}" now names ${m.to}; ${m.from} stays hidden, "${m.alias}" is shown`);
+      for (const m of plan.moved) log('hidden-models:alias-moved', `${provider}: "${m.alias}" now names ${m.to}; it stays off (it named ${m.from} when it was switched off)`);
     }
     return { ids: plan.ids, pins: plan.pins, moved: plan.moved, pinned: plan.pinned };
   }
 
-  function update(provider, { hide = [], show = [], pins: hidePins = null } = {}) {
+  // `reason`: who made the edit, for the record of changes: 'user' (the owner's page), or 'assistant' (the owner's
+  // own Assistant, through its tool).
+  function update(provider, { hide = [], show = [], pins: hidePins = null, caller = null, reason = 'user' } = {}) {
     if (!CATALOG_PROVIDERS.includes(provider)) throw hiddenError('PROVIDER_INVALID', `provider must be one of ${CATALOG_PROVIDERS.join(', ')}`);
     if (provider === 'opencode' && !opencodeStore) throw hiddenError('PROVIDER_UNAVAILABLE', 'The OpenCode hidden-model store is not available.', 503);
     const key = (id) => String(id).trim().toLowerCase();
@@ -412,6 +506,11 @@ export function createHiddenModels({ file, opencodeStore = null, now = Date.now,
       return { current, nextList, added: nextList.filter((id) => !before.has(key(id))), removed: current.filter((id) => !after.has(key(id))) };
     };
     if (provider === 'opencode') {
+      // The same difference, made by the OpenCode store on the document on disk, under its own mutex.
+      if (typeof opencodeStore.update === 'function') {
+        const result = opencodeStore.update({ hide: hideIds, show: [...showKeys] }, { caller, reason });
+        return { provider, hidden: result.models, changed: result.changed, added: result.added, removed: result.removed, ...(result.changed ? { version: result.version } : {}) };
+      }
       const { current, nextList, added, removed } = edit(list(provider));
       if (!added.length && !removed.length) return { provider, hidden: current, changed: false, added, removed };
       const result = opencodeStore.set(nextList);
@@ -432,14 +531,37 @@ export function createHiddenModels({ file, opencodeStore = null, now = Date.now,
         if (pin) nextPins[key(id)] = { ...pin, at };
       }
       return { ids: made.nextList, pins: nextPins };
-    });
+    }, { reason, caller });
     const { added, removed } = made;
     if (!result.changed) return { provider, hidden: made.current, changed: false, added, removed };
     return { provider, hidden: result.providers[provider], pins: result.pins[provider], changed: true, added, removed, version: result.version };
   }
 
   function onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); }
-  return { list, all, pins, allPins, update, reconcile, onChange, store: own, path: file };
+  /** Whether each file, where there is one, could be read at the last look. */
+  function readable() {
+    let oc = true;
+    try { oc = typeof opencodeStore?.readable === 'function' ? opencodeStore.readable() : true; } catch { oc = false; }
+    return { assistant: own.readable(), opencode: oc };
+  }
+  /**
+   * The providers whose list is unknown right now (its file cannot be read and no earlier reading or copy of a
+   * last save knows it), each with the reason in a sentence: { [provider]: reason }. Empty while every list is
+   * known; a file that is not there is a known empty list.
+   */
+  function unknown() {
+    const out = {};
+    let ownReason = null;
+    try { ownReason = own.unknownReason(); } catch (error) { ownReason = `the hidden-models list could not be read (${error?.message || error})`; }
+    if (ownReason) for (const p of OWN_PROVIDERS) out[p] = ownReason;
+    if (opencodeStore && typeof opencodeStore.unknownReason === 'function') {
+      let oc = null;
+      try { oc = opencodeStore.unknownReason(); } catch (error) { oc = `the OpenCode model list could not be read (${error?.message || error})`; }
+      if (oc) out.opencode = oc;
+    }
+    return out;
+  }
+  return { list, all, pins, allPins, update, reconcile, readable, unknown, onChange, store: own, path: file };
 }
 
 // ── resolving user-typed ids against the unfiltered catalog ─────────────────
@@ -485,8 +607,8 @@ export function resolveHiddenModelId({ id, provider = null, action = 'hide', row
     let best = null;
     for (const row of arr(rowsByProvider[p])) {
       const s = rowScore({ ...row, provider: p }, want);
-      // A resolved-model match hides the resolved id itself, so every alias of
-      // it (default, opus, …) goes with it, at that context window only.
+      // A resolved-model match ("claude-opus-5-5" typed while only the alias "opus" is listed) names the
+      // model itself: its own id goes on the list, at that context window. The alias keeps its own switch.
       if (s && (!best || s > best.score)) best = { provider: p, id: s === 2 && p === 'claude-code' ? want.toLowerCase() : row.id, score: s };
     }
     if (!best && action === 'show') {
@@ -515,12 +637,37 @@ export function resolveHiddenModelId({ id, provider = null, action = 'hide', row
  *          A missing provider is inferred from the unfiltered catalog. Hiding an
  *          alias ("haiku") records the model it names at that moment (`pins`),
  *          when the catalog's list for the provider is a live one; else the
- *          next live build records it. 503 HIDDEN_BUSY / HIDDEN_LOCK_UNAVAILABLE
- *          and 409 HIDDEN_UNREADABLE: nothing was changed.
- * Owner only (guests get 403). Broadcasts assistant:hidden-models-changed, and
+ *          next live build records it. Every answer lists `outcomes`: per provider
+ *          { provider, ok, changed, added, removed } or { ok: false, code, error }. When a
+ *          provider's save fails (503 HIDDEN_BUSY / HIDDEN_LOCK_UNAVAILABLE, 409
+ *          HIDDEN_UNREADABLE) the answer has that status and code, `ok: false`,
+ *          `partial` (whether another provider's change was saved), and `next` in
+ *          words; what was saved is broadcast and announced as for a full success.
+ * Owner only (guests get 403; `ownerGate(req, res)`, server.js hiddenModelsOwnerGate, is asked before the PATCH
+ * and refuses a worker's call and a request without the page secret: the owner's page switches a model, and
+ * the owner's own Assistant when the gate proved it one and set `req.hiddenModelsAssistant = { sessionId }`).
+ * `body.source` is the page's word for the control that asked, kept in the record of changes only.
+ * A switch the Assistant made is recorded with reason `assistant` and its session (caller.assistant), carries
+ * `by: { kind: 'assistant', sessionId }` in the answer and in the broadcast (every window says it), and is
+ * handed to `onSwitched({ sessionId, applied, changed })` so that session's panel says it too. The Assistant
+ * names each model itself: at most ASSISTANT_SWITCH_MAX ids a request (400 TOO_MANY), and `body.reason` (one
+ * line, kept in the record) says why.
+ * Broadcasts assistant:hidden-models-changed, and
  * opencode:hidden-models-changed when the OpenCode list changed.
  */
-export function createAssistantHiddenModelsRouter({ hiddenModels, catalog = null, opencodeStore = null, isGuestRequest = () => false, broadcastSync = () => {} } = {}) {
+export const ASSISTANT_SWITCH_MAX = 20;
+/** What a save changed, per provider, for the broadcast and the panel's line: [{ provider, off: [ids], on: [ids] }]. */
+function switchedView(changed) {
+  return arr(changed).map((r) => ({ provider: r.provider, off: arr(r.added).map(String), on: arr(r.removed).map(String) })).filter((r) => r.off.length || r.on.length);
+}
+/** "switched off claude-code/opus, codex/gpt-5.5; switched on codex/gpt-6-sol": one line for a log, a panel or a tool answer. */
+export function describeSwitched(switched) {
+  const list = (key) => arr(switched).flatMap((r) => arr(r[key]).map((id) => `${r.provider}/${id}`));
+  const off = list('off');
+  const on = list('on');
+  return [off.length ? `switched off ${off.join(', ')}` : '', on.length ? `switched on ${on.join(', ')}` : ''].filter(Boolean).join('; ');
+}
+export function createAssistantHiddenModelsRouter({ hiddenModels, catalog = null, opencodeStore = null, isGuestRequest = () => false, broadcastSync = () => {}, ownerGate = null, onSwitched = null } = {}) {
   if (!hiddenModels) throw new Error('createAssistantHiddenModelsRouter requires hiddenModels');
   const router = Router();
   router.use((req, res, next) => {
@@ -528,10 +675,12 @@ export function createAssistantHiddenModelsRouter({ hiddenModels, catalog = null
     next();
   });
   router.get('/', (req, res) => {
-    try { res.json({ ok: true, providers: hiddenModels.all(), pins: hiddenModels.allPins?.() || {} }); }
+    try { res.json({ ok: true, providers: hiddenModels.all(), pins: hiddenModels.allPins?.() || {}, readable: hiddenModels.readable?.() || null }); }
     catch (error) { res.status(500).json({ ok: false, error: error.message }); }
   });
   router.patch('/', async (req, res) => {
+    // A model is switched by the owner's page and nobody else (server.js hiddenModelsOwnerGate): it answered already.
+    if (ownerGate && ownerGate(req, res) !== true) return;
     try {
       const body = req.body || {};
       const toList = (value) => (Array.isArray(value) ? value : (typeof value === 'string' && value.trim() ? [value] : []));
@@ -539,6 +688,9 @@ export function createAssistantHiddenModelsRouter({ hiddenModels, catalog = null
       const show = toList(body.show);
       if (!hide.length && !show.length) throw hiddenError('MODELS_REQUIRED', 'Pass hide and/or show: arrays of model ids.');
       if (hide.length + show.length > MAX_HIDDEN_PER_PROVIDER) throw hiddenError('TOO_MANY', `At most ${MAX_HIDDEN_PER_PROVIDER} ids per request.`);
+      // The owner's own Assistant (the gate proved it): a few named models at a time, never a sweep of the list.
+      const assistant = req.hiddenModelsAssistant?.sessionId ? String(req.hiddenModelsAssistant.sessionId) : null;
+      if (assistant && hide.length + show.length > ASSISTANT_SWITCH_MAX) throw hiddenError('TOO_MANY', `The Assistant switches at most ${ASSISTANT_SWITCH_MAX} models in one call. Name the ones the user asked for.`);
       const provider = body.provider ? String(body.provider).trim().toLowerCase() : null;
       if (provider && !CATALOG_PROVIDERS.includes(provider)) throw hiddenError('PROVIDER_INVALID', `provider must be one of ${CATALOG_PROVIDERS.join(', ')}`);
       // The rows and how each list was obtained, from one catalog build: what an alias names is
@@ -575,23 +727,65 @@ export function createAssistantHiddenModelsRouter({ hiddenModels, catalog = null
       for (const id of hide) add('hide', id);
       for (const id of show) add('show', id);
       const results = [];
-      for (const [p, change] of plan) results.push(hiddenModels.update(p, change));
+      const caller = describeHiddenModelsCaller(req, { via: 'PATCH /api/assistant/hidden-models' });
+      // Who it was is the gate's finding, never the request's own word: an Assistant's switch says so, with its
+      // session and the one-line reason it gave.
+      const channel = req.hiddenModelsAssistant?.channel;
+      const by = assistant ? { ...(channel ? { channel } : {}), kind: 'assistant', sessionId: assistant } : null;
+      if (assistant) {
+        caller.source = 'assistant';
+        caller.assistant = assistant;
+        if (channel) caller.channel = channel;
+        const why = text(body.reason, 200);
+        if (why) caller.reason = why;
+      }
+      // Each provider's list is its own file (two stores): a request that names models of two providers is two
+      // saves, and the second can fail after the first was saved. So each one's outcome is kept, what was saved
+      // is announced as saved, and the answer says what was not.
+      const outcomes = [];
+      let failure = null;
+      for (const [p, change] of plan) {
+        try {
+          const result = hiddenModels.update(p, { ...change, caller, reason: assistant ? 'assistant' : 'user' });
+          results.push(result);
+          outcomes.push({ provider: p, ok: true, changed: !!result.changed, added: arr(result.added), removed: arr(result.removed) });
+        } catch (error) {
+          failure ||= error;
+          outcomes.push({ provider: p, ok: false, changed: false, code: error?.code || null, error: error?.message || String(error), retryable: error?.retryable === true || undefined, hide: change.hide, show: change.show });
+        }
+      }
       const changed = results.filter((r) => r.changed);
       const providers = hiddenModels.all();
       const pins = hiddenModels.allPins?.() || {};
       if (changed.length) {
-        broadcastSync({ type: ASSISTANT_HIDDEN_SYNC_TYPE, providers, pins, changed: changed.map((r) => r.provider) });
+        broadcastSync({ type: ASSISTANT_HIDDEN_SYNC_TYPE, providers, pins, changed: changed.map((r) => r.provider), ...(by ? { by, switched: switchedView(changed) } : {}) });
         const oc = changed.find((r) => r.provider === 'opencode');
         if (oc) {
           let version = oc.version;
-          try { version = opencodeStore?.read?.().version ?? version; } catch {}
-          broadcastSync({ type: OPENCODE_SYNC_TYPE, models: providers.opencode, version });
+          let generation;
+          try { version = opencodeStore?.read?.().version ?? version; generation = opencodeStore?.generation?.(); } catch {}
+          broadcastSync({ type: OPENCODE_SYNC_TYPE, models: providers.opencode, version, ...(generation !== undefined ? { generation } : {}) });
         }
       }
-      res.json({
-        ok: true, providers, pins, changed: changed.length > 0, applied,
+      // The session's own panel says what its Assistant switched (server.js: a line in the conversation).
+      if (by && changed.length && typeof onSwitched === 'function') {
+        try { onSwitched({ sessionId: assistant, channel, switched: switchedView(changed), reason: caller.reason || null }); } catch { /* the record and the broadcast say it */ }
+      }
+      const answer = {
+        providers, pins, changed: changed.length > 0, applied, outcomes,
         added: Object.fromEntries(changed.map((r) => [r.provider, r.added])),
         removed: Object.fromEntries(changed.map((r) => [r.provider, r.removed])),
+        ...(by ? { by } : {}),
+      };
+      if (!failure) return res.json({ ok: true, ...answer });
+      // Some or none of it was saved: the error of the first provider that failed, with what happened to each.
+      const saved = describeSwitched(switchedView(changed));
+      const notSaved = outcomes.filter((o) => !o.ok).map((o) => `${o.provider} (${o.code || 'error'}: ${o.error})`).join('; ');
+      return res.status(failure.status || 500).json({
+        ok: false, partial: changed.length > 0, error: failure.message, code: failure.code || null, retryable: failure.retryable === true || undefined, ...answer,
+        next: changed.length
+          ? `Saved: ${saved}. Not saved: ${notSaved}. Tell the user exactly which were switched and which were not; the ones not saved can be asked for again once the cause is fixed.`
+          : `Nothing was saved: ${notSaved}.`,
       });
     } catch (error) {
       res.status(error.status || 500).json({ ok: false, error: error.message, code: error.code || null, suggestions: error.suggestions || undefined });

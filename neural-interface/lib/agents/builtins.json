@@ -119,6 +119,10 @@
   },
   {
     "id": "computer-operator",
+    "windows": {
+      "description": "Operate Windows desktop apps through screenshots, the accessibility tree, and clicks; use for tasks in native Windows apps with no API or browser surface (needs a vision model and the computer grant).",
+      "scopeInstructions": "In: native Windows apps (File Explorer, Notepad, Office, creative and utility apps) via screenshots, the accessibility tree, and mouse/keyboard; opening, focusing, and reading app windows.\nOut: web browsers and web apps (blocked — use the browser tools instead), blocked apps (credential prompts, password managers, terminals, SynaBun itself), Windows Settings, administrator windows and the secure desktop, and anything requiring a password."
+    },
     "name": "Computer Operator",
     "description": "Operate macOS desktop apps through screenshots, the accessibility tree, and clicks; use for tasks in native Mac apps with no API or browser surface (needs a vision model and the computer grant).",
     "taskClasses": [

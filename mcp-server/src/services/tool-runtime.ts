@@ -39,7 +39,7 @@ const REGISTRY_PATH = join(config.dataHome, 'data', 'mcp-registry.json');
 export const ROLE_GATED_GROUPS: Readonly<Record<string, CallerRole>> = Object.freeze(Object.fromEntries(
   TOOL_GROUPS.filter((group) => group.gate === 'role:assistant').map((group) => [group.id, 'assistant' as const]),
 ));
-/** Groups a capability the caller proves unlocks: `computer` needs a desktop grant (and macOS). */
+/** Groups a capability the caller proves unlocks: `computer` needs a desktop grant (minted on macOS and Windows). */
 export const CAPABILITY_GATED_GROUPS: Readonly<Record<string, CallerCapability>> = Object.freeze(Object.fromEntries(
   TOOL_GROUPS.filter((group) => group.gate === 'grant:computer').map((group) => [group.id, 'computer' as const]),
 ));

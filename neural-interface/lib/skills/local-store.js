@@ -1,11 +1,15 @@
 // Small bounded, atomic records inside the Skills Service's private data directory.
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalInside, readConfinedFile, replaceFileAtomic } from '../confined-fs.js';
 
 export function localRecord(dir, name, initial, maxBytes = 16 * 1024 * 1024) {
   const path = join(dir, `${name}.json`);
   return {
+    /** Which file the record is now (its identity, size and modification time), or null: a reader that kept what it read asks this instead of reading again. */
+    stamp() {
+      try { const st = statSync(path); return `${st.ino}:${st.size}:${st.mtimeMs}`; } catch { return null; }
+    },
     read() {
       try { return JSON.parse(readConfinedFile(dir, path, { encoding: 'utf-8', maxBytes })); }
       catch (e) { if (e.code === 'ENOENT' || e.status === 404) return structuredClone(initial); throw e; }

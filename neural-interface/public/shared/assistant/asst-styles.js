@@ -1332,6 +1332,10 @@ export function injectAssistantStyles() {
     .asst-control-suggestion { display: flex; align-items: center; gap: 8px; color: var(--asst-text-2); font-size: 12.5px; cursor: pointer; }
     .asst-control-suggestion input { margin: 0; accent-color: var(--asst-text); }
     .asst-control-message { color: var(--asst-text); }
+    /* A saved-route change proposal: the card's own rows, with room for the note under them. */
+    .asst-control[data-kind="route_change"] .asst-control-kv { margin-top: 6px; }
+    .asst-control[data-kind="route_change"] .asst-control-kv-row[data-row="proposed"] .asst-control-kv-val { color: var(--asst-text); }
+    .asst-control[data-kind="route_change"] .asst-control-desc { margin: 6px 0 0; }
     .asst-control-q { display: flex; flex-direction: column; gap: 6px; }
     .asst-control-q + .asst-control-q { padding-top: 10px; border-top: 1px solid var(--asst-line); }
     .asst-control-q-header { color: var(--asst-text-3); font-size: 11.5px; font-weight: 500; }

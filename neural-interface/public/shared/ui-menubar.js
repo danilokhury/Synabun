@@ -12,8 +12,8 @@ import { openHelp } from './ui-help.js';
 import { armPwaInstallHandoff, initPwaInstall, installGuideUrl, isStandalone, requestPwaInstall } from './pwa-install.js';
 import { registerAction } from './ui-keybinds.js';
 import { isGuest, hasPermission } from './ui-sync.js';
-import { forceCheckToolUpdates, showUpdateToast, TOOL_LABELS } from './ui-tool-updates.js';
-import { forceCheckSynabunUpdate, openSynabunUpdateModal, synabunUpdateSourceLabel } from './ui-update.js';
+import { showUpdateToast, TOOL_LABELS } from './ui-tool-updates.js';
+import { checkAllUpdates, openSynabunUpdateModal, synabunUpdateSourceLabel } from './ui-update.js';
 import { requestServerRestart } from './ui-loading.js';
 import { desktopBridge, isDesktopApp } from './desktop-bridge.js';
 import { t } from './i18n.js';
@@ -598,10 +598,7 @@ function wireTerminalMenu() {
     'menu-terminal-antigravity': () => emit('terminal:open', { profile: 'antigravity' }),
     'menu-terminal-opencode': () => emit('terminal:open', { profile: 'opencode' }),
     'menu-check-cli-updates': async () => {
-      const [tools, syn] = await Promise.all([
-        forceCheckToolUpdates(),
-        forceCheckSynabunUpdate(),
-      ]);
+      const [tools, syn] = await checkAllUpdates();
 
       const updates = [];
       for (const [key, info] of Object.entries(tools?.tools || {})) {

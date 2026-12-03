@@ -36,11 +36,13 @@ import { agentPinOf, agentRefOf, routedAgent } from './agents/resolve.js';
 import { planRouteSplit, splitChanged } from './agents/split.js';
 import { normalizeAgentDensity } from './agents/density.js';
 import { randomBytes } from 'node:crypto';
-import { CATALOG_PROVIDERS, TIERS, defaultIsHidden, defaultModelRow, findModel, hiddenModelId, priceText, providerAllHidden, providerEmpty, rowIsHidden, rowMakes } from './assistant-catalog.js';
+import { CATALOG_PROVIDERS, TIERS, defaultIsHidden, defaultModelRow, findModel, hiddenListUnknown, hiddenListUnknownError, hiddenModelId, priceText, providerAllHidden, providerEmpty, rowIsHidden, rowMakes } from './assistant-catalog.js';
 import { effectiveRouting, normalizeRouteMode } from './assistant-config.js';
+import { machineWord } from './desktop/machine-word.js';
 import { EFFORT_OFF, normalizeEffort } from './effort-levels.js';
 import { hasRouteAccounts, routeAccountText } from './assistant-route-accounts.js';
 import { chooseUsageAccount } from './account-usage.js';
+import { routeChangeAdvice } from './assistant-route-proposals.js';
 import { PROVIDER_LABELS, coversWork, dryProviders, isFreePrice, isUnpricedProvider, listPriceOf, rowOf } from './assistant-budget-split.js';
 
 export const TASK_CLASS_META = Object.freeze({
@@ -51,7 +53,12 @@ export const TASK_CLASS_META = Object.freeze({
   review: { label: 'Review', description: 'A second model reviews code, a plan or a result', defaultKind: 'dispatch' },
   research: { label: 'Research', description: 'Web or codebase research and summaries', defaultKind: 'direct' },
   browser: { label: 'Browser', description: 'Web tasks in the SynaBun browser', defaultKind: 'direct' },
-  computer: { label: 'Computer use', description: 'Operate desktop apps on this Mac (needs a model that can see)', defaultKind: 'direct' },
+  computer: {
+    label: 'Computer use',
+    // The server sets the host word after modules can already have been imported.
+    get description() { return `Operate desktop apps on this ${machineWord()} (needs a model that can see)`; },
+    defaultKind: 'direct',
+  },
   automation: { label: 'Automation', description: 'Loops, schedules and recurring work', defaultKind: 'direct' },
   // Always one worker on a model that can see, with SynaBun's design rules (`playbook`, assistant-playbooks.js);
   // its screenshots and images are collected like generated ones (`collects`), but it must make none.
@@ -128,6 +135,8 @@ function sameTarget(a, b) {
  */
 function isDisabled(catalog, target) {
   if (!target?.provider) return false;
+  // The provider's list of switched-off models cannot be read: none of its models is offered (hiddenListUnknown).
+  if (hiddenListUnknown(catalog, target.provider)) return true;
   // A named model is unusable when hidden, or when its provider answered with nothing connected
   // (an unavailable catalog is not an empty one: that stays lenient).
   if (target.model) return !!hiddenModelId(catalog, target.provider, target.model) || providerEmpty(catalog, target.provider);
@@ -322,6 +331,19 @@ function preferenceTarget(pref, brain, catalog = null, { dispatchOnly = false, n
   if (hasRouteAccounts(pref.provider) && pref.accountId) target.accountId = pref.accountId;
   // A remembered route onto a model the user since disabled is not applied.
   return catalog && isDisabled(catalog, target) ? null : target;
+}
+
+/** The saved row a remembered route was applied from: { kind, provider, model, effort, accountId }, or null. */
+export function savedRouteSnapshot(pref) {
+  if (!pref?.provider) return null;
+  return { kind: pref.kind || null, provider: pref.provider, model: pref.model || null, effort: pref.effort || null, accountId: pref.accountId || null };
+}
+/** The same saved row: kind, provider, model (any case), effort and account all equal. */
+export function sameSavedRoute(a, b) {
+  if (!a || !b) return false;
+  const text = (value) => (value === undefined || value === null ? '' : String(value));
+  return text(a.kind) === text(b.kind) && text(a.provider) === text(b.provider) && text(a.model).toLowerCase() === text(b.model).toLowerCase()
+    && text(a.effort) === text(b.effort) && text(a.accountId) === text(b.accountId);
 }
 
 /** "here on <model>" / "<provider>/<model|default>", with " (<effort>)". */
@@ -732,7 +754,12 @@ function optionFor(id, rawTarget, badge, { catalog, brain, brainInfo, needsVisio
     reason: reason || null, warning: null, disabled: false, disabledReason: null,
   };
   if (needsOutput) option.outputs = d.outputs || null;
-  if (isDisabled(catalog, target)) { option.disabled = true; option.disabledReason = providerEmpty(catalog, target.provider) ? 'No model of this provider is connected.' : MODEL_DISABLED_TEXT; }
+  if (isDisabled(catalog, target)) {
+    option.disabled = true;
+    option.disabledReason = hiddenListUnknown(catalog, target.provider)
+      ? hiddenListUnknownError(target.provider, hiddenListUnknown(catalog, target.provider)).message
+      : providerEmpty(catalog, target.provider) ? 'No model of this provider is connected.' : MODEL_DISABLED_TEXT;
+  }
   else if (needsOutput && !targetMakes(catalog, target, needsOutput)) { option.disabled = true; option.disabledReason = cannotMakeText(needsOutput); }
   else if (fit !== 'ok') { option.disabled = true; option.disabledReason = fitText(fit); }
   else if (needsVision && d.vision === false) { option.disabled = true; option.disabledReason = 'This model cannot see images, and this task needs to.'; }
@@ -978,6 +1005,10 @@ export function targetFromAnswer({ card, response = {}, catalog = null, brain = 
   // Check the chosen target again instead of trusting the option's old state.
   const ensureAvailable = (target) => {
     if (card.needsHost && !runsHere(target, brain)) throw hostRouteError();
+    if (target.provider && hiddenListUnknown(catalog, target.provider)) {
+      const refusal = hiddenListUnknownError(target.provider, hiddenListUnknown(catalog, target.provider));
+      throw routeError(refusal.code, refusal.message, refusal.status, { retryable: true });
+    }
     const own = onBrain(target);
     if (target.model && (own ? isDisabled(catalog, target) : findModel(catalog, target.provider, target.model) === null)) {
       if (isDisabled(catalog, target)) throw routeError('MODEL_DISABLED', `${target.model} is disabled in the Assistant's Models list. Pick an enabled model.`);
@@ -1269,6 +1300,38 @@ export function createAssistantRouter({
     if (check && accountError) throw routeError(accountError.code, message, 409, { accountId, target: enriched });
     return enriched;
   }
+  /**
+   * A route onto a provider whose accounts are all out of usage (accountTarget fell back within the provider and
+   * chose the soonest reset): what the brain can do instead. `remembered`: the target is the user's saved route for
+   * the class, so a saved-route change is what to propose (assistant-route-proposals.js). null when the accounts are fine.
+   */
+  function limitAdvice(target, taskClass, { remembered = false, cat = null } = {}) {
+    try {
+      let workers = {};
+      try { workers = configStore?.workers?.() || {}; } catch { workers = {}; }
+      return routeChangeAdvice({
+        target, taskClass, saved: remembered === true, catalog: cat, taskClasses: TASK_CLASS_META, accounts: liveAccounts(cat),
+        workerDefaults: { 'claude-code': workers.claudeAccount || 'default', codex: workers.codexAccount || 'default' },
+      });
+    } catch (error) { log('router:limit-advice-error', error?.message || String(error)); return null; }
+  }
+  /**
+   * Is the saved route of `route`'s task class no longer the one `route` was applied from? Any change of the saved
+   * row counts: kind, provider, model, effort or account (an approved route change that only moved the account is
+   * another route), and no saved row at all. A record keeps the row it was made from (`savedRoute`); one made before
+   * that is compared with what it applied.
+   */
+  function savedRouteMoved(route) {
+    const pref = routing().preferences?.[route?.taskClass] || null;
+    if (!pref?.provider) return true;
+    if (route?.savedRoute) return !sameSavedRoute(route.savedRoute, savedRouteSnapshot(pref));
+    const target = route?.target || {};
+    if (pref.provider !== target.provider) return true;
+    // A saved route with no model is the provider's default, whatever row that is today.
+    if (pref.model && String(pref.model).toLowerCase() !== String(target.model || '').toLowerCase()) return true;
+    if (pref.effort && String(pref.effort) !== String(target.effort || '')) return true;
+    return !!(hasRouteAccounts(pref.provider) && pref.accountId && pref.accountId !== 'auto' && pref.accountId !== target.accountId);
+  }
   function accountCorrections(target, base = []) { return target.accountCorrection && !base.some(c => c.reason === target.accountCorrection.reason && c.from === target.accountCorrection.from && c.to === target.accountCorrection.to && c.message === target.accountCorrection.message) ? [...base, target.accountCorrection] : base; }
   function checkedTarget(target, brain, cat, route = null, fallback = null, exact = false) {
     try { return accountTarget(target, brain, cat, { fallback, select: !exact || !target.accountId || target.accountId === 'auto' || target.accountChoice === 'auto' }); }
@@ -1541,14 +1604,19 @@ export function createAssistantRouter({
         ? `Call agent_team action "plan" with task_class="${record.taskClass}" and these ${plannedSplit.workers} slice titles (${["research", "review"].includes(record.taskClass) ? "read-only: owned_paths []" : "disjoint owned_paths"}), then action "start" with route_id="${routeId}". One approval covers every slice; never route a slice. Wait on its workflow_id, then ${["research", "review"].includes(record.taskClass) ? "synthesize the results; worktrees are cleaned up automatically, no integration or landing" : "verify the integration result"}.`
         : `Call agent_dispatch with route_id="${routeId}" for one worker. Explain: ${plannedSplit.reason}`
       : null;
+    // The approved route's provider has no account with usage left: what to do instead of running into the limit
+    // (a saved route: propose a route change; the brain's own pick: route again elsewhere).
+    const advice = status === 'approved' && target ? limitAdvice(target, record?.taskClass || null, { remembered: remembered || record?.remembered === true, cat }) : null;
+    const usual = `${waitLead}${lead}${status === 'approved' ? kindLead : ''}${splitNext || nextText(record?.reasonCode === 'moved_on' ? 'moved_on' : status, described, { routeId, label: status === 'declined' ? record?.reasonCode : described?.label })}`;
     return reportSupersededRuns(record, {
       ...agentFields(record),
+      ...(advice ? { routeChange: advice } : {}),
       ok: true, status, routeId, mode, source: source || record?.decidedBy || (status === 'expired' ? 'timeout' : status === 'cancelled' ? 'system' : null), reasonCode: record?.reasonCode || (status === 'expired' ? 'expired' : status === 'cancelled' ? 'cancelled' : null), target: described, remembered, continuation,
       taskClass: record?.taskClass || null, sessionId: sessionId || record?.sessionId || null, taskId: record?.taskId || null, taskKey: record?.taskKey || '',
       agentDensity: plannedSplit?.density || normalizeAgentDensity(getSession(sessionId || record?.sessionId)?.agentDensity), expectedWorkers: plannedSplit?.workers || 1, plannedSplit, workflowId: record?.workflowId || null,
       corrections: record?.agentCorrection ? [...corrections, record.agentCorrection] : corrections, runIds, expiresAt: card?.expiresAt ? new Date(card.expiresAt).toISOString() : null,
       ...(shares ? { budget: shares } : {}),
-      next: `${waitLead}${lead}${status === 'approved' ? kindLead : ''}${splitNext || nextText(record?.reasonCode === 'moved_on' ? 'moved_on' : status, described, { routeId, label: status === 'declined' ? record?.reasonCode : described?.label })}`,
+      next: !advice ? usual : advice.instead ? advice.text : `${advice.text} ${usual}`,
     });
   }
 
@@ -1775,9 +1843,16 @@ export function createAssistantRouter({
     const key = routeTaskIdentity(request);
     if (!key) return null;
     const card = [...cards.values()].find(c => routeTaskIdentity(c) === key);
-    const prior = card || [...decided.values()].find(c => !c.supersededByHost && !c.supersededBySplit && routeTaskIdentity(c) === key);
+    const prior = card || [...decided.values()].find(c => !c.supersededByHost && !c.supersededBySplit && !c.supersededBySavedRoute && routeTaskIdentity(c) === key);
     if (!prior) return null;
     assertCurrentTask(sessionId, request.taskId);
+    // The route was the user's saved route for the class, and that row is another one now (the user changed it in
+    // Model routes, or approved a route change the Assistant proposed because this one was out of usage): the task is
+    // routed afresh on what is saved now, instead of answering with a route that no longer is the saved one.
+    if (!card && prior.status === 'approved' && prior.decidedBy === 'remembered' && savedRouteMoved(prior)) {
+      Object.assign(prior, { supersededBySavedRoute: true, status: 'expired' });
+      return null;
+    }
     if (request.needsHost && prior.status === 'approved' && prior.target?.kind === 'direct') {
       prior.needsHost = true;
     }
@@ -1876,6 +1951,8 @@ export function createAssistantRouter({
         ...workerRole(request, target),
         target, decidedBy, remembered: evaluation.source === 'remembered', corrections: [...accountCorrections(target, evaluation.corrections), ...(waits ? [waits] : [])], mode,
         reason: request.proposals[0]?.reason || null, runIds: [], expiresAt: now() + DECIDED_TTL_MS,
+        // The saved row it was applied from (savedRouteMoved): the routing the evaluation read.
+        ...(evaluation.source === 'remembered' ? { savedRoute: savedRouteSnapshot(r.preferences?.[request.taskClass]) } : {}),
       };
       decided.set(routeId, route);
       noteBudgetTask(sessionId, request, target);
@@ -2164,6 +2241,7 @@ export function createAssistantRouter({
         routeId: `route-${randomId()}`, status: 'auto', decidedBy: evaluation.source === 'remembered' ? 'remembered' : evaluation.source === 'budget' ? 'budget' : 'brain', mode,
         taskClass: request.taskClass, confidence: request.confidence, target: t, corrections: accountCorrections(t, evaluation.corrections),
         remembered: evaluation.source === 'remembered',
+        ...(evaluation.source === 'remembered' ? { savedRoute: savedRouteSnapshot(r.preferences?.[request.taskClass]) } : {}),
       };
       Object.assign(route, taskIdentity(sessionId, session, spec), { summary: request.summary, expiresAt: now() + DECIDED_TTL_MS });
       const claim = route.taskId && remote ? claimRemote(route) : null;
@@ -2192,7 +2270,13 @@ export function createAssistantRouter({
       taskClass: route.taskClass || null, taskClassLabel: TASK_CLASS_META[route.taskClass]?.label || null, confidence: route.confidence ?? null,
       target: route.target ? describeTarget(route.target, { catalog: cat, brain, brainInfo }) : null,
       corrections: route.corrections || [], remembered: !!route.remembered, decidedAt: new Date(now()).toISOString(),
+      // A dispatch onto a provider whose accounts are all out of usage: its answer says what can be proposed instead.
+      ...routeChangeMeta(route, cat),
     };
+  }
+  function routeChangeMeta(route, cat) {
+    const advice = route?.target ? limitAdvice(route.target, route.taskClass || null, { remembered: route.remembered === true, cat }) : null;
+    return advice ? { routeChange: advice } : {};
   }
   function pendingMeta(card) {
     return {

@@ -38,6 +38,7 @@ import { importFile } from './sx-import.js';
 import { renderWorkspace, closeWorkspaceMenus, workspaceShortcut, disposeWorkspace, disposeStudio, refreshWorkspaceChrome } from './sx-workspace-view.js';
 import { refreshPublishBusy } from './sx-publish-view.js';
 import { leaveTestTab } from './sx-test-view.js';
+import { refreshStore } from './sx-store.js';
 import { renderOperationsPlace, leaveOperationsPlace } from './sx-operations-view.js';
 import { onInstallBusy } from './sx-install-flow.js';
 
@@ -378,7 +379,7 @@ function trapTab(e, inside) {
 }
 
 function onKeydown(e) {
-  if (!S.panel || e.defaultPrevented || dialogOpen()) return;
+  if (!S.panel || e.defaultPrevented || dialogOpen() || S.panel.querySelector('.sx-store dialog[open]')) return;
   const inside = S.panel.contains(e.target) || S.panel.contains(document.activeElement);
   if (trapTab(e, inside)) return;
   if (!inside) return;
@@ -630,6 +631,9 @@ export function onSkillsChanged(event = {}) {
       if (S.place === 'workspace' && S.ws) {
         setHTML(S.panel.querySelector('#sx-rail'), railHTML());
         S.ws.onExternalChange?.(event);
+      } else if (S.place === 'discover') {
+        setHTML(S.panel.querySelector('#sx-rail'), railHTML());
+        refreshStore();
       } else render({ keepFocus: true });
     } catch { /* what was read stays */ }
   }, 300);

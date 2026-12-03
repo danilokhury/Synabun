@@ -2179,6 +2179,36 @@ export async function assistantCatalog(opts: { provider?: string; search?: strin
   return request('GET', `/api/assistant/catalog${queryString({ view: 'brain', provider: opts.provider, q: opts.search })}`, undefined, LONG_TIMEOUT);
 }
 
+// agent_models: the Models list as the user's manager shows it (every row, on or off), a switch the user asked the
+// Assistant for (PATCH /api/assistant/hidden-models: the server takes it from the Assistant's own brain only, by its
+// launch credential, and records it as the Assistant's), and a saved-route change proposal (a card only the user
+// approves: lib/assistant-route-proposals.js).
+export async function assistantModelsList(provider?: string): Promise<NiResponse> {
+  return request('GET', `/api/assistant/catalog${queryString({ view: 'manage', provider })}`, undefined, LONG_TIMEOUT);
+}
+
+export async function assistantModelsSwitch(body: { provider?: string; show?: string[]; hide?: string[]; reason?: string }): Promise<NiResponse> {
+  const clean: Record<string, unknown> = { source: 'assistant' };
+  if (body.provider) clean.provider = body.provider;
+  if (body.show?.length) clean.show = body.show;
+  if (body.hide?.length) clean.hide = body.hide;
+  if (body.reason) clean.reason = body.reason;
+  return request('PATCH', '/api/assistant/hidden-models', clean, LONG_TIMEOUT);
+}
+
+export async function assistantProposeRouteChange(body: {
+  assistantSessionId: string;
+  task_class: string;
+  provider: string;
+  model: string;
+  effort?: string;
+  account_id?: string;
+  kind?: 'direct' | 'dispatch';
+  reason: string;
+}): Promise<NiResponse> {
+  return request('POST', '/api/assistant/route-changes', body as unknown as Record<string, unknown>, LONG_TIMEOUT);
+}
+
 // agent_route may show the user a route card and wait for the answer; the
 // server caps its own wait below this deadline (X-Synabun-Deadline).
 const ASSISTANT_ROUTE_TIMEOUT = 115_000;

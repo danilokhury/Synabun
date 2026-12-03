@@ -26,6 +26,15 @@
 // tree (by `id` when it has one, else by identity) and fails REF_EXPIRED when it
 // is gone, so axPatch / a replaced tree reach verify the way a changed app does.
 // options.features overrides ready.features (e.g. {axVerify:false} for an old helper).
+//
+// options.platform 'win32' answers the way helper/win/SynabunDesktop.cs does
+// where the two platforms differ: key combos read with the Windows modifier
+// names (cmd is ctrl, win is the Windows key), ready.features.axVerify false,
+// session_state carries secureDesktop / remote, permissions carry interactive /
+// elevated / integrity, a window marked `elevated: true` yields a probe the
+// guard refuses (protocol.js matchGuard), and while `secureDesktop` is set
+// (options or __fake_set) every input, AX and capture command is refused with
+// PROTECTED_WINDOW (details.secureDesktop).
 
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -99,6 +108,12 @@ const MOD_ALIASES = {
   cmd: 'cmd', command: 'cmd', super: 'cmd', shift: 'shift', alt: 'alt', option: 'alt', opt: 'alt',
   ctrl: 'ctrl', control: 'ctrl', fn: 'fn', function: 'fn',
 };
+// The Windows helper's names (guards.js comboModifiers): cmd is ctrl, win is the Windows key, there is no fn.
+const MOD_ALIASES_WIN32 = {
+  cmd: 'ctrl', command: 'ctrl', ctrl: 'ctrl', control: 'ctrl', win: 'win', windows: 'win', super: 'win', meta: 'win',
+  shift: 'shift', alt: 'alt', option: 'alt', opt: 'alt',
+};
+const modAliases = (platform) => (platform === 'win32' ? MOD_ALIASES_WIN32 : MOD_ALIASES);
 const NAMED_KEYS = new Set([
   'return', 'enter', 'kp_enter', 'tab', 'escape', 'esc', 'backspace', 'delete', 'forwarddelete', 'up', 'down', 'left',
   'right', 'home', 'end', 'page_up', 'pageup', 'prior', 'page_down', 'pagedown', 'next', 'help', 'insert',
@@ -200,7 +215,8 @@ const sameId = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toL
 const inside = (r, x, y) => !!r && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
 
 /** The same light parse the helper applies: known names only, uppercase letters imply shift. */
-export function parseComboLite(raw) {
+export function parseComboLite(raw, platform = 'darwin') {
+  const aliases = modAliases(platform);
   const s = String(raw ?? '').trim();
   if (!s) throw helperError(ERROR_CODES.BAD_ARGS, 'empty key combo');
   let tokens;
@@ -213,7 +229,7 @@ export function parseComboLite(raw) {
   let key = null;
   let isChar = false;
   tokens.forEach((t, i) => {
-    const m = MOD_ALIASES[t.toLowerCase()];
+    const m = aliases[t.toLowerCase()];
     if (m) {
       if (!mods.includes(m)) mods.push(m);
       return;
@@ -230,8 +246,9 @@ export function parseComboLite(raw) {
     isChar = true;
     if ((ch !== ch.toLowerCase() || SHIFTED_CHARS.has(ch)) && !mods.includes('shift')) mods.push('shift');
   });
-  const needsSecureCheck = key != null
-    && ((isChar && mods.every((m) => m === 'shift' || m === 'alt')) || (key === 'v' && mods.includes('cmd')));
+  // A paste: cmd+v on macOS; ctrl+v or shift+insert on Windows.
+  const paste = platform === 'win32' ? (key === 'v' && mods.includes('ctrl')) || (key === 'insert' && mods.includes('shift')) : key === 'v' && mods.includes('cmd');
+  const needsSecureCheck = key != null && ((isChar && mods.every((m) => m === 'shift' || m === 'alt')) || paste);
   return { mods, key, isChar, needsSecureCheck };
 }
 
@@ -264,6 +281,8 @@ export function createFakeHelperCore(options = {}) {
     locked: !!opts.locked,
     onConsole: opts.onConsole !== false,
     secureInput: !!opts.secureInput,
+    secureDesktop: !!opts.secureDesktop,
+    remote: !!opts.remote,
     secureFocus: !!opts.secureFocus,
     focusUnreadable: !!opts.focusUnreadable,
     focus: clone(opts.focus) || null,
@@ -294,6 +313,7 @@ export function createFakeHelperCore(options = {}) {
   let closed = false;
   let lastUserInputAt = 0;
   const userInputIntervalMs = isNum(opts.userInputIntervalMs) ? opts.userInputIntervalMs : 250;
+  const win = opts.platform === 'win32';
 
   // ── events / lifetime ──
   function emit(ev) {
@@ -322,7 +342,8 @@ export function createFakeHelperCore(options = {}) {
       pid,
       arch: process.arch,
       os: 'fake',
-      features: { sck: true, captureInRect: true, monitor: 'fake', axVerify: true, guardPrefixes: true, axEnrich: true, ...(opts.features || {}) },
+      ...(win ? { platform: 'win32' } : {}),
+      features: { sck: true, captureInRect: true, monitor: 'fake', axVerify: !win, guardPrefixes: true, axEnrich: true, ...(opts.features || {}) },
     };
   }
 
@@ -438,6 +459,8 @@ export function createFakeHelperCore(options = {}) {
       secure,
       enabled: el ? el.enabled ?? true : null,
       frame: clone(el?.frame ?? w?.bounds ?? null),
+      // Windows: the window's process runs at a higher integrity level than the helper.
+      ...(w?.elevated ? { elevated: true } : {}),
     };
   }
 
@@ -488,12 +511,20 @@ export function createFakeHelperCore(options = {}) {
         { locked: state.locked, onConsole: state.onConsole });
     }
   }
+  /** Windows: User Account Control or Ctrl+Alt+Del has the screen (after the lock check: a locked screen says locked). */
+  function requireDesktop() {
+    if (state.secureDesktop) {
+      throw helperError(ERROR_CODES.PROTECTED_WINDOW, 'a Windows security prompt (the secure desktop) has the screen', { secureDesktop: true });
+    }
+  }
   function preInput() {
     requireTrusted();
     requireNotLatched();
     requireUnlocked();
+    requireDesktop();
   }
   function requireCapture() {
+    requireDesktop();
     if (!state.permissions.screenRecording) {
       throw helperError(ERROR_CODES.NO_SCREEN_RECORDING, 'Screen Recording permission is required', { responsibleApp: clone(state.responsibleApp) });
     }
@@ -535,7 +566,7 @@ export function createFakeHelperCore(options = {}) {
   function parseModifiers(list) {
     const out = [];
     for (const m of list || []) {
-      const mod = MOD_ALIASES[String(m).toLowerCase()];
+      const mod = modAliases(opts.platform)[String(m).toLowerCase()];
       if (!mod) throw helperError(ERROR_CODES.BAD_ARGS, `unknown modifier ${m}`);
       if (!out.includes(mod)) out.push(mod);
     }
@@ -730,7 +761,10 @@ export function createFakeHelperCore(options = {}) {
         return clone(state.displays);
 
       case 'session_state':
-        return { locked: state.locked, onConsole: state.onConsole, secureInput: state.secureInput, frontmost: frontmost() };
+        return {
+          locked: state.locked, onConsole: state.onConsole, secureInput: state.secureInput, frontmost: frontmost(),
+          ...(win ? { secureDesktop: state.secureDesktop, remote: state.remote } : {}),
+        };
 
       case 'configure': {
         if (args.guard != null) validateGuardSpec(args.guard);
@@ -862,7 +896,7 @@ export function createFakeHelperCore(options = {}) {
       case 'key':
       case 'hold_key': {
         preInput();
-        const combo = parseComboLite(args.combo);
+        const combo = parseComboLite(args.combo, opts.platform);
         const target = keyboardGuard(combo.needsSecureCheck, cmd);
         const holdMs = cmd === 'hold_key' ? clamp(isNum(args.durationMs) ? args.durationMs : 500, 0, 30000) : 0;
         if ((await wait(delayFor(cmd) + holdMs, myGen)) === 'abort') throw helperError(ERROR_CODES.ABORTED, 'the action was aborted');
@@ -932,7 +966,10 @@ export function createFakeHelperCore(options = {}) {
         else if (args.bundleId) app = state.apps.find((a) => sameId(a.bundleId, args.bundleId)) || null;
         else if (win) app = appByPid(win.pid);
         if (!app) throw helperError(ERROR_CODES.APP_NOT_FOUND, 'no running application matches', clone(args));
-        checkGuard({ pid: app.pid, bundleId: app.bundleId ?? null, app: app.name ?? null, windowId: win?.windowId ?? null, windowTitle: win?.title ?? null }, 'focus_app');
+        // Windows: an app is out of reach when the window asked for, or every window it has, is elevated.
+        const appWindows = state.windows.filter((w) => w.pid === app.pid);
+        const elevated = win ? !!win.elevated : appWindows.length > 0 && appWindows.every((w) => w.elevated);
+        checkGuard({ pid: app.pid, bundleId: app.bundleId ?? null, app: app.name ?? null, windowId: win?.windowId ?? null, windowTitle: win?.title ?? null, ...(elevated ? { elevated: true } : {}) }, 'focus_app');
         await pause(cmd, myGen);
         state.frontmostPid = app.pid;
         if (win && win.pid === app.pid) state.windows = [win, ...state.windows.filter((w) => w !== win)];
@@ -1049,7 +1086,7 @@ export function createFakeHelperCore(options = {}) {
       state.locked = args.locked;
       emit({ event: 'screen_lock', locked: state.locked });
     }
-    for (const key of ['onConsole', 'secureInput', 'secureFocus', 'focusUnreadable', 'latched']) {
+    for (const key of ['onConsole', 'secureInput', 'secureDesktop', 'remote', 'secureFocus', 'focusUnreadable', 'latched']) {
       if (typeof args[key] === 'boolean') state[key] = args[key];
     }
     if (isNum(args.frontmostPid)) state.frontmostPid = args.frontmostPid;

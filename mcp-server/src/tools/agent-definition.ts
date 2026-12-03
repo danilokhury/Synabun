@@ -49,7 +49,7 @@ const definitionSchema = z.object({
   capability: z.enum(['read-only', 'workspace', 'full']).optional().describe('How much it may touch: read-only (reviewers, researchers), workspace (coders; the default), full (only when the user asked for it).'),
   permission_policy: z.enum(['auto', 'ask', 'restricted']).optional(),
   uses_browser: z.boolean().optional().describe('The SynaBun browser. Needed when tools names a browser group.'),
-  uses_computer: z.boolean().optional().describe('Computer use (macOS).'),
+  uses_computer: z.boolean().optional().describe('Computer use (macOS or Windows).'),
   morelogin_profile: z.string().max(200).nullable().optional().describe('A MoreLogin profile the owner lets agents choose (catalog); needs uses_browser.'),
   skills: z.array(z.string().max(129)).max(32).optional().describe('Skill names or library ids it works with.'),
   memory_category: z.string().max(64).nullable().optional(),

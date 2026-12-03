@@ -61,7 +61,9 @@ import { abandonedPrograms } from '../../public/shared/shell-stop-view.js';
 import { stripFollowups } from '../../public/shared/assistant/asst-followups.js';
 import { brainCapsLevel, defaultRemotePolicyRegistry, effectiveLevel, remoteBrainNotice } from '../remote-policy.js';
 import { brainAccountPatch, brainSignature, resolveBrainChoice } from './brain.js';
+import { sayMachine } from '../desktop/machine-word.js';
 import { answerCard, cardFromPacket, failClosedResponse, isBareAnswer, randomTag, renderCard } from './cards.js';
+import { parseRouteChangeReply, renderRouteChange, routeChangeNotice } from './route-change.js';
 import { HELP_TEXT, SETTINGS_REFUSAL, parseCommand, statusText } from './commands.js';
 
 const MINUTE = 60_000;
@@ -209,6 +211,7 @@ export function createWhatsAppBridge({
   timers = globalTimers,
   log = () => {},
   getDefaultBrain = null,
+  getLocale = () => undefined,
   getCatalog = null,
   rng = Math.random,
   limits: limitOverrides = {},
@@ -231,6 +234,7 @@ export function createWhatsAppBridge({
     queue: [],                    // prompt jobs waiting for the Assistant
     turns: new Map(),             // sessionId → turn
     cards: new Map(),             // key → card, in arrival order
+    routeChanges: new Map(),          // proposal ID → delivered card for the active conversation
     currentKey: null,
     cardByMessage: new Map(),     // WhatsApp message id → card key (quote-replies)
     closedCards: new Map(),       // key → { at, by } (recently closed)
@@ -320,6 +324,7 @@ export function createWhatsAppBridge({
       unobserve = typeof rt.observe === 'function' ? rt.observe((message) => { try { onPacket(message); } catch (error) { log('whatsapp:bridge', `packet: ${error?.message || error}`); } }) : null;
       unsubscribeRuntime = typeof rt.subscribe === 'function' ? rt.subscribe((message) => { try { onRuntimeEvent(message); } catch {} }) : null;
       syncPolicies();
+      syncRouteChanges();
     }
     return rt;
   }
@@ -429,7 +434,7 @@ export function createWhatsAppBridge({
     for (let i = 0; i < pending.length; i += 1) {
       const { text, replyTo, cardKey = null } = pending[i];
       // A request that closed while its message waited is not asked late.
-      if (cardKey && !state.cards.has(cardKey)) continue;
+      if (cardKey && !state.cards.has(cardKey) && !state.routeChanges.has(cardKey)) continue;
       const before = state.outbox.length;
       const id = await sendRaw(text, { replyTo, cardKey });
       // Delivered by the retry: a reply that quotes it is aimed at that request, like one sent at once.
@@ -551,6 +556,7 @@ export function createWhatsAppBridge({
   function retire(id) {
     if (!id) return;
     state.previous = [{ id, until: now() + L.retiredKeepMs }, ...state.previous.filter((row) => row.id !== id && row.until > now())].slice(0, L.retiredMax);
+    state.routeChanges.clear();
     // Cards of a retired conversation are no longer the phone's to answer.
     for (const card of [...state.cards.values()]) if (card.sessionId === id) closeCard(card, 'retired', { quiet: true });
     // …and it stops driving the Mac now, not at the next sync: its policy loses computer use at once.
@@ -776,7 +782,11 @@ export function createWhatsAppBridge({
     }
     if (sessionId === state.sessionId) scheduleDrain(L.drainMs);
   }
-  function hasOpenCards(sessionId) { for (const card of state.cards.values()) if (card.sessionId === sessionId) return true; return false; }
+  function hasOpenCards(sessionId) {
+    if (sessionId === state.sessionId && state.routeChanges.size) return true;
+    for (const card of state.cards.values()) if (card.sessionId === sessionId) return true;
+    return false;
+  }
 
   // ── forwarding results ─────────────────────────────────────────────────────
   function forwardUpdate(turn) {
@@ -807,7 +817,7 @@ export function createWhatsAppBridge({
   function onRuntimeEvent(message) {
     if (message?.type !== 'assistant:session-ended') return;
     const id = message.session?.id;
-    if (id && id === state.sessionId) { state.sessionId = null; log('whatsapp:bridge', `session ${id} ended; the next message starts a new one`); }
+    if (id && id === state.sessionId) { state.routeChanges.clear(); state.sessionId = null; log('whatsapp:bridge', `session ${id} ended; the next message starts a new one`); }
   }
   function onPacket({ sessionId, packet } = {}) {
     if (state.stopped || !packet || !ours(sessionId)) return;
@@ -815,6 +825,19 @@ export function createWhatsAppBridge({
     const live = state.turns.get(sessionId);
     if (live) live.lastPacketAt = now();
     if (type === 'event') { onEvent(sessionId, packet.event || {}, packet); return; }
+    if (type === 'control_request' && packet.request?.subtype === 'route_change') {
+      if (sessionId === state.sessionId) syncRouteChanges();
+      return;
+    }
+    if ((type === 'control_resolved' || type === 'control_cancelled') && state.routeChanges.has(packet.request_id)) {
+      const card = state.routeChanges.get(packet.request_id);
+      if (card.sessionId !== sessionId || runtimeRef.pendingRouteChanges(sessionId).some((p) => p.request_id === packet.request_id)) return;
+      state.routeChanges.delete(packet.request_id);
+      const outcome = ['approved', 'declined'].includes(packet.outcome) ? packet.outcome : 'closed';
+      if (outcome !== 'closed') state.followUp = { sessionId, at: now() };
+      say(routeChangeNotice(outcome, getLocale(), card.request), { maxChunks: 1 });
+      return;
+    }
     if (type === 'control_request') { onCard(sessionId, packet); return; }
     if (type === 'control_cancelled') { onCardClosed(sessionId, String(packet.request_id ?? ''), packet.reason === 'timeout' ? 'timeout' : 'cancelled'); return; }
     if (type === 'control_resolved') { onCardClosed(sessionId, String(packet.request_id ?? ''), packet.origin === 'whatsapp' ? 'answered' : 'desktop'); return; }
@@ -849,10 +872,13 @@ export function createWhatsAppBridge({
     const turn = state.turns.get(sessionId);
     if (turn?.kind === 'external' || turn?.stoppedOnMac) return;
     if (turn) turn.stoppedOnMac = true;
-    say(MAC_STOP_TEXT, { maxChunks: 1 });
+    say(sayMachine(MAC_STOP_TEXT), { maxChunks: 1 });
   }
   function onEvent(sessionId, ev, packet) {
     switch (ev.type) {
+      case 'system':
+        if (ev.subtype === 'status' && ev.modelSwitch === true && sessionId === state.sessionId) say(ev.text, { maxChunks: 1 });
+        return;
       case 'synabun.user_prompt':
         // Our own prompt (the WhatsApp turn exists already); any other is someone else's turn.
         if (ev.origin !== 'whatsapp' && !state.turns.has(sessionId)) makeTurn(sessionId, 'external');
@@ -976,7 +1002,7 @@ export function createWhatsAppBridge({
   /** A WhatsApp message id is a request's message: a quote of it names that request (open, or closed by now). */
   function mapCardMessage(cardKey, id) {
     state.cardByMessage.set(id, cardKey);
-    const card = state.cards.get(cardKey);
+    const card = state.cards.get(cardKey) || state.routeChanges.get(cardKey);
     if (card && !card.messageIds.includes(id)) card.messageIds.push(id);
   }
   function findCard(sessionId, requestId, runId = null) {
@@ -1108,7 +1134,7 @@ export function createWhatsAppBridge({
   function ackText(card, result) {
     const summary = String(result.summary || '');
     if (card.kind === 'route') return summary === 'cancelled' ? "OK, I won't start that." : `OK, ${summary}.`;
-    if (summary === 'computer allowed') return 'OK, I will use your Mac for this task. Esc on the Mac stops me.';
+    if (summary === 'computer allowed') return sayMachine('OK, I will use your Mac for this task. Esc on the Mac stops me.');
     if (summary === 'allowed once') return 'OK, going ahead.';
     if (summary === 'denied') return "OK, I won't.";
     if (summary === 'approved') return 'OK, going ahead with the plan.';
@@ -1152,6 +1178,8 @@ export function createWhatsAppBridge({
         return;
       }
       case 'cards': {
+        for (const card of state.routeChanges.values()) await say(renderRouteChange(card.request, getLocale()), { cardKey: card.request.proposalId });
+        if (state.routeChanges.size && !state.cards.size) return;
         if (!state.cards.size) { await say('Nothing is waiting for you.', { maxChunks: 1 }); return; }
         const card = currentCard();
         if (card) await sendCard(card);
@@ -1171,7 +1199,7 @@ export function createWhatsAppBridge({
     return {
       connected: isConnected(), sessionId: state.sessionId, title: view?.title || null, brain: view?.brain || null,
       running: !!turn || !!view?.running, turnKind: turn?.kind || null, queued: state.queue.length,
-      pendingCards: state.cards.size, currentCard: current ? (current.kind === 'route' ? 'where to run a task' : current.kind === 'computer' ? 'controlling your Mac' : current.kind) : null,
+      pendingCards: state.cards.size + state.routeChanges.size, currentCard: current ? (current.kind === 'route' ? 'where to run a task' : current.kind === 'computer' ? sayMachine('controlling your Mac') : current.kind) : null,
       budget: view?.budget || null, brainUsd: view?.costUsd ?? null,
       level: state.sessionId ? levelOf(state.sessionId) : cfg.level, paused: state.paused, pausedBy: state.pausedBy,
     };
@@ -1270,6 +1298,37 @@ export function createWhatsAppBridge({
       if (n > 0) say(`I was offline and skipped ${n} older message${n === 1 ? '' : 's'}; resend what you still need.`, { maxChunks: 1 });
     }, L.staleNoticeMs);
   }
+  // Fetch the proposal store's packet, even for live delivery. Model/worker controls cannot supply
+  // the contents of an approval. Reattachment delivers pending cards restored after a restart.
+  function syncRouteChanges() {
+    const sessionId = state.sessionId;
+    if (!sessionId) return;
+    for (const { request_id: id, request } of runtimeRef?.pendingRouteChanges?.(sessionId) || []) {
+      if (state.routeChanges.has(id) || request.sessionId !== sessionId || id !== request.proposalId) continue;
+      state.routeChanges.set(id, { sessionId, request, messageIds: [] });
+      say(renderRouteChange(request, getLocale()), { maxChunks: 1, cardKey: id });
+    }
+  }
+
+  async function replyToRouteChange(message, answerable, decision, id, quotedId) {
+    const card = state.routeChanges.get(id);
+    const matchesQuote = !message.quoted || (message.quoted.fromBot === true && quotedId === id);
+    if (!answerable || message.forwarded !== false || message.unsupported || !['self', 'dm'].includes(message.chat) ||
+        !card?.messageIds.length || card.sessionId !== state.sessionId || !matchesQuote) {
+      await say(routeChangeNotice('stale', getLocale()), { maxChunks: 1 });
+      return;
+    }
+    try {
+      const result = await runtimeRef.answerPhoneRouteChange(card.sessionId, id, decision, phoneAuthority);
+      if (result.ok) react([message.id], 'done'); // the shared decision notifies both surfaces
+      else await say(routeChangeNotice('stale', getLocale()), { maxChunks: 1 });
+    } catch (error) {
+      // A final failure already closed the card on both surfaces. Retryable failures leave it open.
+      if (error?.code === 'ROUTE_CHANGE_NOT_OPEN') await say(routeChangeNotice('stale', getLocale()), { maxChunks: 1 });
+      else if (state.routeChanges.has(id)) await say(routeChangeNotice('retry', getLocale()), { maxChunks: 1 });
+    }
+  }
+
   /** One owner message from the transport (InboundMessage; never a number or a JID). */
   async function onInbound(message) {
     if (state.stopped || !message || message.owner !== true) return;
@@ -1322,6 +1381,17 @@ export function createWhatsAppBridge({
     // without a grant and carries on as the next prompt. Only words the owner typed can answer:
     // never a forwarded message, a picture, a voice note (its transcript) or "//text".
     const answerable = !images.length && command?.kind !== 'literal' && message.forwarded !== true && message.voice !== true;
+    const routeReply = parseRouteChangeReply(message.text);
+    if (routeReply) {
+      const quotedId = state.cardByMessage.get(message.quoted?.id);
+      const id = routeReply.id || quotedId;
+      if (id?.startsWith('rchg-')) return replyToRouteChange(message, answerable, routeReply.decision, id, quotedId);
+      if (!quotedId && state.routeChanges.size) {
+        // A bare “Approve” while a saved-route card is open cannot grant a different turn control.
+        await say(routeChangeNotice('identify', getLocale()), { maxChunks: 1 });
+        return;
+      }
+    }
     if (await replyToPending(message, { answerable })) return;
     if (rotationDue(activityBefore)) state.rotateOnNextSubmit = true;
     // A request raised between that look and here is older than this message too (onCard only sees
@@ -1557,6 +1627,7 @@ export function createWhatsAppBridge({
     if (!connected) { presence('paused'); return; }
     runtime();
     syncPolicies();
+    syncRouteChanges();
     if (state.restartNotice) {
       const notice = state.restartNotice;
       state.restartNotice = null;
@@ -1575,7 +1646,7 @@ export function createWhatsAppBridge({
     const id = state.sessionId;
     let running = !!(id && state.turns.has(id));
     if (!running && id) { try { running = !!runtimeRef?.isBusy?.(id); } catch {} }
-    return { sessionId: id || null, running, queued: state.queue.length, paused: state.paused, pausedBy: state.pausedBy, pendingCards: state.cards.size, lastReplyAt: state.lastReplyAt };
+    return { sessionId: id || null, running, queued: state.queue.length, paused: state.paused, pausedBy: state.pausedBy, pendingCards: state.cards.size + state.routeChanges.size, lastReplyAt: state.lastReplyAt };
   }
   async function stopAll() {
     const result = await stopEverything({ reason: 'service' });

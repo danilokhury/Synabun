@@ -75,7 +75,7 @@ const SYNC_HANDLERS = {
   },
 
   'opencode:hidden-models-changed': (msg) => {
-    applyHiddenModels(msg.models);
+    applyHiddenModels(msg.models, msg.version, 0, msg.generation);
     emit('sync:opencode:hidden-models-changed', msg);
   },
 

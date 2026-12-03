@@ -18,18 +18,46 @@ export function scanText(t, scan, digest) {
 }
 
 export function scanReasonText(t, reason) {
-  const keys = { 'asset-invalid-structure': 'assetInvalid', 'asset-script-content': 'assetScript', 'asset-too-large': 'assetTooLarge', 'asset-decompression-budget': 'assetBudget', 'shell-analysis-limit': 'shellLimit' };
+  const keys = { 'asset-invalid-structure': 'assetInvalid', 'asset-script-content': 'assetScript', 'asset-too-large': 'assetTooLarge', 'asset-decompression-budget': 'assetBudget', 'shell-analysis-limit': 'shellLimit',
+    'scan-timeout': 'scanTimeout', 'scan-memory': 'scanMemory', 'scan-worker-failed': 'scanWorker' };
   return keys[reason] ? t(`skillsStudio.scan.reasons.${keys[reason]}`) : reason;
 }
+/** Why a scan has no answer, in words (lib/skills/scan-task.js: it ran out of time or memory, or could not run); any other error as it is. */
+export const SCAN_ERRORS = ['scan_timeout', 'scan_memory', 'scan_worker_failed'];
+export function scanErrorText(t, error) {
+  return SCAN_ERRORS.includes(error) ? t(`skillsStudio.scan.errors.${error}`) : (error || 'error');
+}
 export function scanFindingText(t, finding) {
-  if (finding.reason) return scanReasonText(t, finding.reason);
-  if (finding.ruleId === 'S-09-asset-command') return t('skillsStudio.scan.assetCommand');
+  if (finding.ruleId === 'S-09-opaque-binary' && finding.reason) {
+    const reason = scanReasonText(t, finding.reason);
+    if (reason !== finding.reason) return reason;
+  }
   if (finding.ruleId === 'S-08-download-run') {
     const { download, run } = finding.locations || {};
-    if (!download?.file || !download?.line || !run?.file || !run?.line) return finding.message;
-    return t('skillsStudio.scan.downloadRun', { download: `${download.file}:${download.line}`, run: `${run.file}:${run.line}` });
+    if (download?.file && download.line && run?.file && run.line) return t('skillsStudio.scan.downloadRun', { download: `${download.file}:${download.line}`, run: `${run.file}:${run.line}` });
   }
-  if (finding.ruleId === 'S-09-asset-exec') return t('skillsStudio.scan.assetExecution');
+  if (finding.ruleId === 'S-09-runtime-command') {
+    const { command, run } = finding.locations || {};
+    if (command?.file && command.line && run?.file && run.line) return t('skillsStudio.scan.runtimeCommand', { command: `${command.file}:${command.line}`, run: `${run.file}:${run.line}` });
+  }
+  if (finding.ruleId === 'S-11-exfiltration') {
+    // Revisions saved before readLine was recorded have both locations in the evidence sentence.
+    const lines = /\(line (\d+)\).*\(line (\d+)\)/.exec(finding.message);
+    const read = finding.readLine || lines?.[1], send = finding.line || lines?.[2];
+    if (read && send) return t('skillsStudio.scan.exfiltrationLines', { read, send });
+  }
   if (finding.ruleId === 'S-12-hidden-chars' && finding.total) return t('skillsStudio.scan.hiddenTotal', { count: finding.total, listed: finding.samples?.length || 0 }) + (finding.samples?.length ? ` · ${finding.samples.map((s) => `${s.file}:${s.line}:${s.column} ${s.label}`).join('; ')}` : finding.label ? `: ${finding.label}` : '');
-  return finding.message;
+  const key = `skillsStudio.scan.rules.${finding.ruleId}`;
+  const text = t(key, { detail: finding.detail ? ` (${finding.detail})` : '' });
+  return typeof text === 'string' && text !== key ? text : scannerWording(t, finding.message || finding.ruleId);
+}
+
+function scannerWording(t, message) {
+  return t('skillsStudio.scan.scannerWording', { message: message || '—' });
+}
+
+export function scanRemediationText(t, finding) {
+  const key = `skillsStudio.scan.remedies.${finding.ruleId}`;
+  const text = t(key);
+  return typeof text === 'string' && text !== key ? text : scannerWording(t, finding.remediation);
 }

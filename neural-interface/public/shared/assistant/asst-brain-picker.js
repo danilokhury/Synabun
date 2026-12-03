@@ -254,7 +254,8 @@ let _hidden = { 'claude-code': new Set(), codex: new Set(), opencode: new Set(),
 
 function hiddenSets(remote) {
   const out = {};
-  // Entries with a pin record (an alias hidden as the model it named then): each hides its own row only.
+  // Entries with a pin record (an alias hidden as the model it named then). Kept in the stored copy's shape;
+  // nothing reads it for a decision any more: every entry, pinned or not, switches off its own row only.
   const rowOnly = {};
   for (const provider of PROVIDERS) {
     const list = Array.isArray(remote?.hidden?.[provider]) ? remote.hidden[provider] : [];
@@ -268,24 +269,21 @@ function hiddenSets(remote) {
 }
 
 /**
- * The hidden id `id` names for `provider`, else null. Claude Code / Codex: the
- * id, or the model it resolves to at the same context window ("opus[1m]" →
- * "claude-opus-5-5[1m]"); "opus" and "opus[1m]" hide independently. OpenCode:
- * full or bare id (this window's Settings → OpenCode mirror counts too).
- * A hidden alias hides the model it named when it was hidden, and the server
- * keeps the list true to that (an alias that moved to another model is taken
- * off it); such an entry hides its own row only, never through `resolved`.
+ * The hidden id `id` names for `provider`, else null. Every row is its own
+ * switch (lib/assistant-catalog.js hiddenModelId, the same rule): Claude Code /
+ * Codex / Antigravity: the id itself and nothing else, so an alias ("default",
+ * "opus") is off only when the alias is on the list, whatever model it names,
+ * and a concrete model that is off never takes an alias with it. "opus" and
+ * "opus[1m]" are separate ids. OpenCode: full or bare id (this window's
+ * Settings → OpenCode mirror counts too).
+ * `resolved` is still taken (callers pass what the row resolves to) and no
+ * longer decides anything.
  */
-export function hiddenModelFor(provider, id, { resolved = null, sets = _hidden } = {}) {
+export function hiddenModelFor(provider, id, { resolved: _resolved = null, sets = _hidden } = {}) {
   const want = String(id || '').trim().toLowerCase();
   if (!want || !provider) return null;
   if (provider === 'opencode') return hiddenModelMatch(want, new Set([...(sets.opencode || []), ...getHiddenModels()]));
-  const list = sets[provider] || new Set();
-  if (list.has(want)) return want;
-  const suffix = (want.match(/\[(1m|extended)\]$/) || [''])[0];
-  const up = String(resolved || '').trim().toLowerCase().replace(/\[(1m|extended)\]$/, '');
-  const key = up ? `${up}${suffix}` : '';
-  return key && key !== want && list.has(key) && !sets.rowOnly?.[provider]?.has(key) ? key : null;
+  return (sets[provider] || new Set()).has(want) ? want : null;
 }
 
 /**

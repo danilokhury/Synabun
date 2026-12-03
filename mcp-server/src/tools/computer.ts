@@ -3,9 +3,10 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { callerDesktopGrant } from '../services/identity.js';
 import { desktopAct, desktopApps, desktopAx, desktopStatus, type DesktopResponse } from '../services/desktop-client.js';
 import { intentSnapshot, pressByIntent, type IntentOutcome } from '../services/desktop-assist.js';
+import { WINDOWS_COMPUTER_NOTES, computerPlatform, computerWords } from '../services/computer-platform.js';
 
 // ═══════════════════════════════════════════
-// computer* — macOS computer use for the SynaBun assistant (group `computer`)
+// computer* — computer use (macOS and Windows) for the SynaBun assistant (group `computer`)
 // ═══════════════════════════════════════════
 //
 // Advertised only to callers holding a desktop grant (profiles.ts
@@ -14,6 +15,11 @@ import { intentSnapshot, pressByIntent, type IntentOutcome } from '../services/d
 // vocabulary; every action returns a fresh screenshot so the loop is act → see.
 // Coordinates are pixels of the LATEST screenshot. Guards and the lease live
 // in the Neural Interface; handlers never throw (failures are data).
+//
+// One contract on both platforms: the same tools, actions, arguments, result
+// shapes and refusal codes. Only the words follow the machine (services/
+// computer-platform.ts): the exported constants below are the macOS text, as
+// they always were; computerToolText('win32') is what a Windows host registers.
 
 export const COMPUTER_TOOL_NAMES = ['computer', 'computer_apps', 'computer_ax', 'computer_status'] as const;
 export const COMPUTER_DENIED = 'Computer use is only available to the SynaBun assistant and to workers it dispatched with uses_computer.';
@@ -180,11 +186,47 @@ export function handleComputerStatus(args: ComputerStatusArgs, extra?: ComputerT
   return guarded(() => desktopStatus({ action: args.action || 'status' }, extra?.signal), 'status');
 }
 
+/**
+ * The descriptions and argument texts of the four tools on a platform. macOS:
+ * exactly the constants above. Windows: the same schemas (names, types and
+ * limits are identical; only `describe` texts differ) and descriptions that
+ * name the machine, the shortcut key, how apps are named and what Windows keeps
+ * out of reach.
+ */
+export function computerToolText(platform: string = process.platform) {
+  if (computerPlatform(platform) !== 'win32') {
+    return {
+      computer: computerDescription, apps: computerAppsDescription, ax: computerAxDescription, status: computerStatusDescription,
+      computerSchema, computerAppsSchema,
+    };
+  }
+  const w = computerWords(platform);
+  const [keys, appsNote, axNote, protectedNote] = WINDOWS_COMPUTER_NOTES;
+  return {
+    computer: `${computerDescription.replace('Operate this Mac like a person', 'Operate this Windows PC like a person')} ${keys} ${protectedNote}`,
+    apps: `List, open and focus Windows apps and windows (open "${w.appName}" or "${w.appId}", focus a window by id). Returns a screenshot after open/focus. Blocked apps (password managers, sign-in and User Account Control prompts, Windows Security, terminals) are refused. Never pass a URL — use browser_navigate. ${appsNote}`,
+    ax: `${computerAxDescription} On Windows: ${axNote} Press by intent is not available on Windows (it answers INTENT_PRESS_OFF with the ranked list); press a ref yourself.`,
+    status: 'Computer-use status for you: setup state, whether this PC has a desktop the helper can see and drive (Windows needs no permission grants), whether the Computer toggle is on, who holds the desktop, whether the user pressed Stop. action "release" hands the desktop back when you finish.',
+    computerSchema: {
+      ...computerSchema,
+      action: z.enum(ACTIONS).describe(
+        'screenshot (start here) · left_click/right_click/middle_click/double_click/triple_click/mouse_move (coordinate) · left_click_drag (start_coordinate → coordinate) · left_mouse_down/left_mouse_up · scroll (coordinate + scroll_direction + scroll_amount) · type (text) · key (text = combo like "ctrl+s", "Return", "Escape", "alt+F4", "win+e") · hold_key (text + duration) · zoom (region) · cursor_position · wait (duration).'
+      ),
+      text: z.string().max(5000).optional().describe('type: the text (any language; accents and symbols are typed as written). key/hold_key: an xdotool-style combo ("ctrl+shift+t", "Return", "Tab", "Escape", "Down", "alt+F4"); "cmd" means ctrl and "win" is the Windows key. On clicks/scroll: modifier keys to hold, e.g. "shift" or "ctrl".'),
+    },
+    computerAppsSchema: {
+      ...computerAppsSchema,
+      app: z.string().max(200).optional().describe(`App name as the Start menu shows it ("${w.appName}") or its ${w.appIdTerm} ("${w.appId}") for open/focus. Never a URL or a path — use browser_navigate for web pages.`),
+    },
+  };
+}
+
 export function registerComputerTools(server: McpServer) {
+  const text = computerToolText();
   return [
-    server.tool('computer',        computerDescription,       computerSchema,       (args, extra) => handleComputer(args, extra)),
-    server.tool('computer_apps',   computerAppsDescription,   computerAppsSchema,   (args, extra) => handleComputerApps(args, extra)),
-    server.tool('computer_ax',     computerAxDescription,     computerAxSchema,     (args, extra) => handleComputerAx(args, extra)),
-    server.tool('computer_status', computerStatusDescription, computerStatusSchema, (args, extra) => handleComputerStatus(args, extra)),
+    server.tool('computer',        text.computer, text.computerSchema,     (args, extra) => handleComputer(args, extra)),
+    server.tool('computer_apps',   text.apps,     text.computerAppsSchema, (args, extra) => handleComputerApps(args, extra)),
+    server.tool('computer_ax',     text.ax,       computerAxSchema,        (args, extra) => handleComputerAx(args, extra)),
+    server.tool('computer_status', text.status,   computerStatusSchema,    (args, extra) => handleComputerStatus(args, extra)),
   ];
 }

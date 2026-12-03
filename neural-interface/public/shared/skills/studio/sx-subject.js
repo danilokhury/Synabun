@@ -168,7 +168,7 @@ export function installTargets({ roots = [], config = {}, projects = [] } = {}) 
     const accountId = root.accountId || 'default';
     const target = { runtime, scope: 'user', ...(accountId !== 'default' ? { accountId } : {}) };
     const readers = Array.isArray(root.runtimes) && root.runtimes.length ? root.runtimes.filter((r) => typeof r === 'string') : [runtime === 'agents' ? 'codex' : runtime, ...(runtime === 'agents' ? ['opencode'] : [])];
-    push({ key: targetKey(target), target, runtime, scope: 'user', accountId, projectPath: null, projectLabel: null, path: root.path, status: root.status, policy: root.policy || null, shared: runtime === 'agents', off: runtime === 'agents' && !config.sharedAgentsRoot, runtimes: readers });
+    push({ key: targetKey(target), target, runtime, scope: 'user', accountId, accountLabel: root.accountLabel, projectPath: null, projectLabel: null, path: root.path, status: root.status, policy: root.policy || null, shared: runtime === 'agents', off: runtime === 'agents' && !config.sharedAgentsRoot, runtimes: readers });
   }
   for (const p of Array.isArray(projects) ? projects : []) {
     if (!p?.path) continue;
@@ -182,7 +182,11 @@ export function installTargets({ roots = [], config = {}, projects = [] } = {}) 
     }
   }
   const order = { claude: 0, codex: 1, opencode: 2, antigravity: 3, agents: 4 };
-  return out.sort((a, b) => (a.scope === b.scope ? 0 : a.scope === 'user' ? -1 : 1) || (a.projectLabel || '').localeCompare(b.projectLabel || '') || (order[a.runtime] - order[b.runtime]) || a.accountId.localeCompare(b.accountId));
+  return out.sort((a, b) => (a.scope === b.scope ? 0 : a.scope === 'user' ? -1 : 1)
+    || (a.projectLabel || '').localeCompare(b.projectLabel || '')
+    || (order[a.runtime] - order[b.runtime])
+    || Number(b.accountId === 'default') - Number(a.accountId === 'default')
+    || a.accountId.localeCompare(b.accountId));
 }
 
 /**

@@ -10,16 +10,19 @@ async function jsonFetch(url, options = {}) {
     let errMsg = `HTTP ${res.status}`;
     let code = null;
     let field = null;
+    let retryable = false;
     try {
       const body = await res.json();
       errMsg = body.error || body.message || errMsg;
       code = body.code || body.reason || null;
       field = body.field || null;
+      retryable = body.retryable === true;
     } catch { /* non-JSON body */ }
     const err = new Error(errMsg);
     err.status = res.status;
     err.code = code;
     if (field) err.field = field;
+    if (retryable) err.retryable = true;
     if (res.status === 403) {
       err.forbidden = true;
       window.dispatchEvent(new CustomEvent('synabun:forbidden', { detail: errMsg }));
@@ -152,6 +155,16 @@ export function getBudget(sessionId = null) {
 /** PUT the caps (USD). 409 VERSION_CONFLICT / 400 BUDGET_INVALID (err.field) throw with err.code. */
 export function putBudget(budget, version, sessionId = null) {
   return jsonFetch('/api/assistant/budget', jsonBody({ version, budget: budget || {}, sessionId }, 'PUT'));
+}
+
+/**
+ * The user's answer to a saved-route change the Assistant proposed (its card in the panel): 'approve' saves the row,
+ * 'later' leaves it. The server takes this from the owner's page only (never over the panel's socket).
+ * → { ok, status: 'approved' | 'declined', proposal }; throws with `code` (ROUTE_CHANGE_OVERTAKEN, ROUTE_CHANGE_NOT_OPEN,
+ * ROUTE_CHANGE_BUSY, MODEL_DISABLED, …) when nothing was changed.
+ */
+export function answerRouteChange(proposalId, decision) {
+  return jsonFetch(`/api/assistant/route-changes/${encodeURIComponent(proposalId)}/answer`, jsonBody({ decision }));
 }
 
 export function deleteRoutingPreference(key) {

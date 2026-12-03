@@ -1,4 +1,4 @@
-import { spawnSync } from 'child_process';
+import { spawnSync, execFile } from 'child_process';
 import {
   existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync,
   lstatSync, renameSync, rmSync,
@@ -172,6 +172,77 @@ export function installClaudePlugin({ repoPath, githubUrl } = {}) {
   };
 }
 
+// ── A plugin of a marketplace, by name (Skills Studio → Discover) ──
+// `claude plugin marketplace add <source>` then `claude plugin install <plugin>@<marketplace>`, as installClaudePlugin
+// does for a cloned repository, for a marketplace that lists many plugins: nothing is cloned or read by SynaBun,
+// Claude Code fetches and installs. Not blocking: the command line may take minutes, and the server keeps answering.
+// The names are checked by shape and passed as arguments, never through a shell.
+
+const PLUGIN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const MARKETPLACE_SOURCE_RE = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/;
+
+function runClaudeAsync(args, { timeoutMs = 180000 } = {}) {
+  return new Promise((done) => {
+    execFile('claude', args, { encoding: 'utf-8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+      const out = String(stdout || '');
+      const err = String(stderr || '');
+      const combined = `${out}${err ? `\n${err}` : ''}`.trim();
+      if (error && error.code === 'ENOENT') return done({ ok: false, code: -1, stdout: out, stderr: err, combined, notFound: true });
+      done({ ok: !error, code: error ? (Number.isInteger(error.code) ? error.code : -1) : 0, stdout: out, stderr: err, combined });
+    });
+  });
+}
+
+/** What Claude Code has installed, by `plugin@marketplace` (its own record, read and never written here). */
+export function listClaudePlugins() {
+  const installed = readJson(INSTALLED_PLUGINS_FILE(), { plugins: {} });
+  const out = {};
+  for (const [key, list] of Object.entries(installed?.plugins && typeof installed.plugins === 'object' ? installed.plugins : {})) {
+    const entry = (Array.isArray(list) ? list : []).find((e) => e && e.scope === 'user') || (Array.isArray(list) ? list[0] : null);
+    if (!entry) continue;
+    out[key] = { scope: entry.scope || 'user', version: typeof entry.version === 'string' ? entry.version : null, gitCommitSha: typeof entry.gitCommitSha === 'string' ? entry.gitCommitSha : null, installPath: entry.installPath || null };
+  }
+  return out;
+}
+
+/**
+ * @param {object} o
+ * @param {string} o.marketplaceSource the marketplace's repository (https://github.com/owner/repo)
+ * @param {string} o.marketplaceName its name (what `plugin@marketplace` names) @param {string} o.pluginName
+ * @param {(args: string[], o?: object) => Promise<object>} [o.run] how `claude` is started (server.js passes the
+ *   resolved Claude Code with its own environment); the answer has runClaude's shape
+ */
+export async function installMarketplacePlugin({ marketplaceSource, marketplaceName, pluginName, run = runClaudeAsync } = {}) {
+  if (typeof marketplaceSource !== 'string' || !MARKETPLACE_SOURCE_RE.test(marketplaceSource)) return { ok: false, error: 'The marketplace is a public GitHub repository (https://github.com/owner/repo).' };
+  if (typeof marketplaceName !== 'string' || !PLUGIN_ID_RE.test(marketplaceName) || typeof pluginName !== 'string' || !PLUGIN_ID_RE.test(pluginName)) return { ok: false, error: 'Not a plugin or marketplace name.' };
+  cleanLegacyState();
+  const key = `${pluginName}@${marketplaceName}`;
+
+  const addRes = await run(['plugin', 'marketplace', 'add', marketplaceSource, '--scope', 'user']);
+  if (addRes.notFound) return { ...claudeNotFoundErr(), notFound: true };
+  const alreadyAdded = /already (added|exists|configured|registered|installed)/i.test(addRes.combined);
+  if (!addRes.ok && !alreadyAdded) return { ok: false, error: `claude plugin marketplace add failed: ${addRes.combined || `exit ${addRes.code}`}` };
+
+  const installRes = await run(['plugin', 'install', key, '--scope', 'user']);
+  if (installRes.notFound) return { ...claudeNotFoundErr(), notFound: true };
+  const alreadyInstalled = /already installed/i.test(installRes.combined);
+  if (!installRes.ok && !alreadyInstalled) return { ok: false, error: `claude plugin install failed: ${installRes.combined || `exit ${installRes.code}`}` };
+
+  const ccEntry = listClaudePlugins()[key] || null;
+  const tracker = readTracker();
+  if (!tracker.plugins || typeof tracker.plugins !== 'object') tracker.plugins = {};
+  tracker.plugins[key] = {
+    pluginName, marketplaceName, source: marketplaceSource, githubUrl: marketplaceSource, repoPath: null,
+    // Whether Claude Code knew the marketplace before SynaBun asked for it: then removing this plugin leaves it.
+    marketplaceWasThere: tracker.plugins[key]?.marketplaceWasThere ?? alreadyAdded,
+    gitCommitSha: ccEntry?.gitCommitSha || 'unknown',
+    installedAt: tracker.plugins[key]?.installedAt || new Date().toISOString(),
+    lastUpdated: new Date().toISOString(),
+  };
+  writeTracker(tracker);
+  return { ok: true, pluginName, marketplaceName, key, installPath: ccEntry?.installPath || null, version: ccEntry?.version || null, gitCommitSha: ccEntry?.gitCommitSha || null, alreadyInstalled };
+}
+
 export function uninstallClaudePlugin({ marketplaceName, pluginName } = {}) {
   cleanLegacyState();
   if (!marketplaceName) return { ok: false, error: 'marketplaceName required' };
@@ -185,6 +256,8 @@ export function uninstallClaudePlugin({ marketplaceName, pluginName } = {}) {
   });
   if (!managedKeys.length) return { ok: false, error: `No SynaBun-managed plugin found for ${marketplaceName}${pluginName ? '/' + pluginName : ''}` };
 
+  // A marketplace Claude Code already had when a plugin of it was installed from Discover is the user's: it stays.
+  const marketplaceIsUsers = managedKeys.some((key) => tracker.plugins[key]?.marketplaceWasThere === true);
   const removedPlugins = [];
   for (const key of managedKeys) {
     const [pName] = key.split('@');
@@ -199,7 +272,7 @@ export function uninstallClaudePlugin({ marketplaceName, pluginName } = {}) {
   }
 
   const remaining = Object.keys(tracker.plugins || {}).some(k => k.endsWith(`@${marketplaceName}`));
-  if (!remaining) {
+  if (!remaining && !marketplaceIsUsers) {
     runClaude(['plugin', 'marketplace', 'remove', marketplaceName]);
   }
   writeTracker(tracker);

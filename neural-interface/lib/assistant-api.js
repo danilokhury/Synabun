@@ -13,8 +13,7 @@ import { expandAgentProposals, getAgentResolver } from './agents/resolve.js'; //
 import { Router } from 'express';
 import { DispatchError } from './assistant-dispatch.js';
 import { openServable } from './assistant-media.js';
-import { designFit, targetMakes } from './assistant-router.js';
-import { normalizeEffort } from './effort-levels.js';
+import { createRoutingSaver } from './assistant-routing-save.js';
 import { BUDGET_DEFAULT_USD, BUDGET_MAX_USD, BUDGET_MIN_USD, BUDGET_WARN_RATIO } from './assistant-budget.js';
 import { tooLargeMessage } from './assistant-attachments.js';
 import { getSessionPolicy, requiresHumanApproval } from './remote-policy.js';
@@ -23,6 +22,7 @@ import { noStore, requireJson, requireLocal, requireLocalHost, sendGuardError } 
 import { setUntrustedFileHeaders } from './untrusted-file-headers.js';
 import { PEER_VERDICT, peerAuthority } from './peer-identity.js';
 import { sendPeerUnavailable } from './owner-authority.js';
+import { fromAutomationBrowser } from './page-session.js';
 import { registerAssistantTeamRoutes } from './teams/api.js'; // agents-p4
 import { sharedTeamScheduler } from './teams/scheduler.js'; // agents-p4
 
@@ -181,9 +181,16 @@ export function createAssistantApi({
   terminalVerdict = null,
   // agents-p1: the agent resolver (lib/agents/resolve.js), or what returns it. Default: the one of the process.
   agents = getAgentResolver,
+  // How a saved route is checked and saved (lib/assistant-routing-save.js): the routes editor's PUT and an approved
+  // route change go through the one saver. Default: one made from this router's own store and catalog.
+  routingSaver = null,
+  // Saved-route change proposals (lib/assistant-route-proposals.js), or what returns them. None: those routes answer 503.
+  routeChanges = null,
 } = {}) {
   if (!dispatcher) throw new Error('createAssistantApi requires a dispatcher');
   const router = Router();
+  const saver = routingSaver || (configStore ? createRoutingSaver({ configStore, catalog, taskClasses: taskClasses || {}, broadcastSync }) : null);
+  const proposals = () => { try { return (typeof routeChanges === 'function' ? routeChanges() : routeChanges) || null; } catch { return null; } };
   const uiTabs = new Map(); // windowId → { panels, at }
   let catalogCache = null;
 
@@ -557,45 +564,8 @@ export function createAssistantApi({
       modes: ['always-ask', 'ask-unsure', 'never'],
     };
   }
-  function routingInvalid(field, message) {
-    const error = new Error(message);
-    error.code = 'ROUTING_INVALID';
-    error.field = field;
-    error.status = 400;
-    return error;
-  }
-  /** The same saved route (kind, provider, model, effort), whatever its label or bookkeeping. */
-  function samePreference(a, b) {
-    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
-    return (a.kind || 'dispatch') === (b.kind || 'dispatch') && String(a.provider || '') === String(b.provider || '')
-      && String(a.model || '') === String(b.model || '') && String(a.effort || '') === String(b.effort || '');
-  }
-  /**
-   * PUT /routing, classes that need sight (design): a new or changed route must be a worker on a
-   * model confirmed to see and available (the router's designFit). It fails closed: without a
-   * catalog value the route is refused. Clearing the row is always allowed, and a route the user
-   * already has is not checked again. Image / video routes keep their own check below.
-   */
-  async function checkSightPreferences(preferences) {
-    const saved = configStore?.routing?.()?.preferences || {};
-    let cat;
-    for (const [key, pref] of Object.entries(preferences)) {
-      const meta = taskClasses?.[key] || null;
-      if (meta?.vision !== true || !pref || typeof pref !== 'object' || samePreference(pref, saved[key])) continue;
-      if (pref.kind === 'direct') throw routingInvalid(`preferences.${key}`, `${meta.label} always runs on a worker: pick a model, not "here".`);
-      if (!pref.provider) continue; // patchRouting refuses it with the precise field
-      const name = pref.label || pref.model || `the ${pref.provider} default model`;
-      if (cat === undefined) {
-        cat = null;
-        if (catalog?.full) { try { cat = await catalog.full(); } catch { cat = catalog.peek?.() || null; } }
-      }
-      if (!cat) throw routingInvalid(`preferences.${key}`, `Can't confirm that ${name} can see images right now: the model catalog is unavailable. Try again shortly, or clear the ${meta.label} row.`);
-      const fit = designFit(cat, { ...pref, kind: 'dispatch' });
-      if (fit !== 'ok') {
-        throw routingInvalid(`preferences.${key}`, `${name} ${fit === 'blind' ? "can't see images" : fit === 'unavailable' ? "isn't available right now" : "isn't known to see images"}; ${meta.label} needs a model that can.`);
-      }
-    }
-  }
+  // What a save checks (a design route's sight, an image / video route's medium, each effort against its model) is
+  // lib/assistant-routing-save.js: the same checks whoever saves (this PUT, an approved route change).
   router.get('/routing', (req, res) => {
     if (!requireRouter(res)) return;
     try { res.json(routingPayload()); } catch (error) { sendError(res, error); }
@@ -611,31 +581,8 @@ export function createAssistantApi({
       const expectedVersion = body.version ?? patch.version ?? null;
       // Each preference's effort is checked against its model; corrections are reported.
       // An image / video creation route must be a worker on a model that makes the medium;
-      // a design route is checked first, on its own (checkSightPreferences).
-      const corrections = [];
-      if (clean.preferences && typeof clean.preferences === 'object') await checkSightPreferences(clean.preferences);
-      if (clean.preferences && typeof clean.preferences === 'object' && catalog?.full) {
-        let cat = null;
-        try { cat = await catalog.full(); } catch { cat = catalog.peek?.() || null; }
-        const preferences = {};
-        for (const [key, raw] of Object.entries(clean.preferences)) {
-          let pref = raw;
-          const meta = taskClasses?.[key] || null;
-          if (pref && typeof pref === 'object' && meta?.requires) {
-            if (meta.dispatchOnly) pref = { ...pref, kind: 'dispatch' };
-            if (cat && pref.provider && !targetMakes(cat, pref, meta.requires)) {
-              throw routingInvalid(`preferences.${key}`, `${pref.label || pref.model || `the ${pref.provider} default model`} can't generate ${meta.requires === 'video' ? 'videos' : 'images'}; ${meta.label} needs a model that does.`);
-            }
-          }
-          if (!pref || typeof pref !== 'object' || !pref.effort) { preferences[key] = pref; continue; }
-          const { effort, corrected } = normalizeEffort({ provider: pref.provider, model: pref.model || null, effort: pref.effort, catalog: cat });
-          if (corrected) corrections.push({ key, field: 'effort', from: corrected.from, to: corrected.to, reason: 'effort_unsupported' });
-          preferences[key] = { ...pref, effort };
-        }
-        clean.preferences = preferences;
-      }
-      configStore.patchRouting(clean, { expectedVersion, taskClasses: [...Object.keys(taskClasses || {}), 'vision'] });
-      broadcastSync({ type: 'assistant:routing-changed', version: configStore.version() });
+      // a design route is checked first, on its own (lib/assistant-routing-save.js).
+      const { corrections } = await saver.save({ patch: clean, expectedVersion });
       res.json({ ...routingPayload(), corrections });
     } catch (error) {
       if (error?.code === 'ROUTING_INVALID') return res.status(400).json({ ok: false, code: error.code, error: error.message, message: error.message, field: error.field || null });
@@ -857,6 +804,69 @@ export function createAssistantApi({
   router.get('/sessions/:id/routes', (req, res) => {
     if (!requireRouter(res)) return;
     res.json({ ok: true, cards: assistantRouter.pendingCards(req.params.id) });
+  });
+
+  // ── saved-route change proposals (lib/assistant-route-proposals.js) ────────
+  // The Assistant proposes a change of one task class's saved route (agent_models action "propose_route"); the user
+  // approves it on the panel or the linked phone. HTTP answers are the owner's page's alone.
+  function requireProposals(res) {
+    if (proposals()) return true;
+    res.status(503).json({ ok: false, code: 'ROUTE_CHANGES_UNAVAILABLE', error: 'Route change proposals are not available on this server.' });
+    return false;
+  }
+  /** Every header an agent's call carries (the MCP server, a brain, a worker, the desktop grant): a card answer has none. */
+  const AGENT_ANSWER_HEADERS = ['x-synabun-terminal', 'x-synabun-terminal-token', 'x-synabun-assistant', 'x-synabun-role', 'x-synabun-brain-token', 'x-synabun-run', 'x-synabun-desktop-grant'];
+  router.post('/route-changes', orchestrationGuard, async (req, res) => {
+    if (!requireProposals(res)) return;
+    // The Assistant's own brain only: the page has the routes editor, and nothing else proposes.
+    const brain = brainCaller(req);
+    if (!brain?.assistantSessionId) return uiOnly(req, res, 'A saved-route change is proposed by the Assistant (agent_models action "propose_route"); from the page, change the row in Model routes.');
+    const sessionId = String(brain.assistantSessionId);
+    // WhatsApp delivers the owner's card through its authenticated bridge.
+    const channel = channelOf(sessionId);
+    if (channel && channel !== 'whatsapp') {
+      return res.status(409).json({ ok: false, status: 'panel_only', code: 'ROUTE_CHANGE_PANEL_ONLY', error: 'A saved-route change is approved on a card in SynaBun on the computer.', next: `Do not propose it from this ${channel} conversation. Tell the user in one line which Model routes row to change (Assistant → Model routes on the computer) and to what, or to ask again from the Assistant panel.` });
+    }
+    try {
+      const result = await proposals().propose({ sessionId, body: req.body || {} });
+      res.status(202).json(result);
+    } catch (error) {
+      if (error?.code && error?.status) return res.status(Number(error.status) || 400).json({ ok: false, status: 'refused', code: error.code, error: error.message, ...(error.taskClasses ? { taskClasses: error.taskClasses } : {}), ...(error.resetsAt ? { resetsAt: error.resetsAt } : {}) });
+      sendError(res, error);
+    }
+  });
+  router.get('/route-changes', (req, res) => {
+    if (!requireProposals(res)) return;
+    const caller = callerContext(req);
+    if (caller.refusal) return refusePin(res, caller.refusal);
+    const brain = caller.kind === 'ui' ? null : brainCaller(req);
+    if (caller.kind !== 'ui' && !brain) return uiOnly(req, res, 'Route change proposals are read by the owner and by the Assistant that made them.');
+    // A brain reads its own session's; the page reads all, and the record of what was decided.
+    const open = proposals().list(brain ? { sessionId: brain.assistantSessionId } : {});
+    const limit = clampInt(req.query.limit, 1, 500, 50);
+    const record = brain ? [] : (proposals().record?.recent?.(limit) || []);
+    res.json({ ok: true, open, record });
+  });
+  router.post('/route-changes/:id/answer', async (req, res) => {
+    if (!requireProposals(res)) return;
+    // Only the user's own approval applies a proposal: the owner's page (this boot's page secret), with none of the
+    // headers an agent's call carries. Not a brain (its credential proves it is one, which is exactly why not), not
+    // a worker, not a local program, and no socket or chat bridge reaches this at all.
+    if (AGENT_ANSWER_HEADERS.some((name) => req.get(name) !== undefined) || callerContext(req).kind !== 'ui') {
+      return uiOnly(req, res, 'A route change is approved or declined by the user, on its card in the Assistant panel.');
+    }
+    // Never from SynaBun's automation browser, even while the owner lets that browser act as the owner: a page an agent
+    // drives must not approve the change of a route that agent asked for (lib/page-session.js fromAutomationBrowser).
+    if (fromAutomationBrowser(pageSession, req)) {
+      return res.status(403).json({ ok: false, code: 'WORKER_BROWSER', error: 'A route change is approved or declined in the owner\'s own browser or the app, never in SynaBun\'s automation browser.' });
+    }
+    try {
+      const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+      res.json(await proposals().answer(req.params.id, { decision: body.decision }, { decidedBy: 'user' }));
+    } catch (error) {
+      if (error?.code && error?.status) return res.status(Number(error.status) || 409).json({ ok: false, code: error.code, error: error.message, message: error.message, ...(error.closed ? { closed: true } : {}), ...(error.retryable ? { retryable: true } : {}), ...(error.proposal ? { proposal: error.proposal } : {}) });
+      sendError(res, error);
+    }
   });
   router.post('/runs/:runId/escalate', orchestrationGuard, async (req, res) => {
     try {
@@ -1219,9 +1229,7 @@ export function createAssistantApi({
     if (agent || isGuestRequest(req) || callerContext(req).kind !== 'ui') { uiOnly(req, res, 'A command\'s output is shown in the user\'s own Assistant panel only.'); return false; }
     // The automation browser verifies as the owner while the owner's setting lets it act as owner; it still never
     // reads what a command printed (review S4): a page an agent drives would hand it to that agent's model.
-    let fromAutomationBrowser = false;
-    try { fromAutomationBrowser = typeof pageSession?.isAutomationBrowser === 'function' && pageSession.isAutomationBrowser(req) === true; } catch { fromAutomationBrowser = true; }
-    if (fromAutomationBrowser) { res.status(403).json({ ok: false, code: 'WORKER_BROWSER', error: 'A command\'s output is shown in the owner\'s own browser or the app, never in SynaBun\'s automation browser.' }); return false; }
+    if (fromAutomationBrowser(pageSession, req)) { res.status(403).json({ ok: false, code: 'WORKER_BROWSER', error: 'A command\'s output is shown in the owner\'s own browser or the app, never in SynaBun\'s automation browser.' }); return false; }
     return true;
   }
   router.get('/sessions/:id/shells', noStore, (req, res) => {
@@ -1632,9 +1640,7 @@ export function createAssistantApi({
     if (['x-synabun-desktop-grant', 'x-synabun-role', 'x-synabun-terminal', 'x-synabun-assistant', 'x-synabun-brain-token'].some((name) => req.get(name))) {
       return res.status(403).json({ ok: false, code: 'UI_ONLY', error: 'Only the user can let the automation browser act as owner.' });
     }
-    let fromAutomationBrowser = false;
-    try { fromAutomationBrowser = typeof pageSession?.isAutomationBrowser === 'function' && pageSession.isAutomationBrowser(req) === true; } catch { fromAutomationBrowser = true; }
-    if (fromAutomationBrowser) return res.status(403).json({ ok: false, code: 'WORKER_BROWSER', error: 'This setting is changed from the owner\'s own browser or the app, never from SynaBun\'s automation browser.' });
+    if (fromAutomationBrowser(pageSession, req)) return res.status(403).json({ ok: false, code: 'WORKER_BROWSER', error: 'This setting is changed from the owner\'s own browser or the app, never from SynaBun\'s automation browser.' });
     if (callerContext(req).kind !== 'ui') return uiOnly(req, res, 'Only the user can let the automation browser act as owner.');
     const value = req.body?.enabled;
     if (typeof value !== 'boolean') return res.status(400).json({ ok: false, code: 'INVALID_VALUE', error: 'enabled must be true or false.' });

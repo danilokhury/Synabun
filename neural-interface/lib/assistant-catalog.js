@@ -104,8 +104,10 @@ function resolvedKey(row) {
 
 // ── moving aliases ───────────────────────────────────────────────────────────
 // "opus", "haiku", "default" name whatever model Claude Code points them at, and
-// that changes with a CLI update. A hidden alias is pinned to the model it named
-// when it was hidden (lib/assistant-hidden-models.js); these say what a row names.
+// that changes with a CLI update. An alias row is its own switch (hiddenModelId):
+// a model that is off never takes it along. An alias the user switched off is
+// pinned to the model it named that day (lib/assistant-hidden-models.js); these
+// say what a row names.
 
 /** A model id without its snapshot date ("claude-haiku-4-5-20251001", "…@20251001"), lower-case: what makes two ids one model. */
 export function modelIdentity(id) {
@@ -462,6 +464,25 @@ export function maritacaRouteGroup({ chatRows = [], opencodeRows = [], hiddenRow
   return { id: 'maritaca', label: 'Maritaca', via: 'opencode', available, hint: available ? null : MARITACA_UNAVAILABLE_HINT, hiddenCount: hidden.length, currency: 'BRL', models };
 }
 
+/**
+ * Why `provider`'s list of switched-off models is unknown right now (its file cannot be read, and neither an
+ * earlier reading nor the copy of the last save knows it), else null. While it is unknown the catalog offers none
+ * of that provider's models, and routing and dispatch refuse it with MODELS_LIST_UNREADABLE (retryable): an
+ * unknown list is never "nothing is off".
+ */
+export function hiddenListUnknown(catalog, provider) {
+  const reason = catalog?.hiddenUnknown?.[provider];
+  return typeof reason === 'string' && reason ? reason : null;
+}
+
+/** The DispatchError-shaped facts for a provider whose list is unknown: { code, status, retryable, message }. */
+export function hiddenListUnknownError(provider, reason) {
+  return {
+    code: 'MODELS_LIST_UNREADABLE', status: 503, retryable: true,
+    message: `${provider}'s list of switched-off models could not be read (${reason}), so none of its models is used until it can be read: SynaBun does not know which ones the owner switched off. Fix or remove the file (Settings shows which), or use another provider.`,
+  };
+}
+
 /** The ids the user hid for `provider` (catalog.hidden, else the older opencodeHidden). */
 function hiddenList(catalog, provider) {
   const map = catalog?.hidden;
@@ -476,25 +497,33 @@ export function listedCount(catalog, provider) {
   return provider === 'opencode' ? Number(catalog?.opencodeListed) || 0 : 0;
 }
 
-/** Is this catalog row one the user hid? (id, id without [1m], or its resolved model). */
+/** Is this catalog row one the user switched off? (Its own id is on the list: nothing else switches a row off.) */
 export function rowIsHidden(catalog, row) {
   return !!(row?.id && hiddenModelId(catalog, row.provider, row.id, { row }));
 }
 
 /**
  * The hidden id (Assistant → Models, or Settings → OpenCode) that `id` names,
- * else null. Case-insensitive. Claude Code / Codex: the id itself, or the
- * model its catalog row resolves to at the same context window (hiding
- * "claude-opus-5-5" hides "opus", hiding "claude-opus-5-5[1m]" hides
- * "opus[1m]"). Context variants hide independently: hiding "opus" leaves
- * "opus[1m]" alone and the other way round; same for "gpt-x" / "gpt-x[extended]".
- * OpenCode: the full "provider/model" id, or a bare model id.
- * An entry with a pin record (catalog.hiddenPins: an alias hidden as the model
- * it named, or that model's own id once the alias moved on) hides its own row
- * only: it never reaches another alias through the resolved model.
+ * else null. Case-insensitive. Every row is its own switch: an id is off only
+ * when that id is on the list.
+ *   Claude Code / Codex / Antigravity: the id itself. An alias row ("default",
+ *   "opus", "haiku[1m]") is off only when the alias is on the list, whatever
+ *   model it names today; a concrete model that is off ("claude-opus-5-5")
+ *   never turns off an alias that names it, and switching an alias off never
+ *   turns off the model behind it. (Until 2026-12-02 a row was also off when
+ *   the model it resolved to was on the list, so `default` went off by itself
+ *   the day Claude Code pointed it at a model the user had switched off.)
+ *   Context variants are separate ids: "opus" / "opus[1m]", "gpt-x" /
+ *   "gpt-x[extended]".
+ *   OpenCode: the full "provider/model" id, or a bare model id.
+ * `row` is taken for the callers that have it; the answer does not depend on
+ * what the row resolves to.
  */
-export function hiddenModelId(catalog, provider, id, { row = null } = {}) {
+export function hiddenModelId(catalog, provider, id, { row: _row = null } = {}) {
   if (!provider || !id) return null;
+  // The provider's list cannot be read and nothing knows it: any of its models may be one the owner switched off,
+  // so none is offered (hiddenListUnknown says why).
+  if (hiddenListUnknown(catalog, provider)) return String(id);
   const hidden = hiddenList(catalog, provider);
   if (!hidden.length) return null;
   const want = canonicalModelId(provider, String(id).trim()).toLowerCase();
@@ -503,14 +532,25 @@ export function hiddenModelId(catalog, provider, id, { row = null } = {}) {
     if (full || want.includes('/')) return full || null;
     return hidden.find((h) => String(h).split('/').slice(1).join('/').toLowerCase() === want) || null;
   }
-  const direct = hidden.find((h) => String(h).toLowerCase() === want);
-  if (direct) return direct;
-  const own = row || [...arr(catalog?.hiddenRows?.[provider]), ...arr(catalog?.models?.[provider])]
-    .find((r) => String(r?.id || '').toLowerCase() === want);
-  const resolved = resolvedKey(own);
-  if (!resolved || resolved === want) return null;
-  const pins = catalog?.hiddenPins?.[provider] || null;
-  return hidden.find((h) => String(h).toLowerCase() === resolved && !pins?.[resolved]) || null;
+  return hidden.find((h) => String(h).toLowerCase() === want) || null;
+}
+
+/**
+ * The alias rows of `rows` that the old rule (above) would have switched off through the model they name, although
+ * the alias itself is not on `hidden`: what came back on the day every row became its own switch. Pure; for the
+ * record of changes and the upgrade note. → [{ id, by }] (`by`: the concrete id on the list).
+ */
+export function aliasesOffByTarget({ hidden = [], pins = {}, rows = [] } = {}) {
+  const list = new Set(arr(hidden).map((id) => String(id).toLowerCase()));
+  const out = [];
+  for (const row of arr(rows)) {
+    const id = String(row?.id || '').toLowerCase();
+    if (!id || list.has(id)) continue;
+    const resolved = resolvedKey(row);
+    if (!resolved || resolved === id || !list.has(resolved) || pins?.[resolved]) continue;
+    out.push({ id: String(row.id), by: resolved });
+  }
+  return out;
 }
 
 /**
@@ -748,6 +788,9 @@ export function compactRow(row) {
  *   lib/assistant-hidden-models.js `reconcile`); its ids and pins replace readHidden's for that build
  * @param {(change:{providers:string[], generatedAt:string})=>void} [deps.onChange] a build listed other
  *   models than the build before it (hiding has its own event and does not count)
+ * @param {(change:{provider:string, off:{id:string,by:string}[], on:{id:string,by:string}[]})=>void} [deps.onHiddenRowsChange]
+ *   rows went off or on between two live builds while the user's list stayed the same (an alias names another
+ *   model now): for the record of changes, never a decision
  * @param {number} [deps.retryMs] how soon a build is redone while Claude Code or Codex gave no verified list
  * @param {boolean} [deps.staleWhileRevalidate] an old build (past its lifetime) is given at once and built
  *   again in the background, one build at a time; only a first build, invalidate() and force wait for one
@@ -760,8 +803,11 @@ export function createAssistantCatalog({
   listAccounts = () => ({}),
   readFilter = () => ({}),
   readHidden = () => [],
+  // → { [provider]: reason } for the providers whose hidden list is unknown (lib/assistant-hidden-models.js unknown()).
+  readHiddenUnknown = () => ({}),
   reconcileHidden = null,
   onChange = null,
+  onAliasOwnSwitch = null,
   ttlMs = 30_000,
   retryMs = 5_000,
   staleWhileRevalidate = false,
@@ -769,6 +815,14 @@ export function createAssistantCatalog({
   log = () => {},
 } = {}) {
   if (typeof fetchJson !== 'function') throw new Error('createAssistantCatalog requires fetchJson');
+  /** { [provider]: reason } for the providers whose hidden list is unknown right now (read live, never cached). */
+  function unknownLists() {
+    let raw = {};
+    try { raw = readHiddenUnknown() || {}; } catch (error) { log('catalog:hidden-unknown-error', error?.message || String(error)); }
+    const out = {};
+    for (const p of CATALOG_PROVIDERS) if (typeof raw[p] === 'string' && raw[p]) out[p] = raw[p];
+    return out;
+  }
   let cache = null;
   let inflight = null;
   // The last verified list Claude Code and Codex gave: what their rows are built
@@ -777,6 +831,27 @@ export function createAssistantCatalog({
   let degradedBuilds = 0;
   let epoch = 0; // bumped by invalidate(): a build that began before it is not kept
   let lastListed = null; // provider → signature of the rows the last build listed
+  // provider → the aliases last reported as on while the model they name is off (said when the set changes, not per build).
+  const lastAliasNote = {};
+
+  /**
+   * Alias rows that are on although the model they name is switched off, per provider with a live list. Every row
+   * is its own switch, so nothing is decided here: it is reported when the set changes (the first build included),
+   * so the record of changes says which aliases the rule before 2026-12-02 would have switched off by themselves.
+   */
+  function aliasesOnOverOffModel(value) {
+    const out = [];
+    for (const p of CATALOG_PROVIDERS) {
+      if (value.sources?.[p] !== 'live') continue;
+      const rows = [...arr(value.models?.[p]), ...arr(value.hiddenRows?.[p])];
+      const aliases = aliasesOffByTarget({ hidden: value.hidden?.[p], pins: value.hiddenPins?.[p], rows });
+      const key = aliases.map((row) => `${row.id.toLowerCase()}>${row.by}`).sort().join('\n');
+      if (lastAliasNote[p] === key) continue;
+      lastAliasNote[p] = key;
+      if (aliases.length) out.push({ provider: p, aliases });
+    }
+    return out;
+  }
 
   // External servers are read degraded here (the catalog only lists): a provider whose MCP configuration
   // cannot be read is reported in `errors`, its rows say `unknown`, and every other provider's servers and
@@ -853,6 +928,7 @@ export function createAssistantCatalog({
       if (Array.isArray(raw)) raw = { opencode: raw };
       return Object.fromEntries(CATALOG_PROVIDERS.map((p) => [p, arr(raw[p]).map(String)]));
     })();
+    const hiddenUnknown = unknownLists();
     const claude = settle('claude-code', claudeModels);
     const codex = settle('codex', codexModels);
     const antigravity = antigravityList(antigravityModels);
@@ -874,10 +950,12 @@ export function createAssistantCatalog({
       antigravity: normalizeAntigravityRows(antigravity.list, { via: antigravity.via }),
     };
     // A hidden alias hides the model it named when it was hidden. With the rows at hand the
-    // store settles that: an alias that moved on is shown again and its old model stays hidden.
+    // store settles that: an alias that moved on is shown again and its old model stays hidden
+    // under its own id (which switches off that model's own row, never another alias).
     const hiddenPins = Object.fromEntries(CATALOG_PROVIDERS.map((p) => [p, {}]));
     if (typeof reconcileHidden === 'function') {
       for (const p of CATALOG_PROVIDERS) {
+        if (hiddenUnknown[p]) continue; // nothing to settle against a list nobody can read
         try {
           const settled = reconcileHidden({ provider: p, rows: all[p], source: sources[p] });
           if (!settled || !Array.isArray(settled.ids)) continue;
@@ -886,7 +964,7 @@ export function createAssistantCatalog({
         } catch (error) { log('catalog:hidden-pins-error', `${p}: ${error?.message || String(error)}`); }
       }
     }
-    const lookup = { hidden, hiddenPins };
+    const lookup = { hidden, hiddenPins, hiddenUnknown };
     const models = {};
     const hiddenRows = {};
     const listedCounts = {};
@@ -894,7 +972,8 @@ export function createAssistantCatalog({
       models[p] = [];
       hiddenRows[p] = [];
       listedCounts[p] = all[p].length;
-      for (const row of all[p]) (hidden[p].length && hiddenModelId(lookup, p, row.id, { row }) ? hiddenRows[p] : models[p]).push(row);
+      // An unknown list holds every row back (hiddenModelId): none is offered, none is lost.
+      for (const row of all[p]) ((hidden[p].length || hiddenUnknown[p]) && hiddenModelId(lookup, p, row.id, { row }) ? hiddenRows[p] : models[p]).push(row);
     }
     const opencode = models.opencode;
     const listedNow = Object.fromEntries(CATALOG_PROVIDERS.map((p) => [p, listedSignature(all[p])]));
@@ -917,7 +996,11 @@ export function createAssistantCatalog({
       // Picker groups that run through another provider: { maritaca: maritacaRouteGroup(...) }.
       routeGroups: { maritaca: maritacaGroup },
       hidden,
-      // provider → { hidden id (lower-case) → { model, variant, label, at, … } }: the entries that hide one row only.
+      // provider → reason, for the providers whose list of switched-off models cannot be read and is known nowhere
+      // (hiddenListUnknown): all of their rows are in hiddenRows, and routing and dispatch refuse them.
+      hiddenUnknown,
+      // provider → { hidden id (lower-case) → { model, variant, label, at, names?, … } }: what an alias entry named when
+      // it was switched off (`names`: what it names now, when that is another model).
       hiddenPins,
       hiddenRows,
       // How each provider's list was obtained: live | stale | fallback | unavailable.
@@ -975,6 +1058,9 @@ export function createAssistantCatalog({
       degradedBuilds = degraded ? degradedBuilds + 1 : 0;
       const ttl = degraded ? Math.min(ttlMs, retryMs * 2 ** (degradedBuilds - 1)) : ttlMs;
       cache = { at: now(), value, ttl: started === epoch ? ttl : 0, current: started === epoch };
+      try {
+        if (typeof onAliasOwnSwitch === 'function') for (const note of aliasesOnOverOffModel(value)) onAliasOwnSwitch(note);
+      } catch (error) { log('catalog:alias-note-error', error?.message || String(error)); }
       if (changedProviders.length && typeof onChange === 'function') {
         try { onChange({ providers: changedProviders, generatedAt: value.generatedAt }); } catch (error) { log('catalog:onchange-error', error?.message || String(error)); }
       }
@@ -1003,9 +1089,9 @@ export function createAssistantCatalog({
    * view 'full' (default): every visible row. view 'brain': compact rows,
    * OpenCode capped; `provider` + `q` narrow the list (agent_catalog search).
    * view 'manage': every row with hidden: true|false and hiddenBy (the list
-   * entry that hides it), plus `archived`: every hidden id per provider with
-   * the rows it covers; listed:false = no current row (still restorable); `pin`
-   * = the model an alias entry was hidden as (see hiddenPins).
+   * entry that switches it off: its own id), plus `archived`: every hidden id
+   * per provider with the row it covers; listed:false = no current row (still
+   * restorable); `pin` = the model an alias entry was hidden as (see hiddenPins).
    */
   async function get({ force = false, deep = false, view = 'full', provider = null, q = null, brain = null, preferences = {} } = {}) {
     const value = await full({ force, deep });
@@ -1033,7 +1119,8 @@ export function createAssistantCatalog({
           return { id, listed: covered.length > 0, group: p === 'opencode' ? String(id).split('/')[0] : null, rows: covered, ...(pin ? { pin } : {}) };
         });
       }
-      return { view: 'manage', generatedAt: value.generatedAt, models, archived, hidden: value.hidden, hiddenPins: value.hiddenPins, listed: value.listed, sources: value.sources };
+      // `unknown`: { provider: reason } for a list that cannot be read; its rows show as off until it can.
+      return { view: 'manage', generatedAt: value.generatedAt, models, archived, hidden: value.hidden, hiddenPins: value.hiddenPins, unknown: { ...(value.hiddenUnknown || {}) }, listed: value.listed, sources: value.sources };
     }
     if (view !== 'brain' && !provider && !q) return value;
     const needle = q ? String(q).toLowerCase() : null;
@@ -1057,16 +1144,21 @@ export function createAssistantCatalog({
   function find(provider, id) { return findModel(peek(), provider, id); }
   /**
    * The hidden id `id` names for `provider`, else null. Works before the first
-   * build (the lists are read directly; alias → resolved matching needs rows).
+   * build (the lists are read directly: an id is off only by its own entry).
    */
   function hiddenId(provider, id) {
+    // Whether a list is unknown is read now, not from the last build: a file that broke since is refused at once.
+    const hiddenUnknown = unknownLists();
+    if (provider && id && hiddenUnknown[provider]) return String(id);
     const value = peek();
     if (value?.hidden) return hiddenModelId(value, provider, id);
     let raw = {};
     try { raw = readHidden() || {}; } catch {}
     if (Array.isArray(raw)) raw = { opencode: raw };
-    return hiddenModelId({ hidden: raw }, provider, id);
+    return hiddenModelId({ hidden: raw, hiddenUnknown }, provider, id);
   }
+  /** Why `provider`'s hidden list is unknown right now, else null (read now, like hiddenId). */
+  function hiddenUnknownReason(provider) { return unknownLists()[provider] || null; }
 
   /** Capabilities of a brain/target model: { vision, tier, price, label, contextWindow, source }. */
   function brainInfo(brain = {}) {
@@ -1093,5 +1185,5 @@ export function createAssistantCatalog({
     return pending ? pending.catch(() => null).then(() => full()) : full();
   }
 
-  return { get, full, peek, find, hiddenId, manageRows, manageSnapshot, brainInfo, invalidate, markStale, refresh };
+  return { get, full, peek, find, hiddenId, hiddenUnknownReason, manageRows, manageSnapshot, brainInfo, invalidate, markStale, refresh };
 }

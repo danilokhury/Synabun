@@ -1,5 +1,6 @@
 import { effectiveInstallName, nameChecks } from './scan-context.js';
-import { scanArtifact, withExternalScans } from './scan.js';
+import { withExternalScans } from './scan.js';
+import { scanArtifactOffThread } from './scan-task.js';
 import { frontmatterData } from './frontmatter.js';
 // ── The managed skill library: complete folders, immutable revisions ──
 // SynaBun's own copy of every skill it manages (owner decision, 2026-10-22): a skill is a whole folder, kept as
@@ -26,8 +27,8 @@ import { frontmatterData } from './frontmatter.js';
 // repository at a requested ref and the commit it resolved to) is kept field by field and checked
 // (normalizeSource), never folded into one string.
 //
-// Everything here is synchronous: the server's one process is the only writer, and a JavaScript turn is never
-// interleaved with another's.
+// The server owns the store. Scans yield to the event loop. Revision and draft writes and
+// installations share a per-skill queue, and each filesystem commit is synchronous.
 
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, unlinkSync } from 'node:fs';
@@ -232,10 +233,11 @@ export function unifiedDiff(before, after, { context = 3 } = {}) {
 /**
  * @param {object} o
  * @param {string} o.dir DATA_HOME/data/skills/library
+ * @param {typeof scanArtifactOffThread} [o.scan]
  * @param {() => string} [o.now]
  * @param {(prefix: string) => string} [o.newId]
  */
-export function createSkillLibrary({ dir, now = () => new Date().toISOString(), newId = (prefix) => `${prefix}_${randomBytes(10).toString('hex')}` }) {
+export function createSkillLibrary({ dir, scan = scanArtifactOffThread, now = () => new Date().toISOString(), newId = (prefix) => `${prefix}_${randomBytes(10).toString('hex')}` }) {
   let shippedNames = () => listSkills().filter((s) => s.origin?.kind === 'bundled').map((s) => s.origin.name || s.name);
   let externalEvidence = () => [];
   function setExternalEvidence(read) { externalEvidence = read; }
@@ -250,18 +252,34 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
     for (const file of files) { const record = readJson(archiveDir, file); if (record?.skill?.skillId === skillId) return record.skill; }
     return { name: fallback || 'unknown', origin: null };
   }
-  function scanFolderEvidence(folder, skill, digest) {
+  // What a scan of these files as this skill is given, and the key the library keeps its answer under.
+  function scanInput(folder, skill, digest) {
     const fm = frontmatterData(folder.files.find((f) => f.path === 'SKILL.md')?.bytes.toString('utf-8') || '').data;
     let name;
     try { name = effectiveInstallName(skill, folder.files); } catch { name = skill.name; }
     const shipped = shippedNames();
     const names = nameChecks(skill, name, shipped);
-    const key = JSON.stringify([digest, name, names]);
-    if (!scanCache.has(key)) {
+    return { key: JSON.stringify([digest, name, names]), input: { type: 'skill', name, files: folder.files, frontmatter: fm, digest, ...names } };
+  }
+  async function scanFolderEvidence(folder, skill, digest) {
+    const { key, input } = scanInput(folder, skill, digest);
+    let record = scanCache.get(key);
+    if (!record) {
+      record = await scan(input);
       if (scanCache.size >= 200) scanCache.clear();
-      scanCache.set(key, scanArtifact({ type: 'skill', name, files: folder.files, frontmatter: fm, digest, ...names }));
+      scanCache.set(key, record);
     }
-    return withExternalScans(structuredClone(scanCache.get(key)), externalEvidence(digest));
+    return withExternalScans(structuredClone(record), externalEvidence(digest));
+  }
+  /**
+   * Warm the scan cache for a subsequent library write using the same bytes and name context.
+   * `skill` is the skill they go to, or what a new one will be ({ name, origin }). Never rejects, changes nothing.
+   */
+  async function prescan({ files, dirs = [] }, skill) {
+    try {
+      const folder = checkFolder({ files, dirs });
+      await scan(scanInput(folder, skill, folderDigest(folder)).input);
+    } catch { /* what is wrong with the files is said by the write itself */ }
   }
   const blobsDir = join(dir, 'blobs');
   const revisionsDir = join(dir, 'revisions');
@@ -356,17 +374,23 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
 
   // ── Revisions ──
 
-  function readRevision(revisionId) {
+  function revisionFolder(revisionId) {
     if (!isRevisionId(revisionId)) return null;
     const rec = readJson(revisionsDir, `${revisionId}.json`);
     if (!rec || rec.schemaVersion !== LIBRARY_SCHEMA || rec.revisionId !== revisionId) return null;
     const folder = { files: rec.manifest.files.map((e) => ({ path: e.path, bytes: getBlob(e.blobId), executable: e.mode === '0755' })), dirs: rec.manifest.dirs || [] };
     if (folderDigest(folder) !== rec.contentDigest) throw new LibraryError(500, 'This revision does not read back as it was written.', 'revision_corrupt');
-    rec.scan = scanFolderEvidence(folder, scanSkill(rec.skillId, rec.scan?.name), rec.contentDigest);
+    return { ...folder, revision: rec };
+  }
+  async function readRevision(revisionId) {
+    const folder = revisionFolder(revisionId);
+    if (!folder) return null;
+    const rec = folder.revision;
+    rec.scan = await scanFolderEvidence(folder, scanSkill(rec.skillId, rec.scan?.name), rec.contentDigest);
     return rec;
   }
-  function getRevision(revisionId) {
-    const rec = readRevision(revisionId);
+  async function getRevision(revisionId) {
+    const rec = await readRevision(revisionId);
     if (!rec) throw new LibraryError(404, 'There is no such revision.', 'revision_not_found');
     return rec;
   }
@@ -377,7 +401,7 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
    * install offers first) where it was, so nothing it proposes is applied by itself.
    * @returns the revision record
    */
-  function putRevision(skillId, { files, dirs = [], parentRevisionId = null, source, author, profiles = [], invocationIntent = null, note = '', asCandidate = false }) {
+  async function putRevision(skillId, { files, dirs = [], parentRevisionId = null, source, author, profiles = [], invocationIntent = null, note = '', asCandidate = false }) {
     const rec = getSkill(skillId);
     const folder = checkFolder({ files, dirs });
     if (parentRevisionId !== null && !rec.revisions.includes(parentRevisionId)) throw new LibraryError(400, 'The parent revision is not one of this skill\'s.', 'invalid_parent');
@@ -391,12 +415,13 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
     const revision = {
       schemaVersion: LIBRARY_SCHEMA, skillId, revisionId, parentRevisionId, contentDigest, entrypoint: 'SKILL.md',
       manifest: { digest: contentDigest, files: entries, dirs: folder.dirs },
-      scan: scanFolderEvidence(folder, rec, contentDigest),
+      scan: await scanFolderEvidence(folder, rec, contentDigest),
       source: normalizeSource(source), author: normalizeAuthor(author),
       profiles: (Array.isArray(profiles) ? profiles : []).filter((p) => p && typeof p.id === 'string').map((p) => ({ id: p.id, version: String(p.version || '') })),
       invocationIntent: invocationIntent && typeof invocationIntent === 'object' ? { user: invocationIntent.user !== false, model: invocationIntent.model !== false } : null,
       note: String(note || '').slice(0, 2000), noteCode: source?.kind === 'bundled' && /^Shipped with SynaBun(?: [\d.]+)?\.$/.test(note) ? 'bundled' : null, createdAt: now(),
     };
+    if (getSkill(skillId).etag !== rec.etag) throw new LibraryError(409, 'The skill changed during the scan.', 'skill_conflict');
     ensure();
     writeConfinedFile(revisionsDir, join(revisionsDir, `${revisionId}.json`), `${JSON.stringify(revision, null, 2)}\n`, { exclusive: true, mode: 0o600 });
     rec.revisions.push(revisionId);
@@ -409,32 +434,44 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
     return revision;
   }
 
-  function listRevisions(skillId) {
-    const rec = getSkill(skillId);
-    return rec.revisions.map((id) => {
+  function damagedRevision(skillId, id, code) {
+    const metadata = readJson(revisionsDir, `${id}.json`);
+    return { ...metadata, revisionId: id, skillId, scan: null, integrity: 'damaged', error: { code } };
+  }
+
+  async function listRevisions(skillId) {
+    const records = [];
+    for (const id of getSkill(skillId).revisions) {
       try {
-        const revision = readRevision(id);
-        if (revision) return { ...revision, integrity: 'intact' };
+        const revision = await readRevision(id);
+        records.push(revision ? { ...revision, integrity: 'intact' } : damagedRevision(skillId, id, 'revision_not_found'));
       } catch (err) {
         if (!['blob_missing', 'blob_corrupt', 'blob_invalid', 'revision_corrupt'].includes(err.code)) throw err;
-        const metadata = readJson(revisionsDir, `${id}.json`);
-        return { ...metadata, revisionId: id, scan: null, integrity: 'damaged', error: { code: err.code } };
+        records.push(damagedRevision(skillId, id, err.code));
       }
-      return { revisionId: id, skillId, scan: null, integrity: 'damaged', error: { code: 'revision_not_found' } };
-    });
+    }
+    return records;
   }
 
   /** A revision's files, read back from their blobs and checked. */
-  function readRevisionFiles(revisionId) {
-    const rev = getRevision(revisionId);
-    const files = rev.manifest.files.map((e) => ({ path: e.path, bytes: getBlob(e.blobId), executable: e.mode === '0755' }));
-    const out = { files, dirs: rev.manifest.dirs || [] };
-    if (folderDigest(out) !== rev.contentDigest) throw new LibraryError(500, 'This revision does not read back as it was written.', 'revision_corrupt');
-    return { ...out, revision: rev };
+  function checkedRevisionFolder(revisionId) {
+    const folder = revisionFolder(revisionId);
+    if (!folder) throw new LibraryError(404, 'There is no such revision.', 'revision_not_found');
+    // This synchronous view supplies bytes or metadata only. Evidence is computed by readRevisionFiles.
+    folder.revision.scan = null;
+    return folder;
+  }
+
+  async function readRevisionFiles(revisionId) {
+    const folder = revisionFolder(revisionId);
+    if (!folder) throw new LibraryError(404, 'There is no such revision.', 'revision_not_found');
+    const rec = folder.revision;
+    rec.scan = await scanFolderEvidence(folder, scanSkill(rec.skillId, rec.scan?.name), rec.contentDigest);
+    return folder;
   }
 
   function readRevisionFile(revisionId, path) {
-    const rev = getRevision(revisionId);
+    const { revision: rev } = checkedRevisionFolder(revisionId);
     const entry = rev.manifest.files.find((e) => e.path === path);
     if (!entry) throw new LibraryError(404, 'This revision has no such file.', 'file_not_found');
     return { entry, bytes: getBlob(entry.blobId) };
@@ -475,10 +512,10 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
   // ── Creating skills ──
 
   /** A new skill from whole files: the skill, and its first revision as `latest`. */
-  function createSkill({ name, files, dirs = [], source, author, origin = null, profiles = [], invocationIntent = null, note = '' }) {
+  async function createSkill({ name, files, dirs = [], source, author, origin = null, profiles = [], invocationIntent = null, note = '' }) {
     checkFolder({ files, dirs });
     const rec = newSkill({ name, origin: origin || { kind: normalizeSource(source).kind }, author });
-    const revision = putRevision(rec.skillId, { files, dirs, source, author, profiles, invocationIntent, note });
+    const revision = await withSkillLock(rec.skillId, () => putRevision(rec.skillId, { files, dirs, source, author, profiles, invocationIntent, note }));
     return { skill: getSkill(rec.skillId), revision };
   }
 
@@ -497,7 +534,8 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
   function archiveSkill(skillId, { expectedEtag = null, by = 'owner', reason = '' } = {}) {
     const rec = getSkill(skillId);
     if (expectedEtag !== null && expectedEtag !== rec.etag) throw new LibraryError(409, 'The skill changed since it was read.', 'skill_conflict', { currentEtag: rec.etag });
-    const draft = rec.pointers.draft ? readDraft(rec.pointers.draft) : null;
+    if (pending.has(skillId)) throw new LibraryError(409, 'The skill has an operation in progress.', 'skill_conflict');
+    const draft = rec.pointers.draft ? draftRecord(rec.pointers.draft) : null;
     const archivedAt = now();
     mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
     // One file per deletion (a name of its own: an earlier attempt that stopped half way is never written over).
@@ -519,7 +557,7 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
     return names.map((n) => {
       const rec = readJson(archiveDir, n);
       if (!rec?.skill?.skillId) return null;
-      const revisions = (Array.isArray(rec.skill.revisions) ? rec.skill.revisions : []).filter((id) => isRevisionId(id) && readRevision(id)).length;
+      const revisions = (Array.isArray(rec.skill.revisions) ? rec.skill.revisions : []).filter((id) => isRevisionId(id) && revisionFolder(id)).length;
       return { skillId: rec.skill.skillId, name: rec.skill.name, archivedAt: rec.archivedAt, archivedBy: rec.archivedBy, archived: n, revisions };
     }).filter(Boolean).sort((a, b) => String(b.archivedAt).localeCompare(String(a.archivedAt)));
   }
@@ -542,7 +580,7 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
     skill.log = [...(Array.isArray(skill.log) ? skill.log : []), { at: now(), by: 'owner', action: 'restored', note: `restored from the archive (deleted ${rec.archivedAt})` }].slice(-200);
     skill.etag = (Number(skill.etag) || 0) + 1;
     ensure();
-    if (rec.draft?.draftId && !readDraft(rec.draft.draftId)) writeJson(join(draftsDir, `${rec.draft.draftId}.json`), rec.draft);
+    if (rec.draft?.draftId && !draftRecord(rec.draft.draftId)) writeJson(join(draftsDir, `${rec.draft.draftId}.json`), rec.draft);
     else if (!rec.draft?.draftId) skill.pointers = { ...skill.pointers, draft: null };
     saveSkill(skill);
     try { unlinkSync(join(archiveDir, entry.archived)); } catch { /* the record is back: an archive file left behind is listed no more than once */ }
@@ -551,26 +589,33 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
 
   // ── Drafts ──
 
-  function readDraft(draftId) {
+  function draftRecord(draftId) {
     if (!isDraftId(draftId)) return null;
     const rec = readJson(draftsDir, `${draftId}.json`);
     if (!rec || rec.schemaVersion !== LIBRARY_SCHEMA || rec.draftId !== draftId) return null;
-    const folder = { files: rec.files.map((f) => ({ path: f.path, bytes: getBlob(f.blobId), executable: !!f.executable })), dirs: rec.dirs };
-    rec.scan = scanFolderEvidence(folder, getSkill(rec.skillId), folderDigest(folder));
     return rec;
   }
-  function getDraft(draftId) {
-    const rec = readDraft(draftId);
-    if (!rec) throw new LibraryError(404, 'There is no such draft.', 'draft_not_found');
+  function draftFolder(rec) {
+    return { files: rec.files.map((f) => ({ path: f.path, bytes: getBlob(f.blobId), executable: !!f.executable })), dirs: rec.dirs };
+  }
+  async function readDraft(draftId) {
+    const rec = draftRecord(draftId);
+    if (!rec) return null;
+    const folder = draftFolder(rec);
+    rec.scan = await scanFolderEvidence(folder, getSkill(rec.skillId), folderDigest(folder));
     return rec;
+  }
+  async function getDraft(draftId) {
+    return (await readDraftFiles(draftId)).draft;
   }
   const draftTag = (files, dirs) => sha256(JSON.stringify([files.map((f) => [f.path, f.blobId, !!f.executable]), dirs]));
-  function saveDraft(rec) {
+  async function saveDraft(rec) {
     ensure();
     rec.updatedAt = now();
     rec.etag = draftTag(rec.files, rec.dirs);
-    const folder = { files: rec.files.map((f) => ({ path: f.path, bytes: getBlob(f.blobId), executable: !!f.executable })), dirs: rec.dirs };
-    rec.scan = scanFolderEvidence(folder, getSkill(rec.skillId), folderDigest(folder));
+    const folder = draftFolder(rec);
+    rec.scan = await scanFolderEvidence(folder, getSkill(rec.skillId), folderDigest(folder));
+    getSkill(rec.skillId);
     writeJson(join(draftsDir, `${rec.draftId}.json`), rec);
     return rec;
   }
@@ -579,7 +624,7 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
    * An editable workspace. Over a skill (from its `latest`, or `baseRevisionId`), or a new skill with `name` and
    * `files`. A new skill's record exists from here on, without revisions until the first snapshot.
    */
-  function createDraft({ skillId = null, baseRevisionId = null, name = '', files = null, dirs = [], author, origin = null }) {
+  function draftFor({ skillId = null, baseRevisionId = null, name = '', files = null, dirs = [], author, origin = null }) {
     let rec;
     let base = null;
     let entries = [];
@@ -589,7 +634,7 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
       base = baseRevisionId || rec.pointers.latest;
       if (base) {
         if (!rec.revisions.includes(base)) throw new LibraryError(400, 'That revision is not one of this skill\'s.', 'invalid_revision');
-        const rev = getRevision(base);
+        const rev = checkedRevisionFolder(base).revision;
         entries = rev.manifest.files.map((e) => ({ path: e.path, blobId: e.blobId, executable: e.mode === '0755' }));
         folders = rev.manifest.dirs || [];
       }
@@ -602,12 +647,28 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
     }
     const draftId = newId('drf');
     if (!isDraftId(draftId)) throw new LibraryError(500, 'Bad draft id.', 'bad_id');
-    const draft = saveDraft({
+    return {
       schemaVersion: LIBRARY_SCHEMA, draftId, skillId: rec.skillId, baseRevisionId: base, files: entries, dirs: folders,
-      createdAt: now(), updatedAt: now(), createdBy: normalizeAuthor(author), etag: null,
-    });
-    setPointer(rec.skillId, 'draft', draftId, { by: normalizeAuthor(author).kind, reason: 'draft opened', allowProtected: 'internal' });
+      createdAt: now(), updatedAt: now(), createdBy: normalizeAuthor(author), etag: draftTag(entries, folders), scan: null,
+    };
+  }
+  function pointToDraft(draft) {
+    setPointer(draft.skillId, 'draft', draft.draftId, { by: draft.createdBy.kind, reason: 'draft opened', allowProtected: 'internal' });
     return draft;
+  }
+
+  async function createDraft(options) {
+    if (options.skillId) return withSkillLock(options.skillId, async () => pointToDraft(await saveDraft(draftFor(options))));
+    const draft = draftFor(options);
+    return withSkillLock(draft.skillId, async () => pointToDraft(await saveDraft(draft)));
+  }
+
+  // Recovery during process shutdown must persist partial work before exit. Every draft read
+  // computes current evidence before returning it, including a draft saved here without evidence.
+  function keepInterruptedDraft(options) {
+    const draft = draftFor(options);
+    writeJson(join(draftsDir, `${draft.draftId}.json`), draft);
+    return pointToDraft(draft);
   }
 
   /**
@@ -615,8 +676,8 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
    * { op: 'mkdir', path }, { op: 'rename', from, to }. `expectedEtag` must be the draft's: a stale one is refused (409).
    * The whole result is checked as a folder before anything is kept.
    */
-  function patchDraft(draftId, { expectedEtag, ops }) {
-    const draft = getDraft(draftId);
+  async function patchDraft(draftId, { expectedEtag, ops }) {
+    const draft = await getDraft(draftId);
     if (typeof expectedEtag !== 'string' || expectedEtag !== draft.etag) throw new LibraryError(409, 'The draft changed since it was read.', 'draft_conflict', { currentEtag: draft.etag });
     if (!Array.isArray(ops) || !ops.length || ops.length > 500) throw new LibraryError(400, 'A change is a list of 1 to 500 operations.', 'invalid_ops');
     const files = new Map(draft.files.map((f) => [f.path, { ...f }]));
@@ -677,26 +738,33 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
   }
 
   /** The files of a draft, read back from their blobs. */
-  function readDraftFiles(draftId) {
-    const draft = getDraft(draftId);
-    return { files: draft.files.map((f) => ({ path: f.path, bytes: getBlob(f.blobId), executable: !!f.executable })), dirs: draft.dirs, draft };
+  function draftContents(draftId) {
+    const rec = draftRecord(draftId);
+    if (!rec) throw new LibraryError(404, 'There is no such draft.', 'draft_not_found');
+    return draftFolder(rec);
+  }
+  async function readDraftFiles(draftId) {
+    const draft = draftRecord(draftId);
+    if (!draft) throw new LibraryError(404, 'There is no such draft.', 'draft_not_found');
+    const folder = draftFolder(draft);
+    draft.scan = await scanFolderEvidence(folder, getSkill(draft.skillId), folderDigest(folder));
+    return { ...folder, draft };
   }
 
   /** Freeze a draft as a revision (its parent: the draft's base). The draft goes on over the new revision. */
-  function snapshotDraft(draftId, { expectedEtag, source, author, profiles = [], invocationIntent = null, note = '' }) {
-    const draft = getDraft(draftId);
+  async function snapshotDraft(draftId, { expectedEtag, source, author, profiles = [], invocationIntent = null, note = '' }) {
+    const { files, dirs, draft } = await readDraftFiles(draftId);
     if (typeof expectedEtag !== 'string' || expectedEtag !== draft.etag) throw new LibraryError(409, 'The draft changed since it was read.', 'draft_conflict', { currentEtag: draft.etag });
-    const { files, dirs } = readDraftFiles(draftId);
     const rec = getSkill(draft.skillId);
     // A snapshot of exactly the base's bytes is that revision: nothing new is made.
     if (draft.baseRevisionId) {
-      const base = getRevision(draft.baseRevisionId);
+      const base = await getRevision(draft.baseRevisionId);
       if (base.contentDigest === folderDigest({ files, dirs })) return { revision: base, unchanged: true };
     }
-    const revision = putRevision(rec.skillId, { files, dirs, parentRevisionId: draft.baseRevisionId, source: source || { kind: 'draft' }, author, profiles, invocationIntent, note });
-    const again = getDraft(draftId);
-    again.baseRevisionId = revision.revisionId;
-    saveDraft(again);
+    const revision = await putRevision(rec.skillId, { files, dirs, parentRevisionId: draft.baseRevisionId, source: source || { kind: 'draft' }, author, profiles, invocationIntent, note });
+    draft.baseRevisionId = revision.revisionId;
+    draft.updatedAt = now();
+    writeJson(join(draftsDir, `${draftId}.json`), draft);
     return { revision, unchanged: false };
   }
 
@@ -737,7 +805,7 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
 
   /** What changed from one revision to another, file by file, with a line diff of text files. */
   function diffRevisions(fromId, toId, opts = {}) {
-    const a = getRevision(fromId); const b = getRevision(toId);
+    const a = checkedRevisionFolder(fromId).revision; const b = checkedRevisionFolder(toId).revision;
     const read = (e) => getBlob(e.blobId);
     const { files, unchanged } = diffEntries(a.manifest.files, b.manifest.files, read, read, opts);
     return {
@@ -752,7 +820,7 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
    * @param {string} fromId @param {{ files: {path, bytes, executable}[], dirs?: string[] }} folder @param {{ path?: string }} [about]
    */
   function diffRevisionFolder(fromId, folder, about = {}, opts = {}) {
-    const a = getRevision(fromId);
+    const a = checkedRevisionFolder(fromId).revision;
     const checked = checkFolder({ files: folder.files, dirs: folder.dirs || [] });
     const entries = checked.files.map((f) => ({ path: f.path, digest: sha256(f.bytes), bytes: f.bytes.length, mode: f.executable ? '0755' : '0644', ...describeBytes(f.bytes), data: f.bytes }));
     const { files, unchanged } = diffEntries(a.manifest.files, entries, (e) => getBlob(e.blobId), (e) => e.data, opts);
@@ -772,23 +840,23 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
    * @param {{ name: string, files, dirs }[]} shipped what PACKAGE_ROOT/skills holds now (read without following links)
    * @returns {{ name, skillId, revisionId, changed: boolean, created: boolean }[]}
    */
-  function syncBundled(shipped, { appVersion = '' } = {}) {
+  async function syncBundled(shipped, { appVersion = '' } = {}) {
     const out = [];
     for (const item of shipped) {
       const digest = folderDigest(item);
       let rec = findSkill((s) => s.origin?.kind === 'bundled' && s.origin?.name === item.name);
       const source = { kind: 'bundled', name: item.name, appVersion: String(appVersion || ''), digest, uri: `synabun://bundled/${encodeURIComponent(item.name)}` };
       if (!rec) {
-        const created = createSkill({ name: item.name, files: item.files, dirs: item.dirs, source, author: { kind: 'system' }, origin: { kind: 'bundled', name: item.name }, note: 'Shipped with SynaBun.' });
+        const created = await createSkill({ name: item.name, files: item.files, dirs: item.dirs, source, author: { kind: 'system' }, origin: { kind: 'bundled', name: item.name }, note: 'Shipped with SynaBun.' });
         rec = created.skill;
         setPointer(rec.skillId, 'upstream', created.revision.revisionId, { by: 'system', reason: 'shipped with SynaBun', allowProtected: 'bundled' });
         setPointer(rec.skillId, 'approved', created.revision.revisionId, { by: 'system', reason: 'shipped with SynaBun', allowProtected: 'review' });
         out.push({ name: item.name, skillId: rec.skillId, revisionId: created.revision.revisionId, changed: true, created: true });
         continue;
       }
-      const current = rec.pointers.upstream ? readRevision(rec.pointers.upstream) : null;
+      const current = rec.pointers.upstream ? revisionFolder(rec.pointers.upstream)?.revision : null;
       if (current && current.contentDigest === digest) { out.push({ name: item.name, skillId: rec.skillId, revisionId: current.revisionId, changed: false, created: false }); continue; }
-      const revision = putRevision(rec.skillId, { files: item.files, dirs: item.dirs, parentRevisionId: rec.pointers.upstream, source, author: { kind: 'system' }, note: `Shipped with SynaBun${appVersion ? ` ${appVersion}` : ''}.` });
+      const revision = await withSkillLock(rec.skillId, () => putRevision(rec.skillId, { files: item.files, dirs: item.dirs, parentRevisionId: rec.pointers.upstream, source, author: { kind: 'system' }, note: `Shipped with SynaBun${appVersion ? ` ${appVersion}` : ''}.` }));
       setPointer(rec.skillId, 'upstream', revision.revisionId, { by: 'system', reason: 'a new version shipped with SynaBun', allowProtected: 'bundled' });
       out.push({ name: item.name, skillId: rec.skillId, revisionId: revision.revisionId, changed: true, created: false });
     }
@@ -800,14 +868,27 @@ export function createSkillLibrary({ dir, now = () => new Date().toISOString(), 
     return { skills: skills.length, revisions: skills.reduce((n, s) => n + s.revisions.length, 0) };
   }
 
+  // Only one revision or draft mutation for a skill may span a worker scan at once.
+  const pending = new Map();
+  function withSkillLock(key, run) {
+    const previous = pending.get(key) || Promise.resolve();
+    const work = previous.catch(() => {}).then(run);
+    pending.set(key, work);
+    return work.finally(() => { if (pending.get(key) === work) pending.delete(key); });
+  }
+  function editDraft(fn, id, options) {
+    return withSkillLock(draftRecord(id)?.skillId || id, () => fn(id, options));
+  }
   return {
-    setShippedNames, setExternalEvidence,
+    setShippedNames, setExternalEvidence, withSkillLock, damagedRevision,
     paths: { dir, blobsDir, revisionsDir, skillsDir, draftsDir, archiveDir },
     putBlob, getBlob,
-    getSkill, readSkill, listSkills, findSkill, createSkill, labelsOf, archiveSkill, listArchived, restoreSkill,
-    getRevision, readRevision, putRevision, listRevisions, readRevisionFiles, readRevisionFile,
+    getSkill, readSkill, listSkills, findSkill, createSkill, labelsOf, archiveSkill, listArchived, restoreSkill, prescan,
+    getRevision, readRevision, putRevision: (id, options) => withSkillLock(id, () => putRevision(id, options)), listRevisions, readRevisionFiles, checkedRevisionFolder, readRevisionFile,
     setPointer,
-    createDraft, getDraft, readDraft, patchDraft, readDraftFiles, snapshotDraft,
+    createDraft,
+    draftContents, keepInterruptedDraft, getDraft, readDraft, patchDraft: (id, options) => editDraft(patchDraft, id, options), readDraftFiles,
+    snapshotDraft: (id, options) => editDraft(snapshotDraft, id, options),
     diffRevisions, diffRevisionFolder, syncBundled, stats,
   };
 }

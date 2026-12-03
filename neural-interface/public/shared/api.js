@@ -1540,7 +1540,17 @@ export function fetchSkillUsage() { return skillsV2('/usage'); }
 export function clearSkillUsage() { return skillsV2('/usage', { method: 'DELETE', body: {} }); }
 export function fetchSkillHealth() { return skillsV2('/health'); }
 export function checkSkillHealth() { return skillsV2('/health/check', { method: 'POST', body: {} }); }
-export function fetchSkillDiscover() { return skillsV2('/discover'); }
+// The catalog (docs/skills-studio.md → Discover): `q`, the filters (provider, kind, category, publisher, installState,
+// sourceId: one value or several comma-separated), `sort`, `order`, `offset`, `limit`, `children` (the skills inside
+// plugins as rows of their own), `fresh: 0` to read without starting the background refresh of a stale source.
+export function fetchSkillDiscover(params = {}) { return skillsV2(`/discover${query(params)}`); }
+export function fetchSkillDiscoverItem(itemId) { return skillsV2(`/discover/items/${enc(itemId)}`); }
+// The store's one sheet: prepare (stages, scans, plans; installs nothing), then the owner's confirming install.
+export function manageSkillDiscover(itemId, phase, action, confirmDigest) {
+  return skillsV2(`/discover/items/${enc(itemId)}/action/${phase}`, { method: 'POST', body: { action, confirmDigest } });
+}
+export function prepareSkillDiscover(itemId, { targets = null, idempotencyKey = null } = {}) { return skillsV2(`/discover/items/${enc(itemId)}/prepare`, { method: 'POST', body: targets ? { targets } : {}, ...(idempotencyKey ? { idempotencyKey } : {}) }); }
+export function installSkillDiscover(itemId, body) { return skillsV2(`/discover/items/${enc(itemId)}/install`, { method: 'POST', body }); }
 export function refreshSkillDiscover(sourceId) { return skillsV2('/discover/refresh', { method: 'POST', body: { sourceId } }); }
 export function importSkillDiscoverCatalog(sourceId, entries) { return skillsV2('/discover/catalog', { method: 'POST', body: { sourceId, entries } }); }
 export function stageSkillDiscover(itemId) { return skillsV2('/discover/stage', { method: 'POST', body: { itemId } }); }

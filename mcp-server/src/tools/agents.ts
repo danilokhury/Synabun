@@ -3,6 +3,7 @@ import { z } from 'zod/v3';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as ni from '../services/neural-interface.js';
 import { callerRole } from '../services/identity.js';
+import { computerWords } from '../services/computer-platform.js';
 import { text } from './response.js';
 
 // ═══════════════════════════════════════════
@@ -22,6 +23,7 @@ export const AGENT_TOOL_NAMES = [
   'agent_catalog', 'agent_list', 'agent_route', 'agent_clarify', 'agent_dispatch', 'agent_status', 'agent_read',
   'agent_send', 'agent_wait', 'agent_stop', 'agent_focus', 'agent_usage',
   'agent_team', // agents-p4
+  'agent_models',
 ] as const;
 
 // Worker providers. Every one can also be the Assistant's brain; Antigravity (Google's agy CLI) runs both over ACP.
@@ -131,7 +133,7 @@ export const agentDispatchSchema = {
   task_class: z.enum(TASK_CLASSES).optional().describe('Task class, used when this dispatch has no route_id (with one, it must match the route\'s image_gen / video_gen / design class or neither).'),
   confidence: z.number().min(0).max(1).optional().describe('Your confidence in the model choice, used when this dispatch has no route_id.'),
   uses_computer: z.boolean().optional().describe(
-    'true when the worker must operate desktop apps on this Mac (the computer tools): one computer run at a time, a vision-capable model, capability read-only or workspace. Requires the Computer toggle on.'
+    `true when the worker must operate desktop apps on this ${computerWords().machine} (the computer tools): one computer run at a time, a vision-capable model, capability read-only or workspace. Requires the Computer toggle on.`
   ),
   agent: z.string().max(60).optional().describe('OpenCode only: the agent to run (default "build" at every capability, including read-only). Use "plan" only for an explicitly requested planning workflow; capability enforces read-only.'),
   agent_ref: z.string().min(1).max(140).optional().describe(
@@ -279,6 +281,26 @@ export const agentUsageSchema = {
   run_id: optionalId('Show only this agent row with the task header; with task "all", that run\'s tokens over every task it worked in.'),
 };
 
+/** agent_models: what it does. */
+export const AGENT_MODELS_ACTIONS = ['list', 'switch', 'propose_route'] as const;
+/** How many models one `switch` names (the server's ASSISTANT_SWITCH_MAX). */
+export const AGENT_MODELS_SWITCH_MAX = 20;
+const modelIdList = (purpose: string) => z.array(z.string().min(1).max(300)).min(1).max(AGENT_MODELS_SWITCH_MAX).optional().describe(purpose);
+
+export const agentModelsSchema = {
+  action: z.enum(AGENT_MODELS_ACTIONS).describe('"list": every model with whether it is on or off in the user\'s Models list. "switch": switch named models on and / or off, only when the user asked for exactly that. "propose_route": propose a change of ONE task class\'s saved route; the user approves it on a card.'),
+  provider: z.enum(PROVIDERS).optional().describe('list: only this provider. switch: the provider the ids belong to (needed only when an id exists on two providers). propose_route: the provider of the route you propose (required).'),
+  on: modelIdList('switch: model ids to switch ON (make available again). Ids as agent_models "list" shows them.'),
+  off: modelIdList('switch: model ids to switch OFF. An alias (default, opus) is its own switch: it does not switch off the model it names, and the other way round.'),
+  assistant_session_id: optionalId('propose_route: your ASSISTANT_SESSION_ID (the card appears in that conversation).'),
+  task_class: z.enum(TASK_CLASSES).optional().describe('propose_route: the task class whose saved route you propose to change (not "chat": chat has no saved route).'),
+  model: z.string().min(1).max(200).optional().describe('propose_route: the model id to save (required; one that agent_catalog lists for the provider and that is switched on).'),
+  effort: z.string().min(1).max(40).optional().describe('propose_route: the effort to save with it (one the model takes; left out: the model\'s default).'),
+  account_id: z.string().min(1).max(64).optional().describe('propose_route (claude-code / codex): the account to save: an id from agent_catalog accounts, or "auto" (the signed-in subscription with most usage left). Left out: the workers\' default account.'),
+  kind: z.enum(['direct', 'dispatch']).optional().describe('propose_route: "dispatch" (a worker, the default) or "direct" (here, only on your own provider).'),
+  reason: z.string().min(1).max(240).optional().describe('switch: one line on why, kept in the record. propose_route: one line the user reads on the card (required), for example "Codex is limited until 06:01".'),
+};
+
 // ── Descriptions (routing instructions) ──
 
 export const agentCatalogDescription =
@@ -397,6 +419,13 @@ export type AgentWaitArgs = z.infer<z.ZodObject<typeof agentWaitSchema>>;
 export type AgentStopArgs = z.infer<z.ZodObject<typeof agentStopSchema>>;
 export type AgentFocusArgs = z.infer<z.ZodObject<typeof agentFocusSchema>>;
 export type AgentUsageArgs = z.infer<z.ZodObject<typeof agentUsageSchema>>;
+export type AgentModelsArgs = z.infer<z.ZodObject<typeof agentModelsSchema>>;
+
+export const agentModelsDescription =
+  'The user\'s Models list and saved routes, for the two changes you may make on their word. '
+  + 'action "list": every model per provider with on / off (agent_catalog shows only the ones that are on), and what is on the off list. '
+  + 'action "switch": switch models on (`on`) and / or off (`off`) in the Models list. Only when the user asked you to switch those models in this conversation: never on your own judgment, never to get around a refusal, never more models than they named. SynaBun records it as made by you and shows it in the conversation. Every row is its own switch: an alias such as "default" or "opus" does not switch off the model it names, nor the other way round. '
+  + 'action "propose_route": when a saved route cannot run (its model or account is out of usage and a route result says a route change can be proposed, or the user asks you to change a saved route), propose ONE task class\'s new saved route: task_class, provider, model, optional effort / account_id, and a one-line reason. The user gets an approval card (current route, proposed route, reason, usage left on the proposed account); only they can approve it. End your turn after proposing: the answer arrives as a [SynaBun Mailbox] route_change_decided event. On "approved" route the waiting task again with agent_route and carry on; on "declined" or "overtaken" nothing was changed. The change is an ordinary saved route: it stays until the user changes it. A second proposal for the same class replaces the open one. Refused with a reason for a model that is switched off, unknown or cannot do the class, and for an account that is out of usage itself.';
 
 function json(result: unknown): ToolResult {
   return text(JSON.stringify(result, null, 2));
@@ -785,6 +814,64 @@ export function handleAgentTeam(args: AgentTeamArgs): Promise<ToolResult> {
 
 // ── Registration ──
 
+/** One row of agent_models "list": what a brain needs to name a model and see its state. */
+function compactManagedModel(row: any) {
+  return {
+    id: row?.id ?? null, label: row?.label ?? null, on: row?.hidden !== true,
+    ...(row?.context ? { context: row.context } : {}), ...(row?.tier ? { tier: row.tier } : {}),
+    ...(row?.upstream && row.upstream !== row.id ? { names: row.upstream } : {}),
+    ...(row?.status && row.status !== 'active' ? { status: row.status } : {}),
+  };
+}
+
+/**
+ * agent_models: the Models list (list / switch) and a saved-route change proposal (propose_route). The server owns
+ * every rule: a switch is taken only from the Assistant's own brain (its launch credential) and recorded as its own;
+ * a proposal is a card only the user can approve.
+ */
+export function handleAgentModels(args: AgentModelsArgs): Promise<ToolResult> {
+  return guarded(async () => {
+    if (args.action === 'list') {
+      const answer = await ni.assistantModelsList(args.provider);
+      if (answer.ok !== true) return json(answer);
+      const models = answer.models && typeof answer.models === 'object' ? answer.models as Record<string, unknown[]> : {};
+      const archived = answer.archived && typeof answer.archived === 'object' ? answer.archived as Record<string, any[]> : {};
+      const out: Record<string, unknown> = {};
+      for (const [provider, rows] of Object.entries(models)) {
+        const list = Array.isArray(rows) ? rows.map(compactManagedModel) : [];
+        // Off-list entries no row covers (a model the provider no longer lists): still switched off, still restorable.
+        const unlisted = (Array.isArray(archived[provider]) ? archived[provider] : []).filter((a) => a && a.listed === false).map((a) => String(a.id));
+        out[provider] = { on: list.filter((m) => m.on).length, off: list.filter((m) => !m.on).length, models: list, ...(unlisted.length ? { offNotListed: unlisted } : {}) };
+      }
+      return json({ ok: true, providers: out, sources: answer.sources ?? null, note: 'Every row is its own switch. Switch with action "switch" only when the user asked for it.' });
+    }
+    if (args.action === 'switch') {
+      const on = Array.isArray(args.on) ? args.on : [];
+      const off = Array.isArray(args.off) ? args.off : [];
+      if (!on.length && !off.length) return invalid('switch needs `on` and / or `off`: the model ids the user asked you to switch.');
+      if (on.length + off.length > AGENT_MODELS_SWITCH_MAX) return invalid(`switch takes at most ${AGENT_MODELS_SWITCH_MAX} model ids in one call.`);
+      const answer = await ni.assistantModelsSwitch({ provider: args.provider, show: on, hide: off, reason: args.reason });
+      if (answer.ok !== true) return json(answer);
+      return json({
+        ok: true, changed: answer.changed === true, applied: answer.applied ?? [],
+        switchedOff: answer.added ?? {}, switchedOn: answer.removed ?? {},
+        next: answer.changed === true
+          ? 'Done and recorded as your change; the conversation shows it. Say in one line what you switched.'
+          : 'Nothing changed: those models were already in that state. Say so in one line.',
+      });
+    }
+    // propose_route
+    if (!args.assistant_session_id) return invalid('propose_route needs assistant_session_id (your ASSISTANT_SESSION_ID).');
+    if (!args.task_class) return invalid('propose_route needs task_class: the task class whose saved route you propose to change.');
+    if (!args.provider || !args.model) return invalid('propose_route needs provider and model: the route you propose to save.');
+    if (!args.reason) return invalid('propose_route needs reason: one line the user reads on the card (for example "Codex is limited until 06:01").');
+    return json(await ni.assistantProposeRouteChange({
+      assistantSessionId: args.assistant_session_id, task_class: args.task_class, provider: args.provider, model: args.model,
+      effort: args.effort, account_id: args.account_id, kind: args.kind, reason: args.reason,
+    }));
+  });
+}
+
 /**
  * Register the agent_* tools on a server. Returned handles are stored as the
  * `agents` tool group so ToolRuntime can gate them on the caller role.
@@ -810,5 +897,6 @@ export function registerAgentTools(server: McpServer) {
     server.tool('agent_focus',    agentFocusDescription,    agentFocusSchema,    (args) => handleAgentFocus(args)),
     server.tool('agent_usage',    agentUsageDescription,    agentUsageSchema,    (args) => handleAgentUsage(args)),
     server.tool('agent_team',     agentTeamDescription,     agentTeamSchema,     (args) => handleAgentTeam(args)), // agents-p4
+    server.tool('agent_models',   agentModelsDescription,   agentModelsSchema,   (args) => handleAgentModels(args)),
   ];
 }

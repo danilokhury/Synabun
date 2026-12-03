@@ -343,7 +343,7 @@ export function createSkillCreations({
     stopWatching(ctl);
     if (ctl.cancelled) return finishCancelled(job, ctl);
     update(job, { state: 'submitting' }, ['submitting', job.request.submit ? 'Adding it to the library and the Review queue.' : 'Adding it to the library.']);
-    const landed = land(job, read);
+    const landed = await land(job, read);
     update(job, { state: 'done', result: landed, finishedAt: iso(now()) }, ['done', landed.reviewId ? `In Review as ${landed.name}.` : `Saved as the draft ${landed.name}.`]);
     live.delete(job.jobId);
   }
@@ -595,7 +595,7 @@ export function createSkillCreations({
   }
 
   /** The draft into the library: a new skill (or a new revision of the library skill it improves), then Review. */
-  function land(job, read) {
+  async function land(job, read) {
     const run = job.run || {};
     const author = { kind: 'agent', ...(run.provider ? { provider: run.provider } : {}), ...(run.model || job.target?.model ? { model: run.model || job.target.model } : {}), ...(run.runId ? { runId: run.runId } : {}) };
     const source = { kind: 'assistant', uri: `synabun://skill-creations/${job.jobId}`, name: job.request.sources.map((s) => s.kind).join('+') || 'describe' };
@@ -611,10 +611,10 @@ export function createSkillCreations({
       // An improvement of a library skill: its next revision (over its latest), reviewed against what was approved.
       // The owner's own draft of it, and its draft pointer, are left as they are: nothing they typed is replaced.
       skillId = updates;
-      const latest = existing.pointers.latest ? library.getRevision(existing.pointers.latest) : null;
+      const latest = existing.pointers.latest ? await library.getRevision(existing.pointers.latest) : null;
       if (latest && latest.contentDigest === folderDigest({ files, dirs: read.dirs })) throw new CreationError(422, 'The worker returned the skill as it already is: there is nothing to review.', 'draft_unchanged');
       const lintNow = service.lintFolder({ files, dirs: read.dirs }, { folderName: name });
-      revision = library.putRevision(skillId, { files, dirs: read.dirs, parentRevisionId: latest?.revisionId || null, source, author, invocationIntent: lintNow.invocation, note: `Drafted with AI (${job.jobId}).` });
+      revision = await library.putRevision(skillId, { files, dirs: read.dirs, parentRevisionId: latest?.revisionId || null, source, author, invocationIntent: lintNow.invocation, note: `Drafted with AI (${job.jobId}).` });
       notes.push(`A new version of the library skill ${existing.name}.`);
     } else {
       // A new skill: a name no library skill has (the review shows the rename).
@@ -631,10 +631,10 @@ export function createSkillCreations({
         notes.push(`Named ${renamed}: the library already has a skill called ${name}.`);
         name = renamed;
       }
-      draft = library.createDraft({ name, files, dirs: read.dirs, author, origin: { kind: 'assistant', creationId: job.jobId } });
+      draft = await library.createDraft({ name, files, dirs: read.dirs, author, origin: { kind: 'assistant', creationId: job.jobId } });
       skillId = draft.skillId;
       const lintFirst = service.lintFolder({ files, dirs: read.dirs }, { folderName: name });
-      revision = library.snapshotDraft(draft.draftId, { expectedEtag: draft.etag, author, source, invocationIntent: lintFirst.invocation, note: `Drafted with AI (${job.jobId}).` }).revision;
+      revision = (await library.snapshotDraft(draft.draftId, { expectedEtag: draft.etag, author, source, invocationIntent: lintFirst.invocation, note: `Drafted with AI (${job.jobId}).` })).revision;
     }
     const lintNow = service.lintFolder({ files, dirs: read.dirs }, { folderName: name });
     const snap = { revision };
@@ -649,7 +649,7 @@ export function createSkillCreations({
     let reviewId = null;
     let scan = null;
     if (job.request.submit) {
-      const out = service.submitReview({
+      const out = await service.submitReview({
         revisionId: snap.revision.revisionId, targets: job.request.targets,
         releaseNotes: `${summary}${summary ? '\n\n' : ''}Drafted with AI from ${job.request.sources.length ? job.request.sources.map((s) => `${s.kind} (${sourceSummary(s)})`).join(', ') : 'the owner\'s description'}; creation ${job.jobId}.`,
         assumptions, author,
@@ -657,7 +657,7 @@ export function createSkillCreations({
       reviewId = out.review.reviewId;
       scan = out.scan;
     } else {
-      scan = service.scanFolder({ files }, { name, digest: snap.revision.contentDigest });
+      scan = await service.scanFolder({ files }, { name, digest: snap.revision.contentDigest });
     }
     return {
       skillId, draftId: draft?.draftId || null, revisionId: snap.revision.revisionId, contentDigest: snap.revision.contentDigest, reviewId, name,
@@ -713,7 +713,7 @@ export function createSkillCreations({
     try {
       const read = readOutput(job, null);
       if (!read.files || !read.files.length) return null;
-      const draft = library.createDraft({ name: uniqueName(read.name || job.request?.name || 'draft'), files: read.files, dirs: read.dirs, author: { kind: 'agent', ...(job.run?.runId ? { runId: job.run.runId } : {}) }, origin: { kind: 'assistant', creationId: job.jobId, partial: true } });
+      const draft = library.keepInterruptedDraft({ name: uniqueName(read.name || job.request?.name || 'draft'), files: read.files, dirs: read.dirs, author: { kind: 'agent', ...(job.run?.runId ? { runId: job.run.runId } : {}) }, origin: { kind: 'assistant', creationId: job.jobId, partial: true } });
       try { service.announce({ type: 'skill.changed', skillId: draft.skillId, reason: 'ai-draft-partial' }); } catch { /* the page reads it on its next load */ }
       return { skillId: draft.skillId, draftId: draft.draftId, name: library.getSkill(draft.skillId).name, files: read.files.length };
     } catch { return null; /* nothing usable was written */ }

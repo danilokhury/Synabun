@@ -1,4 +1,5 @@
-// Main-server side of the native desktop helper (helper/SynabunDesktop.swift):
+// Main-server side of the native desktop helper (helper/SynabunDesktop.swift on
+// macOS, helper/win/SynabunDesktop.cs on Windows; the same protocol either way):
 // starts it lazily, speaks the JSON-lines protocol (protocol.js), queues
 // requests until it is ready, times them out (abort → TIMEOUT), respawns it with
 // backoff when it dies, and shuts it down when idle. Same shape as
@@ -18,7 +19,8 @@ import {
   BYPASS_COMMANDS, ERROR_CODES, EVENTS, PROTOCOL_VERSION, createLineParser, encodeMessage, helperError, mergeConfigure,
 } from './protocol.js';
 
-const HASH_FROM_NAME = /^synabun-desktop-([0-9a-f]{16})$/;
+// The cached helper: synabun-desktop-<hash> on macOS, synabun-desktop-<hash>.exe on Windows.
+const HASH_FROM_NAME = /^synabun-desktop-([0-9a-f]{16})(?:\.exe)?$/;
 const BYPASS = new Set(BYPASS_COMMANDS);
 const STOP_WAIT_MS = 2000;
 const INTERNAL_TIMEOUT_MS = 5000;

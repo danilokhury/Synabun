@@ -1,12 +1,15 @@
 // ═══════════════════════════════════════════
-// SynaBun — Desktop service (computer use for the assistant, macOS)
+// SynaBun — Desktop service (computer use for the assistant, macOS and Windows)
 // ═══════════════════════════════════════════
 //
 // Owns everything between the MCP `computer` tools and the native helper:
 // grants (who may drive), the one-controller lease, screenshot frames and
 // coordinate mapping, the setup state machine (compile helper → macOS
-// permissions → ready), the per-call gate order, stop controls (UI/API/Esc/
-// failsafe corner), the user-takeover pause, audit and activity broadcasts.
+// permissions, or on Windows an interactive desktop → ready), the per-call gate
+// order, stop controls (UI/API/Esc/failsafe corner), the user-takeover pause,
+// audit and activity broadcasts. What differs between the two platforms is in
+// platform.js (a profile this module asks); the gates, the fence and the result
+// shapes below are the same code for both.
 //
 // A call is admitted once (gate) and fenced until it is done: it carries the
 // revocation generation of its owner, the stop generation and (a WhatsApp
@@ -36,7 +39,8 @@ import { imageToPoint, nudgeFromCorner, pointToImage, regionToRect, scrollDelta 
 import { actionWarnings, addressesAgentText, blockedAppRule, BROWSER_RULE_ID, browserGuardRule, clickModifiers, guardSpec, isBrowserBundle, parseCombo } from './guards.js';
 import { redactText } from './audit.js';
 import { desktopIntentLimits } from './config.js';
-import { helperError, matchGuard } from './protocol.js';
+import { ELEVATED_RULE_ID, helperError, matchGuard } from './protocol.js';
+import { SETUP_STATES as PLATFORM_SETUP_STATES, SETUP_TEXT, desktopPlatform, windowsBlockDetail } from './platform.js';
 import { createPressContextStore } from './press-contexts.js';
 
 export const DEEP_LINKS = Object.freeze({
@@ -49,7 +53,8 @@ export const COMPUTER_ACTIONS = Object.freeze([
 ]);
 export const APPS_ACTIONS = Object.freeze(['list', 'windows', 'frontmost', 'open', 'focus']);
 export const AX_ACTIONS = Object.freeze(['snapshot', 'press', 'focus', 'set_value', 'toggle', 'expand', 'collapse', 'select', 'scroll_into_view', 'raise', 'show_menu']);
-export const SETUP_STATES = Object.freeze(['unsupported_platform', 'unsupported_os', 'not_started', 'needs_toolchain', 'compiling', 'compile_failed', 'starting', 'needs_permissions', 'needs_relaunch', 'ready', 'disabled']);
+/** Every setup state, of both platforms (platform.js says which platform reaches which). */
+export const SETUP_STATES = PLATFORM_SETUP_STATES;
 
 const COORD_ACTIONS = new Set(['left_click', 'right_click', 'middle_click', 'double_click', 'triple_click', 'mouse_move', 'left_click_drag', 'scroll']);
 const CLICK_BUTTON = { left_click: ['left', 1], right_click: ['right', 1], middle_click: ['middle', 1], double_click: ['left', 2], triple_click: ['left', 3] };
@@ -59,7 +64,6 @@ function sleep(ms) { return new Promise((resolve) => { const t = setTimeout(reso
 function clamp(n, min, max) { const v = Number(n); return Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : min; }
 function refusal(code, message, extra = {}) { return { ok: false, code, error: message, ...extra }; }
 function validCoord(c) { return Array.isArray(c) && c.length === 2 && c.every((v) => Number.isInteger(v) && v >= 0); }
-function darwinMajor(release) { const n = parseInt(String(release || ''), 10); return Number.isFinite(n) ? n : 0; }
 
 // ── press by intent (computer_ax intent + press) ───────────────────────────
 /** Longest intent accepted (the MCP schema says the same). */
@@ -81,6 +85,7 @@ const PRESS_REFUSAL_MESSAGES = Object.freeze({
   not_pressable: 'The candidate is not a plain low-risk control under the rules loaded now.',
   helper_outdated: 'The computer-use helper cannot verify a target before pressing it (restart SynaBun to rebuild it).',
   locked: 'Press by intent is locked (the desktop benchmark gate or the toggle is off).',
+  platform: 'Press by intent is not available on this platform (its low-risk rules and benchmark were built for macOS apps).',
 });
 
 /** An intent as the service uses it: whitespace collapsed, 1–120 characters, else null. */
@@ -163,7 +168,7 @@ export function createDesktopService({
   platform = process.platform,
   release = osRelease(),
   broadcastSync = () => {},
-  openUrl = (url) => { try { const child = spawn('open', [url], { stdio: 'ignore', detached: true }); child.unref(); } catch {} },
+  openUrl = (url) => { if (platform !== 'darwin') return; try { const child = spawn('open', [url], { stdio: 'ignore', detached: true }); child.unref(); } catch {} },
   now = Date.now,
   log = () => {},
   dataHome = null,
@@ -176,10 +181,13 @@ export function createDesktopService({
   let runtime = null;
   let dispatcher = null;
 
-  const supported = platform === 'darwin' && !!manager;
-  const osOk = platform !== 'darwin' || darwinMajor(release) >= 23; // macOS 14 = Darwin 23
+  // What this platform is called, needs and cannot do (platform.js).
+  const profile = desktopPlatform(platform);
+  const tcc = profile.permissions === 'tcc';
+  const supported = profile.supported && !!manager;
+  const osOk = !profile.supported || profile.osOk(release); // macOS 14 (Darwin 23); Windows 10 1809
   const setup = {
-    state: platform !== 'darwin' ? 'unsupported_platform' : !osOk ? 'unsupported_os' : !manager ? 'unsupported_platform' : 'not_started',
+    state: !profile.supported ? 'unsupported_platform' : !osOk ? 'unsupported_os' : !manager ? 'unsupported_platform' : 'not_started',
     message: null, lastError: null, build: null, toolchain: null, requested: { screen: false, accessibility: false }, since: now(),
   };
   const st = {
@@ -275,12 +283,17 @@ export function createDesktopService({
           if (!binary || kind === 'rebuild') {
             const toolchain = build.detectToolchain ? await build.detectToolchain() : { swiftc: false };
             setup.toolchain = toolchain;
-            if (!toolchain?.swiftc) { setSetupState('needs_toolchain', { message: 'The Xcode Command Line Tools are needed to build the computer-use helper once.' }); return; }
-            setSetupState('compiling', { message: 'Building the computer-use helper (one time, about a minute)…' });
+            if (!(toolchain?.compiler ?? toolchain?.swiftc)) {
+              // Windows: the compiler is there and was not allowed to run. That is a policy, not a missing part.
+              if (toolchain?.blocked) { setSetupState('helper_blocked', { message: SETUP_TEXT.helperBlocked('be built (the C# compiler was blocked)'), error: toolchain.error || null }); return; }
+              setSetupState('needs_toolchain', { message: SETUP_TEXT.needsToolchain(profile) });
+              return;
+            }
+            setSetupState('compiling', { message: SETUP_TEXT.compiling(profile) });
             const started = now();
             const stageMessages = {
               lock: 'Waiting for another build of the helper to finish…',
-              compile: 'Building the computer-use helper (one time, about a minute)…',
+              compile: SETUP_TEXT.compiling(profile),
               install: 'Installing the helper…',
             };
             const onProgress = ({ stage } = {}) => { if (stageMessages[stage]) setSetupState('compiling', { message: stageMessages[stage] }); };
@@ -292,7 +305,9 @@ export function createDesktopService({
             } catch (error) {
               const logTail = error?.details?.logTail || error?.logTail || error?.message || String(error);
               setup.build = { startedAt: new Date(started).toISOString(), finishedAt: new Date(now()).toISOString(), durationMs: now() - started, logTail };
-              if (error?.details?.needsToolchain) { setSetupState('needs_toolchain', { message: 'The Xcode Command Line Tools are needed to build the computer-use helper once.' }); return; }
+              if (error?.details?.needsToolchain) { setSetupState('needs_toolchain', { message: SETUP_TEXT.needsToolchain(profile) }); return; }
+              // Windows: the compiler, or the file it wrote, was stopped by a policy or the antivirus.
+              if (!tcc && (error?.details?.blocked || windowsBlockDetail(error))) { setSetupState('helper_blocked', { message: SETUP_TEXT.helperBlocked('be built'), error: error?.message || String(error) }); return; }
               setSetupState('compile_failed', { message: 'The helper did not compile.', error: error?.message || String(error) });
               return;
             }
@@ -304,6 +319,8 @@ export function createDesktopService({
         try { st.displays = await helper('displays'); } catch {}
         const perms = await refreshPermissions();
         if (!permissionsOk(perms)) {
+          // Windows has no grants: what is missing is a desktop to see and drive.
+          if (!tcc) { setSetupState('not_interactive', { message: SETUP_TEXT.notInteractive() }); return; }
           const relaunch = (setup.requested.screen && !perms.screenRecording) && kind === 'recheck';
           setSetupState(relaunch ? 'needs_relaunch' : 'needs_permissions', {
             message: relaunch
@@ -319,7 +336,10 @@ export function createDesktopService({
         startWatchdog();
       } catch (error) {
         log('desktop:setup-error', error?.message || String(error));
-        setSetupState(manager?.status?.().state === 'running' ? 'needs_permissions' : 'compile_failed', { message: error?.message || String(error), error: error?.message || String(error) });
+        // Windows: a helper that was built and then not allowed to start (or was removed) is a policy matter the user settles.
+        const blocked = !tcc ? windowsBlockDetail(error) : null;
+        if (blocked) { setSetupState('helper_blocked', { message: SETUP_TEXT.helperBlocked(blocked), error: error?.message || String(error) }); return; }
+        setSetupState(manager?.status?.().state === 'running' ? (tcc ? 'needs_permissions' : 'not_interactive') : 'compile_failed', { message: error?.message || String(error), error: error?.message || String(error) });
       } finally {
         st.setupRunning = null;
       }
@@ -335,10 +355,14 @@ export function createDesktopService({
       if (!lease.current() || !helperRunning()) return;
       try {
         const perms = await refreshPermissions();
-        if (!permissionsOk(perms)) { setSetupState('needs_permissions', { message: 'A macOS permission was revoked.' }); await stopAll({ reason: 'permission_revoked', latch: false }); }
+        if (!permissionsOk(perms)) { setSetupState(...lostAccess()); await stopAll({ reason: 'permission_revoked', latch: false }); }
       } catch {}
     }, 60_000);
     watchdog.unref?.();
+  }
+  /** What "the helper lost what it needs" is called here: a revoked macOS grant, or on Windows no desktop any more. */
+  function lostAccess() {
+    return tcc ? ['needs_permissions', { message: 'A macOS permission was revoked.' }] : ['not_interactive', { message: SETUP_TEXT.notInteractive() }];
   }
   /** Boot: resume a completed setup without asking (helper rebuilt if the source changed). */
   async function init() {
@@ -354,18 +378,19 @@ export function createDesktopService({
     switch (step) {
       case 'start': runSetup('start'); break;
       case 'rebuild': runSetup('rebuild'); break;
-      case 'recheck': await runSetup(setup.state === 'needs_toolchain' ? 'start' : 'recheck'); break;
+      case 'recheck': await runSetup(['needs_toolchain', 'helper_blocked'].includes(setup.state) ? 'start' : 'recheck'); break;
       case 'install_toolchain':
         try {
           const result = await build.installToolchain?.();
           if (result?.alreadyInstalled) { runSetup('start'); break; }
           if (result && result.started === false) { setup.lastError = result.error || 'The Command Line Tools installer did not start.'; broadcastSetup(); break; }
-          setSetupState('needs_toolchain', { message: 'Finish the Command Line Tools installer, then press Check again.' });
+          setSetupState('needs_toolchain', { message: SETUP_TEXT.toolchainInstalling(profile) });
         } catch (error) { setup.lastError = error?.message || String(error); broadcastSetup(); }
         break;
-      case 'request_screen': setup.requested.screen = true; try { await ensureHelper(); await helper('request_permission', { kind: 'screen' }); await refreshPermissions(); } catch (error) { setup.lastError = error?.message || String(error); } broadcastSetup(); break;
-      case 'request_accessibility': setup.requested.accessibility = true; try { await ensureHelper(); await helper('request_permission', { kind: 'accessibility' }); await refreshPermissions(); } catch (error) { setup.lastError = error?.message || String(error); } broadcastSetup(); break;
-      case 'open_settings': openUrl(extra.pane === 'accessibility' ? DEEP_LINKS.accessibility : DEEP_LINKS.screen); break;
+      // The three steps below are about macOS grants; Windows has none to ask for or to open.
+      case 'request_screen': if (!tcc) break; setup.requested.screen = true; try { await ensureHelper(); await helper('request_permission', { kind: 'screen' }); await refreshPermissions(); } catch (error) { setup.lastError = error?.message || String(error); } broadcastSetup(); break;
+      case 'request_accessibility': if (!tcc) break; setup.requested.accessibility = true; try { await ensureHelper(); await helper('request_permission', { kind: 'accessibility' }); await refreshPermissions(); } catch (error) { setup.lastError = error?.message || String(error); } broadcastSetup(); break;
+      case 'open_settings': if (!tcc) break; openUrl(extra.pane === 'accessibility' ? DEEP_LINKS.accessibility : DEEP_LINKS.screen); break;
       case 'disable':
         configStore.write({ enabled: false });
         await stopAll({ reason: 'disabled', latch: false });
@@ -450,7 +475,7 @@ export function createDesktopService({
         helper('displays').then((d) => { st.displays = d; }).catch(() => {});
         break;
       case 'permissions_changed':
-        refreshPermissions().then((perms) => { if (!permissionsOk(perms) && setup.state === 'ready') setSetupState('needs_permissions', { message: 'A macOS permission was revoked.' }); }).catch(() => {});
+        refreshPermissions().then((perms) => { if (!permissionsOk(perms) && setup.state === 'ready') setSetupState(...lostAccess()); }).catch(() => {});
         break;
       case 'log':
         log('desktop:helper', `${event.level || 'info'} ${event.message || ''}`);
@@ -534,7 +559,7 @@ export function createDesktopService({
 
   /** Gates 1-10 (everything before the action itself). */
   async function gate(token, { needsLease = true } = {}) {
-    if (!supported || !osOk) return { refusal: refusal('UNSUPPORTED', 'Computer use needs macOS 14 or newer on this machine.') };
+    if (!supported || !osOk) return { refusal: refusal('UNSUPPORTED', SETUP_TEXT.unsupported(profile)) };
     const grant = grants.resolve(token);
     if (!grant) return { forbidden: true, refusal: refusal('FORBIDDEN', 'This caller holds no computer-use grant.') };
     const owner = ownerFromGrant(grant);
@@ -544,16 +569,24 @@ export function createDesktopService({
     if (!c.enabled || setup.state !== 'ready') {
       const code = setup.state === 'disabled' ? 'DISABLED' : (setup.state === 'needs_permissions' || setup.state === 'needs_relaunch') ? 'NEEDS_PERMISSION' : 'SETUP_REQUIRED';
       broadcastSetup({ assistantSessionId: owner.assistantSessionId });
-      return { refusal: refusal(code, code === 'DISABLED' ? 'Computer use is switched off by the user.' : code === 'NEEDS_PERMISSION' ? `macOS permissions are missing (${setup.message || 'Screen Recording / Accessibility'}). Ask the user to finish setup in the assistant panel.` : 'Computer use is not set up yet. Ask the user to press "Set up" in the assistant panel (one time).', { setupState: setup.state }) };
+      // The Windows-only states say what is wrong in their own words: no "Set up" button settles them.
+      const stuck = setup.state === 'helper_blocked' || setup.state === 'not_interactive';
+      return { refusal: refusal(code, code === 'DISABLED' ? 'Computer use is switched off by the user.' : code === 'NEEDS_PERMISSION' ? `macOS permissions are missing (${setup.message || 'Screen Recording / Accessibility'}). Ask the user to finish setup in the assistant panel.` : stuck ? `Computer use cannot start on ${profile.thisMachine}: ${setup.message || setup.state} Tell the user; retrying will not help.` : 'Computer use is not set up yet. Ask the user to press "Set up" in the assistant panel (one time).', { setupState: setup.state }) };
     }
     if (!sessionAllows(owner.assistantSessionId)) return { refusal: refusal('SESSION_OFF', 'Computer use is switched off for this assistant session (the Computer toggle).') };
     if (st.stop.latched) return { refusal: refusal('STOPPED_BY_USER', `The user stopped computer use (${st.stop.reason}). Do not continue; report what you were doing.`) };
     try { await ensureHelper(); } catch (error) { return { refusal: refusal('HELPER_UNAVAILABLE', `The computer-use helper is not running: ${error?.message || error}`) }; }
     if (!st.permissions || now() - st.permissionsAt > 60_000) { try { await refreshPermissions(); } catch {} }
-    if (!permissionsOk()) return { refusal: refusal('NEEDS_PERMISSION', 'Screen Recording and Accessibility permissions are required.') };
+    if (!permissionsOk()) {
+      if (tcc) return { refusal: refusal('NEEDS_PERMISSION', 'Screen Recording and Accessibility permissions are required.') };
+      setSetupState('not_interactive', { message: SETUP_TEXT.notInteractive() });
+      return { refusal: refusal('SETUP_REQUIRED', `Computer use cannot start on ${profile.thisMachine}: ${SETUP_TEXT.notInteractive()} Tell the user; retrying will not help.`, { setupState: 'not_interactive' }) };
+    }
     if (c.guards?.refuseWhenLocked !== false) {
       try { st.session = await helper('session_state', {}, { timeoutMs: 4000 }); } catch {}
-      if (st.session?.locked || st.session?.onConsole === false) return { refusal: refusal('SCREEN_LOCKED', 'The screen is locked; computer use waits until the user unlocks it.') };
+      if (st.session?.locked || st.session?.onConsole === false) return { refusal: refusal('SCREEN_LOCKED', SETUP_TEXT.locked(st.session)) };
+      // Windows: User Account Control (or Ctrl+Alt+Del) switched to the secure desktop. Nothing can see or drive it.
+      if (st.session?.secureDesktop) return { refusal: refusal('PROTECTED_WINDOW', SETUP_TEXT.secureDesktop()) };
     }
     if (now() < st.userActiveUntil) return { refusal: refusal('USER_ACTIVE', 'The user is using the mouse or keyboard right now. Wait, then take a new screenshot.', { retryAfterMs: st.userActiveUntil - now() }) };
     const minute = now() - 60_000;
@@ -621,6 +654,8 @@ export function createDesktopService({
     const hint = code === 'BLOCKED_APP' && error?.details?.rule?.id === BROWSER_RULE_ID
       ? ' Computer use never acts on a web browser: open and read web pages with the SynaBun browser tools, and if they cannot do this, report it.'
       : code === 'BLOCKED_APP' ? ' That app is off-limits; find another way or report it.'
+      : code === 'PROTECTED_WINDOW' && error?.details?.rule?.id === ELEVATED_RULE_ID ? ' Nothing was sent to it. Ask the user to do this step, or to open that app without administrator rights; do not look for another way in.'
+      : code === 'PROTECTED_WINDOW' && error?.details?.secureDesktop ? ' The user has to answer that prompt; wait for them.'
       : code === 'PROTECTED_WINDOW' ? ' That window is protected; do not act on it.'
         : code === 'SECURE_FIELD' ? ' Never type into password fields.'
           : code === 'INTERRUPTED' ? ' The user took over the mouse/keyboard; wait, then take a new screenshot.'
@@ -699,7 +734,7 @@ export function createDesktopService({
       try {
         if (CLICK_BUTTON[action]) {
           const [button, count] = CLICK_BUTTON[action];
-          const modifiers = clickModifiers(input.text);
+          const modifiers = clickModifiers(input.text, platform);
           result = await send(ctx, 'click', { x: point.x, y: point.y, button, count, modifiers });
           summary = `${action} ${coordText}${modifiers.length ? ` +${modifiers.join('+')}` : ''}`;
           settleKey = 'click';
@@ -716,7 +751,7 @@ export function createDesktopService({
           summary = `${action}${coordText ? ` ${coordText}` : ''}`;
         } else if (action === 'scroll') {
           const { dx, dy } = scrollDelta(input.scroll_direction, input.scroll_amount);
-          result = await send(ctx, 'scroll', { x: point.x, y: point.y, dx, dy, units: 'line', modifiers: clickModifiers(input.text) });
+          result = await send(ctx, 'scroll', { x: point.x, y: point.y, dx, dy, units: 'line', modifiers: clickModifiers(input.text, platform) });
           summary = `scroll ${input.scroll_direction || 'down'} ${Math.abs(dx || dy)} at ${coordText}`;
           settleKey = 'scroll';
         } else if (action === 'type') {
@@ -730,7 +765,7 @@ export function createDesktopService({
           textForAudit = text;
         } else if (action === 'key' || action === 'hold_key') {
           const combo = String(input.text || '').trim();
-          if (!combo || !parseCombo(combo).key) return refusal('BAD_ARGS', `${action} needs text with a key combo like "cmd+shift+t", "Return" or "Escape".`);
+          if (!combo || !parseCombo(combo, platform).key) return refusal('BAD_ARGS', `${action} needs text with a key combo like "${profile.modifiers.primary}+shift+t", "Return" or "Escape".`);
           if (action === 'key') result = await send(ctx, 'key', { combo, repeat: 1 });
           else {
             const durationMs = Math.round(clamp(input.duration ?? 1, 0, c.limits?.waitMaxSec ?? 10) * 1000);
@@ -759,6 +794,8 @@ export function createDesktopService({
   }
 
   // ── computer_apps ──────────────────────────────────────────────────────────
+  /** Does `app` name an app by id and not by its display name? A dotted bundle id on macOS, an executable name on Windows. */
+  const isAppId = (app) => (profile.id === 'win32' ? /\.exe$/i.test(app) : /\./.test(app) && !/\s/.test(app));
   async function apps(token, input = {}) {
     const action = String(input.action || 'list');
     if (!APPS_ACTIONS.includes(action)) return refusal('BAD_ARGS', `Unknown action "${action}". Use one of: ${APPS_ACTIONS.join(', ')}.`);
@@ -773,11 +810,11 @@ export function createDesktopService({
         if (action === 'frontmost') { const s = await send(g, 'session_state'); return finish(g, { action: 'frontmost', summary: s?.frontmost?.name || 'unknown', startedAt, extra: { frontmost: s?.frontmost || null } }); }
         const app = String(input.app || '').trim();
         if (action === 'open') {
-          if (!app) return refusal('BAD_ARGS', 'open needs app (a name like "TextEdit" or a bundle id).');
+          if (!app) return refusal('BAD_ARGS', `open needs app (a name like "${profile.appId.appExample || 'TextEdit'}" or ${profile.id === 'win32' ? 'an executable name like "notepad.exe"' : 'a bundle id'}).`);
           if (/^[a-z][a-z0-9+.-]*:\/\//i.test(app) || /^www\./i.test(app)) return refusal('BAD_ARGS', 'That is a URL: use browser_navigate for web pages.');
-          const rule = blockedAppRule(c, /\./.test(app) && !/\s/.test(app) ? { bundleId: app, name: app } : { name: app });
+          const rule = blockedAppRule(c, isAppId(app) ? { bundleId: app, name: app } : { name: app });
           if (rule) return helperFailure(g, Object.assign(new Error(`${app} is blocked: ${rule.reason}.`), { code: 'BLOCKED_APP', details: { rule: { id: rule.id, reason: rule.reason } } }), { action: 'open', startedAt });
-          await send(g, 'open_app', /\./.test(app) && !/\s/.test(app) ? { bundleId: app } : { name: app }, { timeoutMs: 20_000 });
+          await send(g, 'open_app', isAppId(app) ? { bundleId: app } : { name: app }, { timeoutMs: 20_000 });
           frames.markStale(g.key, 'after open');
           await sleep(c.settleMs?.open ?? 1200);
           const frame = await capture(g);
@@ -786,7 +823,7 @@ export function createDesktopService({
         // focus
         if (!app && !input.pid && !input.window_id) return refusal('BAD_ARGS', 'focus needs app, pid or window_id.');
         const args = { pid: input.pid ?? undefined, windowId: input.window_id ?? undefined };
-        if (app && /\./.test(app) && !/\s/.test(app)) args.bundleId = app;
+        if (app && isAppId(app)) args.bundleId = app;
         else if (app && args.pid === undefined) {
           // The helper focuses by pid / bundle id / window; names resolve here. A
           // name two apps share ("MoreLogin": the manager and a profile window)
@@ -934,7 +971,7 @@ export function createDesktopService({
         let pressContext = null;
         let pressOpen = false;
         if (input.purpose === 'press') { try { pressOpen = pressGate() === true; } catch { pressOpen = false; } }
-        if (pressOpen && typeof desktopRisk.pressableEntry === 'function' && typeof riskLexicon?.addressesAgent === 'function' && helperSupportsVerify()) {
+        if (pressOpen && profile.pressByIntent && typeof desktopRisk.pressableEntry === 'function' && typeof riskLexicon?.addressesAgent === 'function' && helperSupportsVerify()) {
           pressContext = pressContexts.mint({
             key: g.key, snapshotId: snapshot?.snapshotId, agentText, dialogOpen: set.dialogOpen === true,
             entries: set.entries.filter((entry) => entry.pressable === true && desktopRisk.pressableEntry(entry)),
@@ -949,6 +986,8 @@ export function createDesktopService({
             intent: {
               intent: set.intent, app: set.app, candidates, dialogOpen: set.dialogOpen === true, agentText, truncated: set.truncated === true,
               helperTruncated: snapshot?.truncated === true, counts, pressContext,
+              // Why no press can follow, when it is the platform and not this screen (the MCP layer says it verbatim).
+              ...(input.purpose === 'press' && !profile.pressByIntent ? { pressNote: SETUP_TEXT.pressByIntentUnavailable(profile) } : {}),
             },
           },
           auditExtra: { ...auditIntent, candidates: candidates.length, pressContext: !!pressContext },
@@ -979,6 +1018,7 @@ export function createDesktopService({
     const spent = pressContexts.consume({ contextId: input.press_context, candidateId: input.candidate, key: ownerKey(owner) });
     if (input.ref !== undefined || input.snapshot_id !== undefined) return refuse('mixed_target');
     if ((input.action !== undefined && input.action !== 'press') || typeof input.candidate !== 'string' || !intent) return refuse('malformed');
+    if (!profile.pressByIntent) return refuse('platform');
     if (spent.error) return refuse(spent.error);
     // The gate's own refusals (USER_ACTIVE, STOPPED_BY_USER, SESSION_OFF, DESKTOP_BUSY …) pass through.
     const g = await gate(token);
@@ -1064,7 +1104,7 @@ export function createDesktopService({
       ok: true, code: 'OK', action: 'status',
       summary: `setup ${setup.state}; session ${sessionAllows(owner.assistantSessionId) ? 'on' : 'off'}; ${holder ? `held by ${holder.key === ownerKey(owner) ? 'you' : holder.owner.label}` : 'desktop free'}${st.stop.latched ? '; STOPPED by the user' : ''}`,
       setupState: setup.state, sessionOn: sessionAllows(owner.assistantSessionId), holder: holder?.owner || null, youHold: holder?.key === ownerKey(owner),
-      stopped: st.stop, displays: st.displays, permissions: permissionsView(), vision: grant.vision,
+      stopped: st.stop, displays: st.displays, permissions: permissionsView(), vision: grant.vision, platform: profile.label,
     };
   }
 
@@ -1098,14 +1138,17 @@ export function createDesktopService({
     return {
       state: setup.state, message: setup.message, enabled: !!c.enabled, completedAt: c.setupCompletedAt || null, defaultSessionOn: !!c.defaultSessionOn,
       helper: manager?.status?.() ? { state: manager.status().state, pid: manager.status().pid ?? null, restarts: manager.status().restarts ?? 0, lastError: manager.status().lastError || null } : { state: 'absent' },
-      toolchain: setup.toolchain || null, build: setup.build || null, lastError: setup.lastError || null, os: { release, min: '14.0' },
+      toolchain: setup.toolchain || null, build: setup.build || null, lastError: setup.lastError || null,
+      os: { release, min: profile.minOs.version || '14.0', minLabel: profile.minOs.label || null },
     };
   }
   function permissionsView() {
     const p = st.permissions || {};
     return {
-      screenRecording: { granted: !!p.screenRecording, deepLink: DEEP_LINKS.screen },
-      accessibility: { granted: !!p.accessibility, deepLink: DEEP_LINKS.accessibility },
+      // Windows has no such grants: the helper answers both with "there is an interactive desktop", and there is nothing to open.
+      screenRecording: { granted: !!p.screenRecording, deepLink: tcc ? DEEP_LINKS.screen : null },
+      accessibility: { granted: !!p.accessibility, deepLink: tcc ? DEEP_LINKS.accessibility : null },
+      ...(tcc ? {} : { kind: 'session', interactive: p.interactive !== false && !!p.screenRecording, elevated: p.elevated === true, integrity: p.integrity || null }),
       responsibleApp: p.responsibleApp || null,
       needsRelaunch: setup.state === 'needs_relaunch',
       checkedAt: st.permissionsAt ? new Date(st.permissionsAt).toISOString() : null,
@@ -1115,9 +1158,9 @@ export function createDesktopService({
     const holder = lease.current();
     const c = cfg();
     return {
-      ok: true, platform, supported: supported && osOk,
+      ok: true, platform, platformLabel: profile.label, supported: supported && osOk,
       setup: setupView(), permissions: permissionsView(), displays: st.displays || [],
-      session: { locked: !!st.session?.locked, onConsole: st.session?.onConsole !== false },
+      session: { locked: !!st.session?.locked, onConsole: st.session?.onConsole !== false, ...(tcc ? {} : { secureDesktop: !!st.session?.secureDesktop, remote: !!st.session?.remote }) },
       control: {
         active: !!holder, owner: holder?.owner || null, since: holder ? new Date(holder.since).toISOString() : null,
         lastActionAt: holder ? new Date(holder.lastActionAt).toISOString() : null, stopped: st.stop, userActiveUntil: st.userActiveUntil > now() ? new Date(st.userActiveUntil).toISOString() : null,
@@ -1187,6 +1230,9 @@ export function createDesktopService({
 
   return {
     isSupported: () => supported && osOk,
+    /** 'darwin' | 'win32' (the platform this service was built for), and what its machine is called. */
+    platform: () => profile.id,
+    machine: () => profile.machine,
     isReady: () => setup.state === 'ready',
     setupState: () => setup.state,
     defaultSessionOn: () => setup.state === 'ready' && !!cfg().defaultSessionOn,

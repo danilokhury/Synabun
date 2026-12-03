@@ -67,6 +67,8 @@ const SYNABUN_READ_ACTIONS = {
   computer: new Set(['screenshot', 'cursor_position']),
   computer_apps: new Set(['list', 'windows', 'frontmost']),
   computer_ax: new Set(['snapshot']),
+  // The Models list is read while planning; switching a model and proposing a saved-route change are changes.
+  agent_models: new Set(['list']),
 };
 // Another server's tool reads when its name starts with a read verb (query-docs, search_threads).
 const READ_VERB = /^(?:get|list|read|search|query|fetch|find|lookup|resolve|describe|view|show)(?:[_-]|$)/i;

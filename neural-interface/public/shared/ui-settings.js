@@ -66,7 +66,7 @@ import { normalizeViewConfig } from './view-variant.js';
 import { KEYS } from './constants.js';
 import { registerAction } from './ui-keybinds.js';
 import { CLI_PROFILES, ensureModelsForProfile, getModelsForProfile } from './agent-runtime-options.js';
-import { getHiddenModels as getOcpHiddenModels, hydrateHiddenModels, saveHiddenModels as saveOcpHiddenModels } from './ocp-hidden-models.js';
+import { getHiddenModels as getOcpHiddenModels, hydrateHiddenModels, setHiddenModels as setOcpHiddenModels, HIDDEN_MODELS_SAVE_FAILED_EVENT } from './ocp-hidden-models.js';
 import { buildExplorePrompt } from './ui-tutorial-steps.js';
 import { FI, FI_MAP, getFileIcon } from './ui-file-explorer.js';
 import { getNotifSettings, playTestSound, sendTestBanner, SOUND_PRESETS } from './ui-notifications.js';
@@ -8523,9 +8523,8 @@ async function openSettingsModalNow(options = {}) {
         cb.addEventListener('change', () => {
           const fullId = cb.dataset.modelFullId;
           if (!fullId) return;
-          const hidden = getOcpHiddenModels();
-          if (cb.checked) hidden.delete(fullId); else hidden.add(fullId);
-          saveOcpHiddenModels(hidden);
+          // The clicked model, in the state the click asks for (never a difference against this window's copy).
+          setOcpHiddenModels([fullId], !cb.checked, { source: 'settings-maritaca:switch' });
           cb.closest('.stg-model-toggle')?.classList.toggle('disabled', !cb.checked);
           updateMaritacaBadge();
           document.dispatchEvent(new CustomEvent('ocp-hidden-models-changed'));
@@ -8533,14 +8532,15 @@ async function openSettingsModalNow(options = {}) {
       });
       for (const [sel, show] of [['.stg-model-all-btn', true], ['.stg-model-none-btn', false]]) {
         card.querySelector(sel)?.addEventListener('click', () => {
-          const hidden = getOcpHiddenModels();
+          const ids = [];
           card.querySelectorAll('.stg-model-toggle input[type="checkbox"]').forEach((cb) => {
             const fullId = cb.dataset.modelFullId;
-            if (fullId) { if (show) hidden.delete(fullId); else hidden.add(fullId); }
+            if (fullId) ids.push(fullId);
             cb.checked = show;
             cb.closest('.stg-model-toggle')?.classList.toggle('disabled', !show);
           });
-          saveOcpHiddenModels(hidden);
+          // Every model of the card, each in the state the button asks for.
+          setOcpHiddenModels(ids, !show, { source: show ? 'settings-maritaca:enable-all' : 'settings-maritaca:disable-all' });
           updateMaritacaBadge();
           document.dispatchEvent(new CustomEvent('ocp-hidden-models-changed'));
         });
@@ -8688,7 +8688,39 @@ async function openSettingsModalNow(options = {}) {
     // Saved on the server (the Assistant routes by it) and mirrored into
     // localStorage 'ocp-hidden-models' — see ocp-hidden-models.js.
     const getHiddenModels = getOcpHiddenModels;
-    const saveHiddenModels = saveOcpHiddenModels;
+    // A control sends the ids it names, each in the state the click asks for, with its own source for the record.
+    const setHiddenModels = setOcpHiddenModels;
+    // The list changed without a click in this pane (another window, the Assistant's Models manager, a save the
+    // server did not take): the boxes follow the list where they stand, without folding a card. A pane left open
+    // used to keep showing the boxes as they were when it was drawn.
+    const syncHiddenModelBoxes = () => {
+      if (!overlay.isConnected) { document.removeEventListener('ocp-hidden-models-changed', syncHiddenModelBoxes); return; }
+      if (!ocpProvidersEl) return;
+      const hidden = getOcpHiddenModels();
+      const cards = new Set();
+      ocpProvidersEl.querySelectorAll('.stg-model-toggle input[type="checkbox"][data-model-full-id]').forEach((cb) => {
+        const on = !hidden.has(cb.dataset.modelFullId);
+        if (cb.checked === on) return;
+        cb.checked = on;
+        cb.closest('.stg-model-toggle')?.classList.toggle('disabled', !on);
+        const card = cb.closest('.stg-provider-card') || cb.closest('.stg-provider-row');
+        if (card) cards.add(card);
+      });
+      for (const card of cards) {
+        const boxes = [...card.querySelectorAll('.stg-model-toggle input[type="checkbox"]')];
+        const badge = card.querySelector('.stg-model-count-badge');
+        if (badge) badge.textContent = modelsShownLabel(boxes.filter((c) => c.checked).length, boxes.length);
+      }
+    };
+    document.addEventListener('ocp-hidden-models-changed', syncHiddenModelBoxes);
+    // A switch the server did not take (it was restarting, the file of the list was locked): the user is told and
+    // the boxes show what is saved, instead of a state that the next reload silently undoes.
+    const onHiddenModelsSaveFailed = (e) => {
+      if (!overlay.isConnected) { document.removeEventListener(HIDDEN_MODELS_SAVE_FAILED_EVENT, onHiddenModelsSaveFailed); return; }
+      showCCToast(kit.tx('settings.redesign.opencode.saveFailed', { message: e?.detail?.error || '' }));
+      syncHiddenModelBoxes();
+    };
+    document.addEventListener(HIDDEN_MODELS_SAVE_FAILED_EVENT, onHiddenModelsSaveFailed);
 
     const STG_CAP_BADGES = [
       { test: c => c?.reasoning,     label: kit.tx('settings.redesign.opencode.reason'), abbr: 'R',  color: '#c084fc', bg: 'rgba(192,132,252,0.10)' },
@@ -9049,9 +9081,7 @@ async function openSettingsModalNow(options = {}) {
         cb.addEventListener('change', () => {
           const fullId = cb.dataset.modelFullId;
           if (!fullId) return;
-          const hidden = getHiddenModels();
-          if (cb.checked) hidden.delete(fullId); else hidden.add(fullId);
-          saveHiddenModels(hidden);
+          setHiddenModels([fullId], !cb.checked, { source: 'settings-opencode:switch' });
           cb.closest('.stg-model-toggle')?.classList.toggle('disabled', !cb.checked);
           // Update the enabled count in the header
           const card = cb.closest('.stg-provider-card') || cb.closest('.stg-provider-row');
@@ -9072,14 +9102,14 @@ async function openSettingsModalNow(options = {}) {
           const provId = btn.dataset.provider;
           const list = btn.closest('.stg-model-list');
           if (!list) return;
-          const hidden = getHiddenModels();
+          const ids = [];
           list.querySelectorAll('input[type="checkbox"]').forEach(cb => {
             const fullId = cb.dataset.modelFullId;
-            if (fullId) hidden.delete(fullId);
+            if (fullId) ids.push(fullId);
             cb.checked = true;
             cb.closest('.stg-model-toggle')?.classList.remove('disabled');
           });
-          saveHiddenModels(hidden);
+          setHiddenModels(ids, false, { source: 'settings-opencode:enable-all' });
           renderProviderCards();
           // Re-open this provider's list after re-render
           const newList = ocpProvidersEl.querySelector(`.stg-model-list[data-provider="${provId}"]`);
@@ -9094,14 +9124,14 @@ async function openSettingsModalNow(options = {}) {
           const provId = btn.dataset.provider;
           const list = btn.closest('.stg-model-list');
           if (!list) return;
-          const hidden = getHiddenModels();
+          const ids = [];
           list.querySelectorAll('input[type="checkbox"]').forEach(cb => {
             const fullId = cb.dataset.modelFullId;
-            if (fullId) hidden.add(fullId);
+            if (fullId) ids.push(fullId);
             cb.checked = false;
             cb.closest('.stg-model-toggle')?.classList.add('disabled');
           });
-          saveHiddenModels(hidden);
+          setHiddenModels(ids, true, { source: 'settings-opencode:disable-all' });
           renderProviderCards();
           const newList = ocpProvidersEl.querySelector(`.stg-model-list[data-provider="${provId}"]`);
           const newExpandBtn = ocpProvidersEl.querySelector(`.stg-model-expand-btn[data-provider="${provId}"]`);

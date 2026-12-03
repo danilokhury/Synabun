@@ -111,7 +111,7 @@ export function createReviewQueue({ dataDir, library, emit = () => {}, now = () 
    * @param {object} o.evidence { lint, scan, authority } of exactly that revision
    */
   function submit({ revisionId, targets = [], releaseNotes = '', assumptions = [], author, evidence = {}, previousReviewId = null }) {
-    const revision = library.getRevision(revisionId);
+    const revision = library.checkedRevisionFolder(revisionId).revision;
     const skill = library.getSkill(revision.skillId);
     const store = read();
     const dup = store.records.find((r) => r.submittedRevisionId === revisionId && OPEN.has(r.state));
@@ -172,9 +172,8 @@ export function createReviewQueue({ dataDir, library, emit = () => {}, now = () 
     const rec = get(reviewId);
     if (!OPEN.has(rec.state) || (decision === 'approve' && rec.state !== 'pending')) throw new ReviewError(409, `A review that is ${rec.state} cannot be ${decision === 'request_changes' ? 'sent back' : `${decision}d`}.`, 'review_state');
     if (decision === 'approve') {
-      const revision = library.getRevision(rec.submittedRevisionId);
+      const revision = library.checkedRevisionFolder(rec.submittedRevisionId).revision;
       if (revision.contentDigest !== rec.submittedDigest) throw new ReviewError(409, 'The revision does not read as it was submitted.', 'digest_mismatch');
-      library.readRevisionFiles(rec.submittedRevisionId);   // every blob there and intact
       if (scan && scan.digest === rec.submittedDigest && (scan.gate === 'blocked' || scan.status === 'error')) {
         throw new ReviewError(409, 'The scan of these files blocks them: they cannot be approved.', 'scan_blocked');
       }

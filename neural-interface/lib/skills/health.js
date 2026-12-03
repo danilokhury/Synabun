@@ -65,10 +65,10 @@ export function createSkillHealth({ dataDir, service, settings, notify = () => f
       for (const inst of service.deployer.listInstallations({ active: true })) {
         try {
           const checked = await service.deployer.verify(inst.installationId, { probeRuntime: probe });
-          let folder = service.library.readRevisionFiles(inst.sourceRevisionId);
+          let folder = await service.library.readRevisionFiles(inst.sourceRevisionId);
           for (const runtime of inst.destination.affectedRuntimes) folder = buildExport(folder, TARGET_PROFILE[runtime]);
           const skill = service.library.getSkill(inst.skillId);
-          const scan = service.scanFolder(folder, { name: inst.destination.relativePath, digest: folderDigest(folder), skill });
+          const scan = await service.scanFolderAsync(folder, { name: inst.destination.relativePath, digest: folderDigest(folder), skill });
           const state = checked.state;
           const issues = [];
           if (!state.written) issues.push(state.writtenCheck || 'drift');

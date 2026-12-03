@@ -21,7 +21,8 @@ import { collectFolder } from './bundle.js';
 import { folderDigest } from './library.js';
 import { readHeadOf, readSidecar } from './export.js';
 import { lintText, frontmatterData, asText } from './frontmatter.js';
-import { scanArtifact, withExternalScans, SCAN_ENGINE, SCAN_ENGINE_VERSION, SCAN_POLICY } from './scan.js';
+import { withExternalScans, SCAN_ENGINE, SCAN_ENGINE_VERSION, SCAN_POLICY } from './scan.js';
+import { scanArtifactOffThread } from './scan-task.js';
 import { authorityDelta } from './reviews.js';
 import { effectiveInstallName, nameChecks } from './deploy.js';
 import { PROFILES, TARGET_PROFILE, lintForProfile, profileList, readInvocationIntent, getProfile } from '../../public/shared/skills/ss-profiles.js';
@@ -48,6 +49,22 @@ export const SERVICE_CAPABILITIES = Object.freeze([
   // P4: evaluations from the Test tab (/evals, lib/skills/evals.js): task and trigger cases, the description
   // optimiser, results, history, export and the suite import.
   'evals', 'usage', 'health', 'discover', 'packages', 'external-scanner-status',
+  // 2026-12-02: Discover as a store (docs/skills-studio.md → Discover): one item model with metadata, art served
+  // locally, search / filters / facets / featured, install states, a day's freshness, and the one-sheet install
+  // (POST /discover/items/:id/prepare, then /install).
+  'discover-store',
+  // 2026-12-02: the Codex plugin catalog as a Discover source (`codex-plugins`: plugin/list of the Codex app-server,
+  // its logos and screenshots from the local art cache, plugin/install behind the sheet's confirmation). A page
+  // shows what is Codex's (the source's own row, the sheet of a Codex plugin) only while this is listed.
+  'discover-codex-plugins',
+  // 2026-12-02: the Codex catalog at the size a signed-in Codex lists (14,000 plugins): kept in files of its own,
+  // refreshed off the server's thread, its pictures fetched when first shown, what a plugin holds asked when its
+  // page is opened, and the storefront's shelves made by the server (`GET /discover?shelves=1`).
+  'discover-codex-remote',
+  // 2026-12-02: the Antigravity plugin marketplaces as a Discover source (`antigravity-plugins`: Google's own file
+  // and its partners', read from www.gstatic.com; each plugin an archive pinned by its SHA-256, downloaded, checked
+  // against that pin, inventoried and scanned before `agy plugin install <folder>` behind the sheet's confirmation).
+  'discover-antigravity-plugins',
   // 2026-11-28: every committed install is checked statically by itself (discoverable, eligibility per runtime in
   // `state.eligibilityByRuntime`); the skill view's installation rows carry that `state`; owners and agents can run
   // that check again (POST /installations/:id/check; a probe of Codex / OpenCode only when asked).
@@ -80,6 +97,7 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
   library.setShippedNames(bundledNames);
   const configPath = join(dataDir, 'config.json');
   let bundledSyncedAt = 0;
+  let bundledSync = null;
 
   // ── Configuration ──
 
@@ -162,17 +180,21 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
   }
 
   /** Keep the library's copy of the bundled skills current (a new app version is a new `upstream` revision). */
-  function syncBundled({ force = false } = {}) {
+  async function syncBundled({ force = false } = {}) {
+    if (bundledSync) return bundledSync;
     if (!force && Date.now() - bundledSyncedAt < 60_000) return null;
-    bundledSyncedAt = Date.now();
-    const result = library.syncBundled(shippedSkills(), { appVersion });
-    if (result.some((r) => r.changed)) announce({ type: 'revision.created', reason: 'bundled' });
-    return result;
+    bundledSync = library.syncBundled(shippedSkills(), { appVersion });
+    try {
+      const result = await bundledSync;
+      bundledSyncedAt = Date.now();
+      if (result.some((r) => r.changed)) announce({ type: 'revision.created', reason: 'bundled' });
+      return result;
+    } finally { bundledSync = null; }
   }
 
   /** The revision of a bundled skill installs use: its upstream (what this app version ships). */
-  function bundledRevision(name) {
-    syncBundled();
+  async function bundledRevision(name) {
+    await syncBundled();
     const skill = library.findSkill((s) => s.origin?.kind === 'bundled' && s.origin?.name === name);
     if (!skill || !skill.pointers.upstream) return null;
     return library.getRevision(skill.pointers.upstream);
@@ -207,10 +229,13 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
    * The scan of a folder under the name it installs as. With `skill`, the shipped names it must not take are those
    * of every bundled skill but its own (deploy.js nameChecks); without, every bundled name.
    */
-  function scanFolder({ files }, { name, digest, skill = null }) {
+  function scanInputOf({ files }, { name, skill = null, digest }) {
     const { parsed } = readHeadOf(files);
     const names = nameChecks(skill, name, bundledNames());
-    return withExternalScans(scanArtifact({ type: 'skill', name, files, frontmatter: parsed.data, digest, knownNames: names.knownNames, reservedNames: names.reservedNames }), service.scanners?.evidence(digest));
+    return { type: 'skill', name, files, frontmatter: parsed.data, digest, knownNames: names.knownNames, reservedNames: names.reservedNames };
+  }
+  async function scanFolderAsync(folder, { name, digest, skill = null }) {
+    return withExternalScans(await scanArtifactOffThread(scanInputOf(folder, { name, digest, skill })), service.scanners?.evidence(digest));
   }
 
   /** The name a revision installs under, or null when it has none a folder can take (lint says why). */
@@ -245,7 +270,7 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
   function draftDescription(draftId) {
     if (!draftId) return '';
     return headDescription(() => {
-      const head = library.readDraftFiles(draftId).files.find((f) => f.path === 'SKILL.md');
+      const head = library.draftContents(draftId).files.find((f) => f.path === 'SKILL.md');
       if (!head) throw new Error('no SKILL.md');
       return { bytes: head.bytes };
     });
@@ -254,10 +279,10 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
   function skillSummary(skill) {
     let latest = null;
     if (skill.pointers.latest) {
-      try { latest = library.readRevision(skill.pointers.latest); }
+      try { latest = library.checkedRevisionFolder(skill.pointers.latest).revision; }
       catch (err) {
-        if (!['blob_missing', 'blob_corrupt', 'blob_invalid', 'revision_corrupt'].includes(err.code)) throw err;
-        latest = library.listRevisions(skill.skillId).find((r) => r.revisionId === skill.pointers.latest);
+        if (!['blob_missing', 'blob_corrupt', 'blob_invalid', 'revision_corrupt', 'revision_not_found'].includes(err.code)) throw err;
+        latest = err.code === 'revision_not_found' ? null : library.damagedRevision(skill.skillId, skill.pointers.latest, err.code);
       }
     }
     const installs = deployer.listInstallations({ skillId: skill.skillId, active: true });
@@ -271,11 +296,11 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
     };
   }
 
-  function listSkills() { syncBundled(); return library.listSkills().map(skillSummary); }
+  async function listSkills() { await syncBundled(); return library.listSkills().map(skillSummary); }
   function getSkill(skillId) { const skill = library.getSkill(skillId); return { ...skillSummary(skill), log: skill.log.slice(-50) }; }
 
-  function revisionView(revisionId) {
-    const rev = library.getRevision(revisionId);
+  async function revisionView(revisionId) {
+    const rev = await library.getRevision(revisionId);
     // A skill taken out of the library leaves its versions readable (a closed review or an old installation names
     // them): with no record, no pointer names them.
     const skill = library.readSkill(rev.skillId);
@@ -298,11 +323,12 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
     const { parsed } = readHeadOf(files);
     const intent = readInvocationIntent({ data: parsed.data, sidecar: readSidecar(files) });
     if (existing) {
-      const latest = existing.pointers.latest ? library.getRevision(existing.pointers.latest) : null;
-      const revision = putRevisionIfChanged(existing.skillId, { files, dirs, parentRevisionId: latest?.revisionId || null, source, author, invocationIntent: intent });
+      const latest = existing.pointers.latest ? await library.getRevision(existing.pointers.latest) : null;
+      const revision = await putRevisionIfChanged(existing.skillId, { files, dirs, parentRevisionId: latest?.revisionId || null, source, author, invocationIntent: intent });
       return { skill: skillSummary(library.getSkill(existing.skillId)), revision: revision.revision, created: false, unchanged: revision.unchanged, excluded };
     }
-    const created = library.createSkill({ name: entry.folderName, files, dirs, source, author, origin: { kind: 'adopted', artifactId, rootId: entry.rootId, path: entry.path }, invocationIntent: intent, note: 'Adopted from a runtime folder.' });
+    const origin = { kind: 'adopted', artifactId, rootId: entry.rootId, path: entry.path };
+    const created = await library.createSkill({ name: entry.folderName, files, dirs, source, author, origin, invocationIntent: intent, note: 'Adopted from a runtime folder.' });
     announce({ type: 'revision.created', skillId: created.skill.skillId, revisionId: created.revision.revisionId });
     return { skill: skillSummary(created.skill), revision: created.revision, created: true, excluded };
   }
@@ -354,15 +380,15 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
     return { ...out, skill: skillSummary(library.getSkill(skillId)) };
   }
 
-  function putRevisionIfChanged(skillId, opts) {
+  async function putRevisionIfChanged(skillId, opts) {
     const skill = library.getSkill(skillId);
     if (skill.pointers.latest) {
-      const latest = library.getRevision(skill.pointers.latest);
+      const latest = await library.getRevision(skill.pointers.latest);
       const { files, dirs } = opts;
       const digest = folderDigest({ files, dirs });
       if (latest.contentDigest === digest) return { revision: latest, unchanged: true };
     }
-    const revision = library.putRevision(skillId, opts);
+    const revision = await library.putRevision(skillId, opts);
     announce({ type: 'revision.created', skillId, revisionId: revision.revisionId });
     return { revision, unchanged: false };
   }
@@ -376,14 +402,12 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
       findings: scan.findings.slice(0, 10) };
   }
 
-  function currentReview(rec) {
+  async function currentReview(rec) {
     const old = rec.evidence?.scan;
     if (old?.engineVersion === SCAN_ENGINE_VERSION && old?.policy === SCAN_POLICY) return rec;
     let scan;
     try {
-      const { files, revision } = library.readRevisionFiles(rec.submittedRevisionId);
-      const skill = library.getSkill(revision.skillId);
-      scan = scanFolder({ files }, { name: installNameOf(skill, files) || skill.name, digest: revision.contentDigest, skill });
+      scan = (await library.getRevision(rec.submittedRevisionId)).scan;
     } catch (err) {
       // One damaged submission must not crash the entire Review page or keep a stale pass.
       scan = { engine: SCAN_ENGINE, engineVersion: SCAN_ENGINE_VERSION, policy: SCAN_POLICY,
@@ -393,18 +417,17 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
     return { ...rec, evidence: { ...rec.evidence, scan: reviewScanEvidence(scan) } };
   }
 
-  function submitReview({ revisionId, targets = [], releaseNotes = '', assumptions = [], author, previousReviewId = null }) {
-    const { files, dirs, revision } = library.readRevisionFiles(revisionId);
+  async function submitReview({ revisionId, targets = [], releaseNotes = '', assumptions = [], author, previousReviewId = null }) {
+    const { files, dirs, revision } = await library.readRevisionFiles(revisionId);
     const skill = library.getSkill(revision.skillId);
     const profiles = [...new Set((targets || []).map((t) => (t?.runtime === 'agents' ? 'portable-six-field' : TARGET_PROFILE[t?.runtime])).filter(Boolean))];
     // Checked under the name it installs as (its SKILL.md's), not the library's: that is the folder it would take.
     const installName = installNameOf(skill, files);
     const lint = lintFolder({ files, dirs }, { profiles: profiles.length ? profiles : null, folderName: installName || skill.name });
-    const scan = scanFolder({ files }, { name: installName || skill.name, digest: revision.contentDigest, skill });
+    const scan = revision.scan;
     let delta = null;
     if (skill.pointers.approved && skill.pointers.approved !== revisionId) {
-      const base = library.readRevisionFiles(skill.pointers.approved);
-      const baseScan = scanFolder({ files: base.files }, { name: installNameOf(skill, base.files) || skill.name, digest: base.revision.contentDigest, skill });
+      const baseScan = (await library.getRevision(skill.pointers.approved)).scan;
       delta = authorityDelta(baseScan.authority, scan.authority);
     } else delta = authorityDelta({}, scan.authority);
     const diff = skill.pointers.approved && skill.pointers.approved !== revisionId ? library.diffRevisions(skill.pointers.approved, revisionId) : null;
@@ -417,18 +440,18 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
       invocation: lint.invocation,
     };
     const res = reviews.submit({ revisionId, targets, releaseNotes, assumptions, author, evidence, previousReviewId });
-    return { ...res, review: currentReview(res.review), scan, lint };
+    return { ...res, review: await currentReview(res.review), scan, lint };
   }
 
-  function decideReview(reviewId, { decision, reason, by }) {
+  async function decideReview(reviewId, { decision, reason, by }) {
     const rec = reviews.get(reviewId);
     let scan = null;
     let installName = null;
     if (decision === 'approve') {
-      const { files, revision } = library.readRevisionFiles(rec.submittedRevisionId);
+      const { files, revision } = await library.readRevisionFiles(rec.submittedRevisionId);
       const skill = library.getSkill(revision.skillId);
       installName = installNameOf(skill, files);
-      scan = scanFolder({ files }, { name: installName || skill.name, digest: revision.contentDigest, skill });
+      scan = revision.scan;
     }
     return reviews.decide(reviewId, { decision, reason, by, scan, installName });
   }
@@ -475,7 +498,7 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
 
   /** The server's one run at start (lib/skills/migration.js autoMigrate): announced when something moved. */
   async function autoMigrateBridges() {
-    syncBundled();
+    await syncBundled();
     const out = await migration.autoMigrate();
     if (out.ran) announce({ type: 'migration.changed', journalId: out.result?.journalId || null, auto: true });
     return out;
@@ -525,8 +548,12 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
     catalogPage: (q) => catalog.page(q), catalogDetail: (id) => catalog.detail(id), catalogFind: (id) => catalog.find(id), catalogScan: (o) => catalog.scan(o),
     profiles: () => profileList(), profileIds: () => Object.keys(PROFILES),
     syncBundled, bundledRevision, shippedSkills,
-    listSkills, getSkill, revisionView, adopt, removeSkill, listArchived, restoreSkill, lintFolder, scanFolder,
-    library, deployer, reviews: { ...reviews, get: (id) => currentReview(reviews.get(id)), list: (opts) => reviews.list(opts).map(currentReview) }, migration,
+    // The names of the skills SynaBun ships (a skill a plugin bundles must not pass for one: Discover's plugin scan).
+    bundledNames,
+    listSkills, getSkill, revisionView, adopt, removeSkill, listArchived, restoreSkill, lintFolder, scanFolder: scanFolderAsync, scanFolderAsync,
+    library, deployer, reviews: { ...reviews, get: (id) => currentReview(reviews.get(id)), list: (opts) => Promise.all(reviews.list(opts).map(currentReview)) }, migration,
+    // The queue's records as they are stored, newest first, without their evidence (Discover's install states).
+    reviewStates: (opts) => reviews.list(opts).map((r) => ({ reviewId: r.reviewId, skillId: r.skillId, state: r.state, submittedRevisionId: r.submittedRevisionId, createdAt: r.createdAt })),
     submitReview, decideReview, installPlan, install, status, legacyTargetStates,
     autoMigrateBridges, enableEligibility,
   };

@@ -40,6 +40,7 @@
 // The registry is in memory. The runtime flags a remote session on its record,
 // so after a restart a session nobody registered again reads as read-only.
 
+import { sayMachine } from './desktop/machine-word.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir, platform as osPlatform } from 'node:os';
 import { resolve, relative, isAbsolute } from 'node:path';
@@ -186,6 +187,10 @@ const COMPUTER_OFF_TEXT = Object.freeze({
 });
 /** What a brain is told when a computer tool is refused (`reason`: remoteComputerUse's, or null). */
 export function remoteComputerDenial(reason = null) {
+  // The sentences name the machine ("this Mac"): they are said as they read on this one.
+  return sayMachine(remoteComputerDenialText(reason));
+}
+function remoteComputerDenialText(reason = null) {
   return COMPUTER_OFF_TEXT[reason] || 'Computer use is not available from WhatsApp right now.';
 }
 

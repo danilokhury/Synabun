@@ -37,7 +37,7 @@ import { WORKER_GUARD_DEFAULT, describeConfinementEvent, normalizeWorkerGuardMod
 import { draftConfinementSupport } from './skills/draft-confinement.js';
 import { EVAL_CONFINEMENT, EVAL_ROLES, evalConfinementSupport } from './skills/eval-confinement.js';
 import { initOf as evalInitOf, toolCallsOf as evalToolCallsOf } from './skills/eval-trace.js';
-import { contextVariantOf, defaultIsHidden, defaultModelRow, findModel, hiddenModelId, providerAllHidden, providerEmpty, rowMakes } from './assistant-catalog.js';
+import { contextVariantOf, defaultIsHidden, defaultModelRow, findModel, hiddenListUnknown, hiddenListUnknownError, hiddenModelId, providerAllHidden, providerEmpty, rowMakes } from './assistant-catalog.js';
 import { TASK_CLASS_META, classPlaybook, collectedMedia, describeTarget, designFit, requiredOutput, requiresVision, runContract } from './assistant-router.js';
 import { MAX_MEDIA_BYTES, MAX_RUN_MEDIA_BYTES, copyRunMedia, mediaType, mediaUrl, servableRunMedia } from './assistant-media.js';
 import { loadPlaybook } from './assistant-playbooks.js';
@@ -956,6 +956,15 @@ export function createAssistantDispatcher({
     let model = spec.model && String(spec.model).trim() && String(spec.model).trim().toLowerCase() !== 'auto' ? String(spec.model).trim() : null;
     let modelInfo = null;
     let modelContextWindow = null;
+    // A provider whose list of switched-off models cannot be read runs nothing (an unknown list is never "nothing
+    // is off"): refused with the reason, retryable. Read now, and from the build in hand.
+    let unknownReason = null;
+    try { unknownReason = typeof catalog?.hiddenUnknownReason === 'function' ? catalog.hiddenUnknownReason(provider) : null; } catch { unknownReason = null; }
+    unknownReason ||= catalogValue ? hiddenListUnknown(catalogValue, provider) : null;
+    if (unknownReason) {
+      const refusal = hiddenListUnknownError(provider, unknownReason);
+      throw new DispatchError(refusal.code, refusal.message, { status: refusal.status, retryable: true });
+    }
     // Models the user hid (Assistant → Models; Settings → OpenCode) never run.
     if (catalogValue && providerAllHidden(catalogValue, provider)) {
       throw new DispatchError('MODEL_DISABLED', `Every ${provider} model is disabled in the Assistant's Models list. Pick another provider from agent_catalog, or ask the user to enable one (⋯ → Models…).`, { status: 400 });

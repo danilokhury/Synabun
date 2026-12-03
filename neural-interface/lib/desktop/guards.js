@@ -19,26 +19,51 @@ const MODIFIERS = new Map([
   ['fn', 'fn'],
 ]);
 
-/** "cmd+shift+t" / "ctrl+a" / "Return" → { modifiers:[...], key, printable } */
-export function parseCombo(combo) {
+// Windows. `cmd` means Ctrl there: a model that writes the macOS shortcut
+// ("cmd+s", "cmd+c") gets the Windows shortcut it meant, where the Windows key
+// would have opened the shell's own hotkeys (Win+S search, Win+D show desktop).
+// The Windows key is asked for by name: `win` (also `super`, `meta`, `windows`).
+const MODIFIERS_WIN32 = new Map([
+  ['cmd', 'ctrl'], ['command', 'ctrl'],
+  ['ctrl', 'ctrl'], ['control', 'ctrl'],
+  ['win', 'win'], ['windows', 'win'], ['super', 'win'], ['meta', 'win'],
+  ['shift', 'shift'],
+  ['alt', 'alt'], ['option', 'alt'], ['opt', 'alt'],
+  ['fn', 'fn'],
+]);
+
+/** The modifier names a platform's key combos accept, mapped to the modifier each one presses. */
+export function comboModifiers(platform = 'darwin') {
+  return platform === 'win32' ? MODIFIERS_WIN32 : MODIFIERS;
+}
+
+/**
+ * "cmd+shift+t" / "ctrl+a" / "Return" → { modifiers:[...], key, printable, paste }.
+ * `platform` decides what a modifier name presses (comboModifiers): on win32
+ * "cmd+v" is ctrl+v. Printable input and a paste must never reach a password field.
+ */
+export function parseCombo(combo, platform = 'darwin') {
+  const names = comboModifiers(platform);
   const parts = String(combo || '').split('+').map((part) => part.trim()).filter(Boolean);
   const modifiers = [];
   let key = null;
   for (const part of parts) {
-    const mod = MODIFIERS.get(part.toLowerCase());
+    const mod = names.get(part.toLowerCase());
     if (mod) { if (!modifiers.includes(mod)) modifiers.push(mod); }
     else key = part;
   }
-  const hasCommand = modifiers.includes('cmd') || modifiers.includes('ctrl');
+  const hasCommand = modifiers.includes('cmd') || modifiers.includes('ctrl') || modifiers.includes('win');
   const single = !!key && [...key].length === 1;
-  const paste = modifiers.includes('cmd') && /^v$/i.test(key || '');
+  const paste = platform === 'win32'
+    ? (modifiers.includes('ctrl') && /^v$/i.test(key || '')) || (modifiers.includes('shift') && /^insert$/i.test(key || ''))
+    : modifiers.includes('cmd') && /^v$/i.test(key || '');
   return { modifiers, key, printable: (single && !hasCommand) || paste, paste };
 }
 
 /** Modifier list for clicks (Anthropic passes held keys in `text`, e.g. "shift" or "cmd+shift"). */
-export function clickModifiers(text) {
+export function clickModifiers(text, platform = 'darwin') {
   if (!text) return [];
-  return parseCombo(text).modifiers;
+  return parseCombo(text, platform).modifiers;
 }
 
 function luhn(digits) {
@@ -132,6 +157,8 @@ export function blockedAppRule(config = {}, { bundleId = null, name = null } = {
     if (bundleId && hasPrefix(bundleId, rule.bundlePrefixes)) return rule;
     if (appName && rule.nameRe) { try { if (new RegExp(String(rule.nameRe).normalize('NFC'), 'i').test(appName)) return rule; } catch {} }
     if (appName && (rule.bundleIds || []).some((id) => id.toLowerCase().endsWith(`.${appName.toLowerCase().replace(/\s+/g, '')}`))) return rule;
+    // Windows: an app asked for by its bare name ("notepad") is the executable "notepad.exe".
+    if (appName && (rule.bundleIds || []).some((id) => id.toLowerCase() === `${appName.toLowerCase().replace(/\s+/g, '')}.exe`)) return rule;
   }
   return isBrowserBundle(config, bundleId) ? browserGuardRule(config) : null;
 }

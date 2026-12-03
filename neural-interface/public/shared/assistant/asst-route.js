@@ -1547,7 +1547,14 @@ export async function openModelsManager(hooks = {}) {
   const tabs = [...modal.querySelectorAll('.asst-models-tab')];
   const badge = modal.querySelector('.asst-models-badge');
   const returnTo = document.activeElement;
-  const state = { tab: MODEL_TABS.includes(hooks.tab) ? hooks.tab : 'available', models: null, archived: {}, error: '', filter: '', busy: new Set(), openGroups: new Set() };
+  const state = { tab: MODEL_TABS.includes(hooks.tab) ? hooks.tab : 'available', models: null, archived: {}, unknown: {}, error: '', filter: '', busy: new Set(), openGroups: new Set() };
+  // A change takes its row out of the list and the next one slides under the pointer: for a moment after
+  // that redraw no switch and no Restore button takes a click (a double-click must not change a second model).
+  // asst-models-guard.js is loaded with the manager, not with the page; every redraw after a change waits for
+  // it before it arms, so no click falls in between.
+  let slideGuard = { arm() {}, blocks: () => false };
+  const guardLoaded = import('./asst-models-guard.js').then((m) => { slideGuard = m.createSlideGuard(); }).catch(() => {});
+  const armSlideGuard = async () => { await guardLoaded; slideGuard.arm(); };
 
   function close() {
     if (!overlay.isConnected) return;
@@ -1612,12 +1619,14 @@ export async function openModelsManager(hooks = {}) {
     return `${entry.id} ${arr(entry.rows).map(r => `${r.id} ${r.label || ''} ${r.context || ''}`).join(' ')}`.toLowerCase().includes(state.filter);
   }
 
-  async function send(provider, change, onError = () => {}) {
+  async function send(provider, change, onError = () => {}, source = 'models-modal') {
     try {
-      const res = await patchHiddenModels({ provider, ...change });
+      // `source` is for the server's record of changes only: which control asked.
+      const res = await patchHiddenModels({ provider, ...change, source });
       invalidateModelCatalog();
       try { hooks.onChanged?.(res?.providers || null); } catch { /* ignore */ }
       await load({ keepFocus: true });
+      await armSlideGuard();
     } catch (err) {
       onError();
       hooks.onToast?.(`${tr('assistant.models.saveFailed', 'Could not update the model')}: ${err?.message || err}`);
@@ -1630,7 +1639,7 @@ export async function openModelsManager(hooks = {}) {
     state.busy.add(key);
     sw.setAttribute('aria-checked', 'false');
     sw.disabled = true;
-    await send(provider, { hide: [row.id] }, () => { sw.setAttribute('aria-checked', 'true'); });
+    await send(provider, { hide: [row.id] }, () => { sw.setAttribute('aria-checked', 'true'); }, 'models-modal:switch');
     state.busy.delete(key);
     sw.disabled = false;
   }
@@ -1642,7 +1651,7 @@ export async function openModelsManager(hooks = {}) {
     if (state.busy.has(key)) return;
     state.busy.add(key);
     if (btn) btn.disabled = true;
-    await send(provider, { show: list }, () => { if (btn?.isConnected) btn.disabled = false; });
+    await send(provider, { show: list }, () => { if (btn?.isConnected) btn.disabled = false; }, list.length > 1 ? 'models-modal:restore-many' : 'models-modal:restore');
     state.busy.delete(key);
   }
 
@@ -1672,7 +1681,7 @@ export async function openModelsManager(hooks = {}) {
     sw.setAttribute('aria-checked', 'true');
     sw.setAttribute('aria-label', `${row.label || row.id}${row.context ? ` (${row.context})` : ''}: ${tr('assistant.models.available', 'available')}`);
     sw.innerHTML = '<span class="asst-models-knob" aria-hidden="true"></span>';
-    sw.addEventListener('click', () => toggle(provider, row, sw));
+    sw.addEventListener('click', () => { if (!slideGuard.blocks()) toggle(provider, row, sw); });
     node.appendChild(sw);
     return node;
   }
@@ -1699,7 +1708,7 @@ export async function openModelsManager(hooks = {}) {
     const btn = el('button', 'asst-btn asst-models-restore', tr('assistant.models.restore', 'Restore'));
     btn.type = 'button';
     btn.setAttribute('aria-label', `${tr('assistant.models.restore', 'Restore')} ${entry.id}`);
-    btn.addEventListener('click', () => restore(provider, [entry.id], btn));
+    btn.addEventListener('click', () => { if (!slideGuard.blocks()) restore(provider, [entry.id], btn); });
     node.appendChild(btn);
     return node;
   }
@@ -1707,7 +1716,7 @@ export async function openModelsManager(hooks = {}) {
   function restoreAllButton(provider, entries, text) {
     const btn = el('button', 'asst-btn asst-models-restore-all', text);
     btn.type = 'button';
-    btn.addEventListener('click', () => restore(provider, entries.map(e => e.id), btn));
+    btn.addEventListener('click', () => { if (!slideGuard.blocks()) restore(provider, entries.map(e => e.id), btn); });
     return btn;
   }
 
@@ -1789,6 +1798,14 @@ export async function openModelsManager(hooks = {}) {
       banner.appendChild(el('span', null, state.error));
       sections.appendChild(banner);
     }
+    for (const [provider, reason] of Object.entries(state.unknown || {})) {
+      if (typeof reason !== 'string' || !reason) continue;
+      const note = el('div', 'asst-routes-error asst-models-unreadable');
+      note.setAttribute('role', 'status');
+      note.dataset.provider = provider;
+      note.appendChild(el('span', null, tr('assistant.models.listUnreadable', '{provider}: the list of switched-off models could not be read ({reason}). None of its models is used until it can be read, because SynaBun does not know which ones you switched off. Fix or remove the file, then reopen this window.', { provider: providerLabel(provider), reason })));
+      sections.appendChild(note);
+    }
     if (!state.models) return;
     if (state.tab === 'archived') renderArchived();
     else renderAvailable();
@@ -1800,6 +1817,8 @@ export async function openModelsManager(hooks = {}) {
       const data = await fetchManageCatalog();
       state.models = obj(data?.models) || {};
       state.archived = obj(data?.archived) || {};
+      // A provider whose list of switched-off models could not be read: none of its models is used (the server says why).
+      state.unknown = obj(data?.unknown) || {};
     } catch (err) {
       state.models = null;
       state.error = `${tr('assistant.models.loadFailed', 'Could not load the models')}: ${err?.message || err}`;
@@ -1808,7 +1827,8 @@ export async function openModelsManager(hooks = {}) {
     if (!keepFocus) filterInput.focus({ preventScroll: true });
   }
 
-  _modelsManager = { close, reload: () => load({ keepFocus: true }), selectTab };
+  // Another window changed the lists: the rows move here too, so the same moment without clicks follows.
+  _modelsManager = { close, reload: () => load({ keepFocus: true }).then(armSlideGuard), selectTab };
   syncTabs();
   await load();
   return { el: overlay, close, reload: load, selectTab };

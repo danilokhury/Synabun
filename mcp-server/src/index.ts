@@ -115,7 +115,7 @@ const GROUP_REGISTRARS: Readonly<Record<string, (server: McpServer) => Registere
   // Role-gated like agents: the Assistant drafts skills and submits them for review; the owner installs.
   // agents-p6: agent_definition rides here (the same authoring gate: the Assistant drafts, the owner approves).
   skills: (server) => [...registerSkillTools(server), ...registerAgentDefinitionTools(server)],
-  // Capability-gated: a caller holding a desktop grant, macOS only.
+  // Capability-gated: a caller holding a desktop grant (the Neural Interface mints one on macOS and Windows).
   computer: registerComputerTools,
   // agents-p4. Context-gated: a run that works a team slice sees it; the Neural Interface checks every call.
   team: registerTeamTools,

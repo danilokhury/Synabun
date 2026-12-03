@@ -53,6 +53,7 @@ export const attr = (name, value) => (value === null || value === undefined || v
 
 const svg = (body, size = 16) => raw(`<svg class="sx-i" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${body}</svg>`);
 export const ICONS = Object.freeze({
+  verified: svg('<path fill="currentColor" stroke="none" d="m12 1 3 2 3.5.5 1.5 3.2 2 2.8-.6 3.5.1 3.5-2.9 2-2.2 2.8-3.5-.2-3.4.9-2.7-2.2-3.3-1.3-.7-3.5L1 12l1.8-3 1-3.4L7.2 4 10 1.8z"/><path d="m7.5 12 3 3 6-6" stroke="var(--panel)" fill="none" stroke-width="2"/>', 14),
   mark: svg('<path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="4"/>'),
   library: svg('<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 9h16M9 9v11"/>'),
   review: svg('<path d="M5 12l4 4 10-10"/>'),

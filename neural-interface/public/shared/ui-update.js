@@ -10,7 +10,7 @@
 // desktop-update-view.js). The npm/GitHub check above is never asked.
 // ═══════════════════════════════════════════
 
-import { showUpdateToast } from './ui-tool-updates.js';
+import { forceCheckToolUpdates, showUpdateToast } from './ui-tool-updates.js';
 import { emit } from './state.js';
 import { getLocale, t } from './i18n.js';
 import { desktopBridge } from './desktop-bridge.js';
@@ -21,12 +21,15 @@ import {
 
 const $ = (id) => document.getElementById(id);
 const SYNABUN_GITHUB_URL = 'https://github.com/danilokhury/Synabun';
+/** The hourly look for updates. server.js has the same value; a module of its own would load before the page shows (tests/boot-critical-path.test.mjs). */
+const UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 
 let _versionData = null;
 let _btnWired = false;
-let _pollWired = false;
+let hourlyTimer = null;
 // Inside the desktop app: the updater's last report as it came, and the update
 // dialog while it is open ({ overlay, update, close }).
+let desktopListenersWired = false;
 let _desktopState = null;
 let _desktopDialog = null;
 
@@ -153,7 +156,40 @@ function maybeShowUpdateAlert(data, { once = true } = {}) {
   }, 500);
 }
 
+let lastFullCheck = 0;
+let fullChecksRunning = 0;
+
+export async function checkAllUpdates({ hourly = false } = {}) {
+  if (hourlyTimer !== null) scheduleHourlyUpdate();
+  fullChecksRunning++;
+  try {
+    const results = await Promise.all([
+      forceCheckToolUpdates({ hourly }),
+      hourly && desktopBridge() ? null : forceCheckSynabunUpdate({ passive: hourly }),
+    ]);
+    if (hourly) emit('synabun-update:changed', _versionData);
+    return results;
+  } finally {
+    fullChecksRunning--;
+  }
+}
+
+function hourlyUpdateTick() {
+  if (document.hidden || fullChecksRunning || Date.now() - lastFullCheck < UPDATE_CHECK_INTERVAL_MS) return;
+  return checkAllUpdates({ hourly: true }).catch(() => {});
+}
+
+function scheduleHourlyUpdate() {
+  lastFullCheck = Date.now();
+  clearInterval(hourlyTimer);
+  hourlyTimer = setInterval(hourlyUpdateTick, UPDATE_CHECK_INTERVAL_MS);
+}
+
 export async function initUpdate() {
+  if (hourlyTimer === null) {
+    scheduleHourlyUpdate();
+    document.addEventListener('visibilitychange', hourlyUpdateTick);
+  }
   const desktop = desktopBridge();
   if (desktop) return initDesktopUpdate(desktop);
   try {
@@ -163,15 +199,6 @@ export async function initUpdate() {
     applyTopRightButton(_versionData);
     // Settings > App: with automatic updates off the server looks only when asked, and the page does not ask by itself.
     if (_versionData?.autoCheck !== false) maybeShowUpdateAlert(_versionData);
-
-    if (!_pollWired) {
-      _pollWired = true;
-      setInterval(() => {
-        if (_versionData?.autoCheck === false) return;
-        // Passive: with the automatic check off (another tab may have turned it off) the server asks nothing.
-        forceCheckSynabunUpdate({ alert: true, passive: true }).catch(() => {});
-      }, 30 * 60 * 1000);
-    }
   } catch { /* silent — no update UI if check fails */ }
 }
 
@@ -250,7 +277,7 @@ export function openUpdateSettings() {
     .catch((error) => console.warn('[update] could not open Settings', error));
 }
 
-/** Settings > App changed the automatic update check of an npm or Git install: the half-hourly look follows it. */
+/** Settings > App changed the automatic update check of an npm or Git install: the hourly look follows it. */
 export function noteSynabunAutoCheck(auto) {
   if (_versionData && !_versionData.desktop) _versionData = { ..._versionData, autoCheck: auto !== false };
 }
@@ -415,8 +442,8 @@ async function noticeAction(id) {
 }
 
 async function initDesktopUpdate(desktop) {
-  if (!_pollWired) {
-    _pollWired = true;
+  if (!desktopListenersWired) {
+    desktopListenersWired = true;
     // No polling of our own: the app checks on its schedule and says what changed.
     try { desktop.updates.onChange((state) => applyDesktopState(state)); } catch {}
     try { desktop.updates.onOpen?.((state) => handleDesktopMenuCheck(state)); } catch {}

@@ -36,7 +36,8 @@ import { makeConfinedDir, readConfinedFile, removeConfinedEntry, replaceFileAtom
 import { executablePaths, intendedDigest, keepsExecutableBit, readManifest } from './digest.js';
 import { LibraryError, digestOf } from './library.js';
 import { buildExport, readHeadOf, readSidecar } from './export.js';
-import { scanArtifact, scanAllows, withExternalScans, scanEvidenceKey } from './scan.js';
+import { scanAllows, withExternalScans, scanEvidenceKey } from './scan.js';
+import { scanArtifactOffThread } from './scan-task.js';
 import { bundleNameProblem } from './bundle.js';
 import { PORTABLE_NAME_RE, TARGET_PROFILE, getProfile, lintForProfile } from '../../public/shared/skills/ss-profiles.js';
 import { analyzeResources, argumentDiagnostics } from '../../public/shared/skills/ss-resources.js';
@@ -316,7 +317,7 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
   function installedExecutables(inst) {
     if (Array.isArray(inst?.export?.executables)) return inst.export.executables;
     try {
-      const source = library.readRevisionFiles(inst.sourceRevisionId);
+      const source = library.checkedRevisionFolder(inst.sourceRevisionId);
       let exported = { files: source.files, dirs: source.dirs };
       for (const runtime of inst.destination.affectedRuntimes || []) exported = buildExport(exported, TARGET_PROFILE[runtime]);
       if (exported.digest === inst.export.artifactDigest) return [...executablePaths(exported.files)];
@@ -373,9 +374,9 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
    */
   async function plan({ revisionId, targets }) {
     if (!Array.isArray(targets) || !targets.length || targets.length > 12) throw new DeployError(400, 'Name 1 to 12 targets.', 'invalid_target');
-    const revision = library.getRevision(revisionId);
+    const source = await library.readRevisionFiles(revisionId);
+    const { revision } = source;
     const skill = library.getSkill(revision.skillId);
-    const source = library.readRevisionFiles(revisionId);
     const name = installName(skill, source.files);
     const wanted = targets.map(normalizeTarget);
     if (new Set(wanted.map((t) => t.key)).size !== wanted.length) throw new DeployError(400, 'A target is named twice.', 'invalid_target');
@@ -422,10 +423,12 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
       const exportDiagnostics = exported.diagnostics;
       if (lint.errors || exportDiagnostics.some((d) => d.severity === 'error')) blocked.push({ code: 'lint_errors', message: `${lint.errors + exportDiagnostics.filter((d) => d.severity === 'error').length} problem(s) keep it from working in ${runtimes.map((r) => RUNTIME_LABEL[r]).join(' and ')}.` });
       const { parsed } = readHeadOf(exported.files);
-      const scan = withExternalScans(scanArtifact({ type: 'skill', name, files: exported.files, frontmatter: parsed.data, digest: exported.digest, knownNames: names.knownNames, reservedNames: names.reservedNames }), await externalScanner({ ...revision, contentDigest: exported.digest }, exported));
+      // Off the server's thread, with a deadline: a scan without an answer is an error record, which blocks below.
+      const scan = withExternalScans(await scanArtifactOffThread({ type: 'skill', name, files: exported.files, frontmatter: parsed.data, digest: exported.digest, knownNames: names.knownNames, reservedNames: names.reservedNames }), await externalScanner({ ...revision, contentDigest: exported.digest }, exported));
       // What SynaBun ships was reviewed with the app it ships in: its findings are shown, not asked about again.
       // Everything else (an import, a folder of the user's, an agent's revision) needs the findings confirmed.
       const trustedBundled = revision.source?.kind === 'bundled' && !scan.external?.length && !['error', 'incomplete'].includes(scan.status);
+      if (revision.scan.status === 'error' && scan.gate !== 'blocked') blocked.push({ code: 'scan_blocked', message: 'The source revision has no completed scan.' });
       if (scan.gate === 'blocked') blocked.push({ code: 'scan_blocked', message: scan.status === 'error' ? `The scan failed (${scan.error}): nothing is installed without one.` : 'The scan found something that blocks this install.' });
       else if (scan.gate === 'review' && !trustedBundled) needs.push({ code: 'acknowledge_scan', digest: exported.digest, message: 'Review the scan\'s findings and confirm them for these exact files.' });
       if (reviewNeeded) blocked.push({ code: 'review_required', message: 'The Assistant made this revision: approve it in the Review queue before it is installed.' });
@@ -466,18 +469,28 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
         refresh, eligibility: eligible, blocked, needs, ready: !blocked.length && !needs.length,
       });
     }
-    const subject = { revisionId, contentDigest: revision.contentDigest, targets: out.map((t) => [t.targetKey, t.destination || null, t.export?.artifactDigest || null, t.destinationState?.currentDigest ?? null, t.destinationState?.state || null, t.blocked.map((b) => b.code), t.scan?.evidenceKey || null, t.needs.map((n) => [n.code, n.digest || null])]) };
+    assertCurrentSkill(skill.skillId, skill.etag);
+    const subject = { revisionId, latest: skill.pointers.latest, contentDigest: revision.contentDigest, targets: out.map((t) => [t.targetKey, t.destination || null, t.export?.artifactDigest || null, t.destinationState?.currentDigest ?? null, t.destinationState?.state || null, t.blocked.map((b) => b.code), t.scan?.evidenceKey || null, t.needs.map((n) => [n.code, n.digest || null])]) };
     return {
-      skillId: skill.skillId, skillName: skill.name, revisionId, contentDigest: revision.contentDigest, author: revision.author, name,
+      skillId: skill.skillId, skillEtag: skill.etag, skillName: skill.name, revisionId, contentDigest: revision.contentDigest, author: revision.author, name,
       targets: out, planDigest: digestOf(subject), createdAt: now(),
     };
+  }
+
+  function assertCurrentSkill(skillId, etag) {
+    if (library.readSkill(skillId)?.etag !== etag) throw new DeployError(409, 'The skill changed while its install was being checked. Request a new plan.', 'plan_changed');
   }
 
   /**
    * Install a planned revision. `decisions[targetKey]`: `{ expectedDestinationDigest, acknowledgedDigest }` (the
    * person confirmed replacing exactly what is there, and the scan's findings for exactly these bytes).
    */
-  async function install({ revisionId, targets, planDigest, decisions = {}, principal = { kind: 'owner' }, reviewId = null, migration = null }) {
+  async function install(request) {
+    const { skillId } = library.checkedRevisionFolder(request.revisionId).revision;
+    return library.withSkillLock(skillId, () => installLocked(request));
+  }
+
+  async function installLocked({ revisionId, targets, planDigest, decisions = {}, principal = { kind: 'owner' }, reviewId = null, migration = null }) {
     const fresh = await plan({ revisionId, targets });
     if (typeof planDigest !== 'string' || planDigest !== fresh.planDigest) {
       throw new DeployError(409, 'What would be installed changed since the plan was shown. Nothing was installed; look at the new plan.', 'plan_changed', { plan: fresh });
@@ -492,7 +505,8 @@ export function createDeployer({ library, roots, ownership, dataDir, config = ()
       const scanOk = scanAllows({ digest: t.scan.digest, status: t.scan.status, gate: t.scan.gate }, { digest: t.export.artifactDigest, acknowledgedDigest: t.scan.trustedBundled ? t.export.artifactDigest : (decision.acknowledgedDigest || null) });
       if (!scanOk.ok) { results.push({ targetKey: t.targetKey, status: 'skipped', reasons: [{ code: scanOk.code, message: scanOk.message }] }); continue; }
       try {
-        const source = library.readRevisionFiles(revisionId);
+        const source = library.checkedRevisionFolder(revisionId);
+        assertCurrentSkill(fresh.skillId, fresh.skillEtag);
         let exported = { files: source.files, dirs: source.dirs };
         for (const runtime of t.affectedRuntimes) exported = buildExport(exported, TARGET_PROFILE[runtime]);
         if (exported.digest !== t.export.artifactDigest) throw new DeployError(409, 'The export changed while it was being installed.', 'export_changed');

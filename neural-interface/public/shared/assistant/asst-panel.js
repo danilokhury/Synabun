@@ -48,7 +48,7 @@ import { createRenderer, ICON_ASSISTANT, mdInto } from './asst-render.js';
 import { createLimitDismissals } from './asst-limit-dismissals.js';
 import { createMascotDirector, MASCOT_TIMING, turnEndPose } from './asst-mascot.js';
 import { lastInputAt, onKey, onPointer } from '../synabun-ticker.js';
-import { buildControlResponse, closedControlState, normalizeControlRequest, renderControlCard } from './asst-control.js';
+import { assistantSwitchSummary, buildControlResponse, closedControlState, normalizeControlRequest, renderControlCard } from './asst-control.js';
 import { buildPromptText, createComposer } from './asst-composer.js';
 import { buildDispatchSpec, parseSlashCommand, slashHelpMarkdown } from './asst-slash.js';
 import { resolveStopTarget } from './asst-stop.js';
@@ -82,6 +82,7 @@ import {
   closeAssistantSession, dispatchAssistantRun, escalateAssistantRun, focusAssistantRun, getAssistantRun,
   fetchManageCatalog, getAssistantRunResult, getAssistantSession, getAssistantSessionUsage, getRouting, killAllAssistantRuns, removeAssistantRun, clearFinishedAssistantRuns,
   listAssistantSessions, patchAssistantSession, patchHiddenModels, setAdminSandbox, stopAssistantRun, uploadAssistantAttachment, readAssistantShellOutput,
+  answerRouteChange,
 } from './asst-api.js';
 
 const ICON_SESSIONS = '<svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h12"/></svg>';
@@ -1052,8 +1053,11 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
         return;
       }
       case 'control_resolved':
-        // Answered somewhere else (WhatsApp, another window): this card is done.
-        lockControl(packet.request_id, resolvedLabel(packet.origin, tt('assistant.control.state.answered', 'Answered')));
+        // Answered somewhere else (WhatsApp, another window): this card is done. A route-change card says how
+        // it was answered (`outcome`), in whichever window it was.
+        lockControl(packet.request_id, packet.outcome === 'approved' ? tt('assistant.routeChange.state.approved', 'Approved')
+          : packet.outcome === 'declined' ? tt('assistant.routeChange.state.notNow', 'Not now')
+            : resolvedLabel(packet.origin, tt('assistant.control.state.answered', 'Answered')));
         return;
       case 'reattach_result':
         rebuildBg();
@@ -1326,6 +1330,7 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
       enabled: st.computerEffective,
       supported: st.desktopSupported !== false,
       setupState: st.setupInfo?.state || 'loading',
+      platform: st.setupInfo?.platform || '',
       active: st.desktopActive,
       remote: st.computerRemote || null,
     });
@@ -1634,7 +1639,46 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
     return true;
   }
 
+  /**
+   * The user's answer to a saved-route change the Assistant proposed. It goes to the proposal's own route, which
+   * the server takes from the owner's page alone (never this socket): approved → the row is saved and the card says
+   * so; overtaken or refused → the card says "Not applied" and a toast says why; the server busy → the card takes
+   * the click again.
+   */
+  async function answerRouteChangeCard(n, decision) {
+    const held = controls.get(n.requestId) || null;
+    const card = held?.card || null;
+    const approve = decision.behavior === 'allow';
+    try {
+      const result = await answerRouteChange(n.requestId, approve ? 'approve' : 'later');
+      if (destroyed || !controls.has(n.requestId)) return;
+      lockControl(n.requestId);
+      card?.setStatus?.(result?.status === 'approved' ? tt('assistant.routeChange.state.approved', 'Approved') : tt('assistant.routeChange.state.notNow', 'Not now'));
+    } catch (err) {
+      // A decision can arrive over the socket while the page's competing POST is in flight.
+      if (destroyed || !controls.has(n.requestId)) return;
+      const why = err?.message || String(err);
+      if ((err?.code === 'ROUTE_CHANGE_BUSY' || err?.retryable) && card?.reopen) {
+        // Nothing was changed and the card is still open on the server: it takes the click again.
+        card.reopen();
+        setStatus('action');
+        syncBlocked();
+      } else {
+        lockControl(n.requestId);
+        card?.expire?.(tt('assistant.routeChange.state.notApplied', 'Not applied'));
+        if (err?.code === 'ROUTE_CHANGE_NOT_OPEN') {
+          // The decision packet may arrive after this HTTP response.
+          if (card) answeredCards.set(n.requestId, card);
+          while (answeredCards.size > 20) answeredCards.delete(answeredCards.keys().next().value);
+          return;
+        }
+      }
+      toast(`${tt('assistant.routeChange.failed', 'The saved route was not changed')}: ${why}`);
+    }
+  }
+
   function respondControl(n, decision) {
+    if (n.kind === 'route_change') { answerRouteChangeCard(n, decision); return; }
     const response = buildControlResponse(n, decision);
     if (n.kind === 'clarify') {
       // The server's clarifier owns it: a brain waiting in agent_clarify continues; an idle one gets a mailbox turn.
@@ -1660,6 +1704,16 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
     syncBlocked();
   }
 
+  /** "The Assistant switched off codex/gpt-5.5" for a change event the Assistant made in another conversation, else ''. */
+  function assistantSwitchText(msg, { ownSession = '' } = {}) {
+    const said = assistantSwitchSummary(msg, { ownSession });
+    if (!said) return '';
+    return [
+      said.off.length ? tt('assistant.models.assistantOff', 'The Assistant switched off {models}', { models: said.off.join(', ') }) : '',
+      said.on.length ? tt('assistant.models.assistantOn', 'The Assistant switched on {models}', { models: said.on.join(', ') }) : '',
+    ].filter(Boolean).join(' · ');
+  }
+
   /** The locked-card label for who answered: WhatsApp by name, the panel as `fallback`. */
   function resolvedLabel(who, fallback = null) {
     if (who === 'whatsapp') return tt('assistant.control.state.answeredOnWhatsApp', 'Answered on WhatsApp');
@@ -1677,6 +1731,10 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
       routeChip.render();
     } else if (entry) {
       entry.card.lock(label);
+      if (label && entry.kind === 'route_change') entry.card.setStatus(label);
+    } else if (label && answeredCards.get(String(requestId))?.el?.dataset?.kind === 'route_change') {
+      answeredCards.get(String(requestId)).setStatus(label);
+      answeredCards.delete(String(requestId));
     }
     if (!entry && !routeCard) return;
     controls.delete(String(requestId));
@@ -2439,7 +2497,7 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
         renderer.appendAssistantMarkdown(`**${tt('assistant.models.title', 'Models')}**\n\n${lines.join('\n')}`);
         return true;
       }
-      const res = await patchHiddenModels({ [parsed.action]: parsed.ids });
+      const res = await patchHiddenModels({ [parsed.action]: parsed.ids, source: 'slash-models' });
       const done = (res?.applied || []).map((a) => `\`${a.provider}/${a.id}\``).join(', ');
       renderer.appendStatus(parsed.action === 'hide'
         ? tt('assistant.models.hiddenNow', 'Switched off: {models}', { models: done })
@@ -2625,7 +2683,13 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
   unsubs.push(on('sync:assistant:desktop', (msg) => computerPanel.applyDesktop(msg)));
   unsubs.push(on('sync:assistant:desktop-setup', (msg) => computerPanel.applySetup(msg)));
   // Models switched on/off elsewhere: the open Models manager reloads (the menus drop their cache on their own).
-  unsubs.push(on('sync:assistant:hidden-models-changed', () => refreshModelsManager()));
+  unsubs.push(on('sync:assistant:hidden-models-changed', (msg) => {
+    refreshModelsManager();
+    // A switch the Assistant made (agent_models), in any conversation: this window says so. The conversation it
+    // was made in already carries the line; a model never changes without the user seeing it.
+    const said = assistantSwitchText(msg, { ownSession: st.sessionId || sessionId || '' });
+    if (said && visible()) toast(said);
+  }));
   unsubs.push(on('sync:opencode:hidden-models-changed', () => refreshModelsManager()));
   unsubs.push(on('sync:assistant:routing-changed', (msg) => {
     const routing = msg?.routing || msg;

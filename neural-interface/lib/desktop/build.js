@@ -59,11 +59,11 @@ export function compileFlags(arch = process.arch) {
   return [...BASE_FLAGS, '-target', `${swiftArch(arch)}-apple-macos${MIN_MACOS_VERSION}`];
 }
 
-function firstLine(text) {
+export function firstLine(text) {
   return String(text || '').split('\n').map((s) => s.trim()).find(Boolean) || '';
 }
 
-function errorText(err) {
+export function errorText(err) {
   return [err?.stderr, err?.stdout, err?.message].filter(Boolean).join('\n').trim();
 }
 
@@ -143,7 +143,7 @@ export function hashFromBinaryPath(path) {
   return basename(String(path || '')).match(BINARY_NAME_RE)?.[1] || null;
 }
 
-async function isExecutable(path) {
+export async function isExecutable(path) {
   try {
     await access(path, fsConstants.X_OK);
     return (await stat(path)).isFile();
@@ -182,7 +182,7 @@ async function lockIsStale(lockPath, staleMs) {
  * O_EXCL lock file holding {pid, startedAt}. A lock older than staleMs, or whose
  * owner is dead, is broken. Waits up to waitMs for a live owner to finish.
  */
-async function acquireBuildLock(lockPath, { staleMs, waitMs, pollMs, log }) {
+export async function acquireBuildLock(lockPath, { staleMs, waitMs, pollMs, log }) {
   const deadline = Date.now() + waitMs;
   for (;;) {
     try {
@@ -214,7 +214,7 @@ async function acquireBuildLock(lockPath, { staleMs, waitMs, pollMs, log }) {
 }
 
 /** Keep the newest `keep` binaries (always including `protect`); drop stale temp files. */
-async function collectGarbage(binDir, { keep, protect, staleTmpMs }) {
+export async function collectGarbage(binDir, { keep, protect, staleTmpMs, nameRe = BINARY_NAME_RE }) {
   let names = [];
   try {
     names = await readdir(binDir);
@@ -224,7 +224,7 @@ async function collectGarbage(binDir, { keep, protect, staleTmpMs }) {
   const bins = [];
   for (const name of names) {
     const p = join(binDir, name);
-    if (BINARY_NAME_RE.test(name)) {
+    if (nameRe.test(name)) {
       try { bins.push({ p, mtimeMs: (await stat(p)).mtimeMs }); } catch {}
     } else if (name.startsWith(`.${HELPER_BINARY_PREFIX}`) && name.endsWith('.tmp')) {
       try {
@@ -245,7 +245,7 @@ async function collectGarbage(binDir, { keep, protect, staleTmpMs }) {
   return removed;
 }
 
-async function appendBuildLog(dataHome, text) {
+export async function appendBuildLog(dataHome, text) {
   try {
     const dir = join(dataHome, 'data', 'desktop');
     await mkdir(dir, { recursive: true });

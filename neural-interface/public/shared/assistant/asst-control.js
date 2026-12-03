@@ -61,6 +61,9 @@ export const CONTROL_KINDS = Object.freeze({
   CLARIFY: 'clarify',
   // "Control your Mac for this?": one per turn of a WhatsApp conversation at the Ask level (the runtime's own request).
   COMPUTER: 'computer',
+  // The Assistant proposes a change of one task class's saved route (lib/assistant-route-proposals.js): the user
+  // approves it here, or not now. Answered over REST by the owner's page, never over the panel's socket.
+  ROUTE_CHANGE: 'route_change',
 });
 
 const CODEX_APPROVAL_METHODS = new Set([
@@ -231,6 +234,58 @@ export function isRouteControlPacket(packet) {
   return req.subtype === 'route' || req.kind === 'route';
 }
 
+/** True for a saved-route change proposal (`subtype:'route_change'`, agent_models action "propose_route"). */
+export function isRouteChangeControlPacket(packet) {
+  if (!packet || typeof packet !== 'object') return false;
+  const req = obj(packet.request) || packet;
+  return req.subtype === 'route_change' || req.kind === 'route_change';
+}
+
+/**
+ * What a route-change card shows, from its request (pure): the class, the route saved now, the proposed one, the
+ * reason and the usage left on the proposed account when the server knows it. A side with no provider is "not set".
+ */
+export function routeChangeView(req = {}) {
+  const side = (raw) => {
+    const s = obj(raw);
+    if (!s || !str(s.provider)) return null;
+    return {
+      provider: str(s.provider), providerLabel: str(s.providerLabel) || str(s.provider), model: str(s.model) || null,
+      label: str(s.label) || str(s.model) || null, effort: str(s.effort) || null, accountLabel: str(s.accountLabel) || null,
+      context: str(s.context) || null, kind: s.kind === 'direct' ? 'direct' : 'dispatch', disabled: s.disabled === true,
+    };
+  };
+  const u = obj(req.usage);
+  const left = u && typeof u.remainingPercent === 'number' && Number.isFinite(u.remainingPercent) ? Math.max(0, Math.min(100, Math.round(u.remainingPercent))) : null;
+  return {
+    proposalId: str(req.proposalId) || null, taskClass: str(req.taskClass), taskClassLabel: str(req.taskClassLabel) || str(req.taskClass),
+    current: side(req.current), proposed: side(req.proposed), reason: str(req.reason),
+    // Usage is said only when it is known (a percentage, or that the account is out of usage): never a guess.
+    usage: u && (left !== null || u.limited === true) ? { accountLabel: str(u.accountLabel) || null, remainingPercent: left, limited: u.limited === true, resetsAt: str(u.resetsAt) || null } : null,
+  };
+}
+
+/** One side of a route-change card as text: "Codex · GPT-6 Sol · 400k · high · account Work". `words` are the card's own. */
+export function routeChangeSideText(side, { notSet = 'Not set', providerDefault = 'provider default', account = (name) => `account ${name}`, here = 'here' } = {}) {
+  if (!side) return notSet;
+  return [side.providerLabel, side.label || providerDefault, side.context || '', side.effort || '', side.kind === 'direct' ? here : '', side.accountLabel ? account(side.accountLabel) : ''].filter(Boolean).join(' · ');
+}
+
+/**
+ * What an `assistant:hidden-models-changed` event says the Assistant switched, for a window to announce (pure):
+ * { off: ['codex/gpt-5.5'], on: [...] }, or null when the change was the owner's own click, switched nothing, or
+ * was made in `ownSession` (that conversation shows the server's own line).
+ */
+export function assistantSwitchSummary(msg, { ownSession = '' } = {}) {
+  const by = obj(msg?.by);
+  if (!by || by.kind !== 'assistant') return null;
+  if (ownSession && str(by.sessionId) === String(ownSession)) return null;
+  const list = (key) => (Array.isArray(msg.switched) ? msg.switched : []).flatMap((row) => (Array.isArray(row?.[key]) ? row[key] : []).map((id) => `${str(row.provider)}/${str(id)}`));
+  const off = list('off');
+  const on = list('on');
+  return off.length || on.length ? { off, on } : null;
+}
+
 /** True for a SynaBun clarify card (`subtype:'clarify'`, agent_clarify). */
 export function isClarifyControlPacket(packet) {
   if (!packet || typeof packet !== 'object') return false;
@@ -275,6 +330,12 @@ export function normalizeControlRequest(packet, { origin = null } = {}) {
 
   if (isRouteControlPacket(packet)) {
     return { ...base, provider: 'synabun', kind: CONTROL_KINDS.ROUTE, toolName: 'route', title: 'Route this request', detail: str(req.summary), input: req, route: req };
+  }
+  if (isRouteChangeControlPacket(packet)) {
+    return {
+      ...base, provider: 'synabun', kind: CONTROL_KINDS.ROUTE_CHANGE, toolName: 'agent_models', title: 'Change a saved route',
+      detail: str(req.reason), message: str(req.reason), input: req, routeChange: routeChangeView(req),
+    };
   }
   if (isClarifyControlPacket(packet)) {
     const rawQuestions = Array.isArray(req.questions) ? req.questions : [];
@@ -565,6 +626,10 @@ export function elicitationContent(questions, lists) {
 export function buildControlResponse(normalized, decision = {}) {
   if (!normalized) return null;
   if (normalized.kind === CONTROL_KINDS.ROUTE) return null; // asst-route.js builds route answers
+  // What the panel posts to the proposal's own answer route (never a socket message): approve, or not now.
+  if (normalized.kind === CONTROL_KINDS.ROUTE_CHANGE) {
+    return { kind: CONTROL_KINDS.ROUTE_CHANGE, provider: 'synabun', decision: decision.behavior === 'allow' ? 'approve' : 'later' };
+  }
   if (normalized.kind === CONTROL_KINDS.CLARIFY) {
     // One answer list per question, in order; Skip carries an optional note.
     const allow = decision.behavior !== 'deny';
@@ -674,6 +739,13 @@ export function controlActions(normalized) {
   const n = normalized;
   if (!n) return [];
   if (n.kind === CONTROL_KINDS.ROUTE) return [];
+  // A saved-route change: the user's own approval saves it; "not now" leaves the row as it is.
+  if (n.kind === CONTROL_KINDS.ROUTE_CHANGE) {
+    return [
+      { id: 'approveRoute', label: 'Approve', decision: { behavior: 'allow' }, tone: 'primary' },
+      { id: 'notNow', label: 'Not now', decision: { behavior: 'deny' }, tone: 'secondary' },
+    ];
+  }
   if (n.kind === CONTROL_KINDS.CLARIFY) {
     return [
       { id: 'submit', label: 'Submit', decision: { behavior: 'allow' }, tone: 'primary', submit: true },
@@ -789,6 +861,7 @@ export function renderControlCard(container, normalized, hooks = {}) {
   if (n.kind === CONTROL_KINDS.PERMISSION) renderPermissionBody(body, n, state, t);
   else if (n.kind === CONTROL_KINDS.COMPUTER) body.appendChild(el('div', 'asst-control-message', t('assistant.control.computerBody', n.detail)));
   else if (n.kind === CONTROL_KINDS.PLAN) renderPlanBody(body, n, hooks);
+  else if (n.kind === CONTROL_KINDS.ROUTE_CHANGE) renderRouteChangeBody(body, n, t);
   else groups = renderQuestionBody(body, n, state, t, { presenter, onEscape: toComposer });
 
   const actions = el('div', 'asst-control-actions');
@@ -854,7 +927,10 @@ export function renderControlCard(container, normalized, hooks = {}) {
       if (n.kind === CONTROL_KINDS.QUESTION || n.kind === CONTROL_KINDS.ELICITATION || n.kind === CONTROL_KINDS.CLARIFY) {
         decision.answers = state.answers.map(a => (a.custom ? [a.custom] : [...a.selected]));
       }
-      if (n.kind === CONTROL_KINDS.CLARIFY) {
+      if (n.kind === CONTROL_KINDS.ROUTE_CHANGE) {
+        // The save is the server's: the card says what was asked, and the host sets the outcome (or reopens it).
+        finish(decision.behavior === 'allow' ? t('assistant.routeChange.state.saving', 'Saving…') : t('assistant.routeChange.state.notNow', 'Not now'));
+      } else if (n.kind === CONTROL_KINDS.CLARIFY) {
         finish(decision.behavior === 'allow' ? t('assistant.control.state.answered', 'Answered') : t('assistant.control.state.skipped', 'Skipped'), decision.behavior === 'allow');
       } else if (presenter) {
         // A question is answered or declined, not allowed or denied (the reply is the same as before).
@@ -903,6 +979,17 @@ export function renderControlCard(container, normalized, hooks = {}) {
     lock(label) { if (!state.resolved) finish(label || t('assistant.control.state.resolved', 'Resolved')); },
     // Answered here, but the request closed before the answer reached it: the answer did nothing.
     expire(label) { finish(label || t('assistant.control.state.expired', 'Expired')); card.classList.add('expired'); },
+    // The outcome of an answer the server gave afterwards (a route change: Approved), on a card already answered.
+    setStatus(label) { if (label) { card.classList.remove('expired'); status.textContent = label; status.hidden = false; } },
+    // An answer that could not be made and can be tried again (the server was busy): the card takes clicks again.
+    reopen() {
+      state.resolved = false;
+      card.classList.remove('resolved', 'expired');
+      card.classList.add('active');
+      card.querySelectorAll('button, input, textarea').forEach(node => { node.disabled = false; });
+      status.hidden = true;
+      status.textContent = '';
+    },
     // The mascot's part, for the renderer (null on a card that does not ask).
     ask,
   };
@@ -974,6 +1061,51 @@ export function decorateControlHead(head, kindEl) {
   } catch { /* no SVG here (a test DOM): the capsule says it */ }
   if (typeof head.insertBefore === 'function') head.insertBefore(face, kindEl);
   else head.appendChild(face);
+}
+
+/**
+ * A saved-route change the Assistant proposes: the class, the route saved now, the proposed one, why, and the usage
+ * left on the proposed account when it is known. The card's own key/value rows; nothing here is editable.
+ */
+function renderRouteChangeBody(body, n, t) {
+  const v = n.routeChange || routeChangeView(n.input);
+  const tf = (key, fallback, params) => fill(t(key, fallback, params), params);
+  const words = {
+    notSet: t('assistant.routeChange.notSet', 'Not set'),
+    providerDefault: t('assistant.routeChange.providerDefault', 'provider default'),
+    here: t('assistant.routeChange.here', 'here'),
+    account: (name) => tf('assistant.routeChange.account', 'account {name}', { name }),
+  };
+  // The class by the name Model routes gives it in this language (the route card's own key).
+  const task = v.taskClass ? t(`assistant.routes.taskClass.${v.taskClass}`, v.taskClassLabel) : v.taskClassLabel;
+  body.appendChild(el('div', 'asst-control-message', tf('assistant.routeChange.lead', 'The Assistant proposes to change your saved {task} route.', { task })));
+  const kv = el('div', 'asst-control-kv');
+  const row = (key, value, name) => {
+    const line = el('div', 'asst-control-kv-row');
+    if (name) line.dataset.row = name;
+    line.appendChild(el('span', 'asst-control-kv-key', key));
+    line.appendChild(el('span', 'asst-control-kv-val', value));
+    kv.appendChild(line);
+  };
+  row(t('assistant.routeChange.current', 'Now'), `${routeChangeSideText(v.current, words)}${v.current?.disabled ? ` · ${t('assistant.routeChange.switchedOff', 'switched off')}` : ''}`, 'current');
+  row(t('assistant.routeChange.proposed', 'Proposed'), routeChangeSideText(v.proposed, words), 'proposed');
+  if (v.reason) row(t('assistant.routeChange.reason', 'Why'), v.reason, 'reason');
+  if (v.usage) {
+    const u = v.usage;
+    const left = u.limited ? t('assistant.routeChange.usageNone', 'out of usage')
+      : tf('assistant.routeChange.usageLeft', '{percent}% left', { percent: String(u.remainingPercent) });
+    const parts = [left, u.accountLabel ? words.account(u.accountLabel) : '', u.resetsAt ? tf('assistant.routeChange.resets', 'resets {time}', { time: routeChangeTime(u.resetsAt) }) : ''];
+    row(t('assistant.routeChange.usage', 'Usage left'), parts.filter(Boolean).join(' · '), 'usage');
+  }
+  body.appendChild(kv);
+  body.appendChild(el('div', 'asst-control-desc', t('assistant.routeChange.stays', 'It stays saved until you change it in Model routes.')));
+}
+
+/** A reset time as the card says it: the local date and time, or the value as it came when it is no date. */
+export function routeChangeTime(value) {
+  const at = Date.parse(value);
+  if (!Number.isFinite(at)) return String(value || '');
+  try { return new Date(at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }); } catch { return String(value); }
 }
 
 function renderPermissionBody(body, n, state, t) {

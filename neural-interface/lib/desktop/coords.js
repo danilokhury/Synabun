@@ -58,8 +58,13 @@ export function regionToRect(frame, region) {
 export function nudgeFromCorner(point, { cornerSizePt = 4, mainOrigin = { x: 0, y: 0 } } = {}) {
   if (!point) return point;
   const limit = cornerSizePt + 1;
-  if (point.x - mainOrigin.x < limit && point.y - mainOrigin.y < limit) {
-    return { x: Math.max(point.x, mainOrigin.x + limit), y: Math.max(point.y, mainOrigin.y + limit) };
+  const dx = point.x - mainOrigin.x;
+  const dy = point.y - mainOrigin.y;
+  // Inside the square only. A display to the left of or above the main one has
+  // negative coordinates: a target there is nowhere near the corner, and must
+  // not be moved onto the main display (it was, before this check had a lower bound).
+  if (dx >= 0 && dy >= 0 && dx < limit && dy < limit) {
+    return { x: mainOrigin.x + limit, y: mainOrigin.y + limit };
   }
   return point;
 }

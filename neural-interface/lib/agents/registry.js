@@ -27,6 +27,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import * as YAML from 'yaml';
+import { desktopPlatform } from '../desktop/platform.js';
 import { createFrontmatter } from '../../public/shared/skills/ss-frontmatter.js';
 import { readConfinedFile, replaceFileAtomic, writeConfinedFile } from '../confined-fs.js';
 import {
@@ -283,15 +284,17 @@ export function loadBuiltinAgents(path = new URL('./builtins.json', import.meta.
 /**
  * @param {object} o
  * @param {string} o.dir DATA_HOME/data/agents
+ * @param {string} [o.platform] host serving the catalog
  * @param {object[]} [o.builtins] trusted definitions shipped with the application
  * @param {() => string|number} [o.now] the time (ISO text or epoch milliseconds)
  * @param {(event: object) => void} [o.emit] told of every change: { action, id, scope, revision, status }
  * @param {() => Iterable<string>|null} [o.knownMcpServers] the MCP servers that exist, for validation (null: not checked)
  */
-export function createAgentRegistry({ dir, builtins = [], now = () => new Date().toISOString(), emit = () => {}, knownMcpServers = () => null } = {}) {
+export function createAgentRegistry({ dir, builtins = [], platform = desktopPlatform().id, now = () => new Date().toISOString(), emit = () => {}, knownMcpServers = () => null } = {}) {
   if (!dir || typeof dir !== 'string') throw new Error('createAgentRegistry needs { dir }');
   // Shipped revision 1 lives only in the package. Owner revisions use the normal data directory.
   const library = new Map();
+  const windowsUpdates = new Map();
   const classAgents = new Map();
   const released = '2026-11-19T00:00:00.000Z';
   for (const row of Array.isArray(builtins) ? builtins : []) {
@@ -301,6 +304,17 @@ export function createAgentRegistry({ dir, builtins = [], now = () => new Date()
       if (!checked.ok || row.id !== checked.value.id || checked.value.taskClasses.length !== 1 ||
           checked.value.scope.kind !== 'global' || library.has(row.id) || classAgents.has(checked.value.taskClasses[0])) {
         throw new Error(checked.errors[0]?.message || 'expected a unique global id and a unique task class');
+      }
+      if (platform === 'win32' && row.windows) {
+        const shared = row.instructions.indexOf('\n\nInputs\n');
+        if (shared < 0) throw new Error('missing shared operator instructions');
+        const update = validateAgentDefinition({ ...row, ...row.windows,
+          instructions: row.windows.scopeInstructions + row.instructions.slice(shared),
+          revision: 2, parentRevision: 1, status: 'approved', author: { kind: 'system' },
+          createdAt: '2026-12-02T00:00:00.000Z', approvedAt: '2026-12-02T00:00:00.000Z',
+        }, { requireMeta: true });
+        if (!update.ok) throw new Error(update.errors[0]?.message);
+        windowsUpdates.set(row.id, update.value);
       }
       library.set(row.id, checked.value);
       classAgents.set(checked.value.taskClasses[0], row.id);
@@ -386,6 +400,20 @@ export function createAgentRegistry({ dir, builtins = [], now = () => new Date()
     const meta = stored ? readJson(metaPath(agentId, where)) : undefined;
     // An independently created owner agent (even a draft or damaged revision) keeps its entire history.
     if (bundled && meta == null && !numbers.includes(1) && (!draft || draft.definition?.revision > 1)) {
+      const update = windowsUpdates.get(agentId);
+      if (update) {
+        // Stored owner revisions stay put. A pending pre-update draft can disappear,
+        // so remember the number we skipped for it before returning a pinnable ref.
+        const slotPath = join(agentDir(agentId, where), 'windows-operator-revision.json');
+        const reserved = stored ? readJson(slotPath) : undefined;
+        let number = Number.isSafeInteger(reserved) && reserved >= update.revision ? reserved : update.revision;
+        while (numbers.includes(number)) number++;
+        if (draft?.definition?.revision === number) {
+          do { number++; } while (numbers.includes(number));
+          writeJson(slotPath, number);
+        }
+        revisions.unshift({ number, definition: { ...structuredClone(update), revision: number, source: 'builtin' }, updatedAt: update.createdAt });
+      }
       revisions.unshift({ number: 1, definition: { ...structuredClone(bundled), source: 'builtin' }, updatedAt: bundled.createdAt });
     }
     if (!draft && !revisions.length) return null;

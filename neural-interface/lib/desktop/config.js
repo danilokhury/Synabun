@@ -8,6 +8,7 @@
 // tests never touch the live database.
 
 import { BUNDLE_PREFIX_RE } from './protocol.js';
+import { WINDOWS_GUARD_DEFAULTS } from './config-win.js';
 
 export const DESKTOP_CONFIG_KEY = 'desktop_config';
 
@@ -478,6 +479,19 @@ export const DESKTOP_DEFAULTS = Object.freeze({
   frames: { memoryCount: 60 },
 });
 
+/**
+ * Windows: the same knobs, with the guard lists of config-win.js (apps are
+ * named by executable, "notepad.exe"). The failsafe corner is the top-left of
+ * the primary display on both platforms; its size is in the helper's unit
+ * (points on macOS, physical pixels on Windows).
+ */
+export const DESKTOP_DEFAULTS_WIN32 = Object.freeze({ ...DESKTOP_DEFAULTS, guards: WINDOWS_GUARD_DEFAULTS });
+
+/** The shipped defaults of a platform (anything but win32 gets the macOS lists). */
+export function desktopDefaults(platform = process.platform) {
+  return platform === 'win32' ? DESKTOP_DEFAULTS_WIN32 : DESKTOP_DEFAULTS;
+}
+
 function isPlainObject(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
 
 /** Deep merge where arrays replace wholesale (a user blocklist replaces the default list). */
@@ -500,8 +514,13 @@ function configError(field, message) {
   return error;
 }
 
-// A bundle id: dotted reverse-DNS, at least two segments, no trailing dot.
+// A bundle id: dotted reverse-DNS, at least two segments, no trailing dot. A
+// Windows executable name ("chrome.exe", "wezterm-gui.exe") has the same shape;
+// one with other characters ("Proton Pass.exe", "notepad++.exe") is accepted by
+// its .exe ending, as long as it is a file name and not a path.
 const BUNDLE_ID_RE = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
+const EXE_NAME_RE = /^[^\\/:*?"<>|\u0000-\u001f]{1,200}\.exe$/i;
+const isAppId = (id) => typeof id === 'string' && (BUNDLE_ID_RE.test(id) || EXE_NAME_RE.test(id));
 
 /** A list of bundle-id prefixes: dotted reverse-DNS ending in "." (protocol.js BUNDLE_PREFIX_RE). */
 function validatePrefixList(list, field) {
@@ -540,7 +559,7 @@ export function validateConfigPatch(patch = {}) {
     if (guards.browserApps !== undefined) {
       if (!Array.isArray(guards.browserApps)) throw configError('guards.browserApps', 'guards.browserApps must be an array');
       guards.browserApps.forEach((id, index) => {
-        if (typeof id !== 'string' || !BUNDLE_ID_RE.test(id)) throw configError(`guards.browserApps[${index}]`, `guards.browserApps[${index}] must be a bundle id (e.g. "com.google.Chrome")`);
+        if (!isAppId(id)) throw configError(`guards.browserApps[${index}]`, `guards.browserApps[${index}] must be a bundle id (e.g. "com.google.Chrome") or, on Windows, an executable name (e.g. "chrome.exe")`);
       });
     }
     if (guards.browserAppPrefixes !== undefined) validatePrefixList(guards.browserAppPrefixes, 'guards.browserAppPrefixes');
@@ -581,8 +600,12 @@ export function desktopIntentLimits(config = {}) {
  * @param {object} deps
  * @param {(key:string)=>string|null} deps.get   getKvConfig
  * @param {(key:string, value:string)=>void} deps.set  setKvConfig
+ * @param {string} [deps.platform]  whose shipped defaults sit under the stored row. The macOS lists unless
+ *                                  told otherwise (server.js passes its own platform), so a caller that
+ *                                  pins the service's platform gets the same lists on every host.
  */
-export function createDesktopConfigStore({ get, set, ttlMs = 3000, now = Date.now, log = () => {} } = {}) {
+export function createDesktopConfigStore({ get, set, ttlMs = 3000, now = Date.now, log = () => {}, platform = 'darwin' } = {}) {
+  const defaults = desktopDefaults(platform);
   let cache = null; // { at, value }
   function readStored() {
     if (typeof get !== 'function') return {};
@@ -591,7 +614,7 @@ export function createDesktopConfigStore({ get, set, ttlMs = 3000, now = Date.no
   }
   function read() {
     if (cache && now() - cache.at < ttlMs) return cache.value;
-    const value = mergeConfig(DESKTOP_DEFAULTS, readStored());
+    const value = mergeConfig(defaults, readStored());
     cache = { at: now(), value };
     return value;
   }

@@ -79,6 +79,17 @@ export const WORKER_BROWSER_COOKIE = 'synabun_worker';
  * strip it there either). The server refuses the page secret and owner authority to any request carrying it.
  */
 export const WORKER_BROWSER_HEADER = 'x-synabun-worker';
+/**
+ * Whether `req` comes from SynaBun's automation browser (its marker, or a peer verdict that names it), WHATEVER the
+ * owner's "Let the automation browser act as owner" setting says: the one question for the owner's writes no page an
+ * agent drives may make even under that grant (switching a model on or off, answering a route-change card, reading what
+ * a command printed, changing the setting itself). A page session without the question (a test, an older host) knows
+ * no automation browser; one that fails to answer counts as the automation browser.
+ */
+export function fromAutomationBrowser(pageSession, req) {
+  if (!pageSession || typeof pageSession.isAutomationBrowser !== 'function') return false;
+  try { return pageSession.isAutomationBrowser(req) === true; } catch { return true; }
+}
 /** Does a request carry the automation-browser marker (cookie or the host-proof header)? */
 function hasWorkerMarker(req) {
   if (req?.headers?.[WORKER_BROWSER_HEADER] !== undefined) return true;

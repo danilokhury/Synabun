@@ -8,6 +8,7 @@
 // never a default. Files already there are replaced only when the owner ticks the box (a backup is kept). A file
 // is picked in the click that asked for it (the browser's rule); what the server can do is asked once it is chosen.
 
+import { scanFindingText, scanErrorText } from './sx-scan.js';
 import { studioErrorText } from './sx-errors.js';
 import { dropdownHTML, wireDropdowns } from '../../cc-dropdown.js';
 import { revealHidden } from '../ss-unicode.js';
@@ -219,7 +220,7 @@ export function buildImportReview(ctx, staged) {
   const section = el('div', 'ss-review-section');
   const found = scan.findings?.length || 0;
   const status = scan.status === 'no_findings' ? t('skillsStudio.import.scanClean')
-    : scan.status === 'error' ? t('skillsStudio.import.scanError', { error: scan.error || 'error' })
+    : scan.status === 'error' ? t('skillsStudio.import.scanError', { error: scanErrorText(t, scan.error) })
     : scan.status === 'incomplete' ? tp('skillsStudio.import.scanIncomplete', found)
     : tp('skillsStudio.import.scanFindings', found);
   section.append(el('div', 'ss-review-head', `${t('skillsStudio.import.canDo')} ${status}${scan.gate === 'blocked' ? ` (${t('skillsStudio.import.gateBlocked')})` : scan.gate === 'review' ? ` (${t('skillsStudio.import.gateReview')})` : ''}`));
@@ -235,7 +236,7 @@ export function buildImportReview(ctx, staged) {
     const list = el('ul', 'ss-review-list');
     for (const f of scan.findings.slice(0, 30)) {
       const li = el('li', `ss-review-item ss-review-item--${f.severity}`);
-      li.append(el('span', 'ss-review-sev', `${SEVERITY_MARK[f.severity] || '•'} ${t(`skillsStudio.review.severity.${['critical', 'high', 'medium', 'low'].includes(f.severity) ? f.severity : 'low'}`)}`), el('span', '', ` ${f.message}`));
+      li.append(el('span', 'ss-review-sev', `${SEVERITY_MARK[f.severity] || '•'} ${t(`skillsStudio.review.severity.${['critical', 'high', 'medium', 'low'].includes(f.severity) ? f.severity : 'low'}`)}`), el('span', '', ` ${scanFindingText(t, f)}`));
       if (f.file) li.append(el('span', 'ss-review-where', ` ${revealHidden(f.file)}${f.line ? `:${f.line}` : ''}`));
       if (f.evidence) li.append(el('code', 'ss-review-evidence', f.evidence));
       list.append(li);

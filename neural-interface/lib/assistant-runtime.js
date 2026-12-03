@@ -22,6 +22,7 @@ import { acpPolicyInput, acpReadOnlyKind, acpToolName } from './antigravity/tool
 import { antigravityUsageTokens } from './assistant-usage.js';
 import { UNPRICED_PROVIDER_REASON } from './assistant-budget-split.js';
 import { buildAssistantPersona, formatMailbox, reconcileRouteItems } from './assistant-persona.js';
+import { machineWord, sayMachine } from './desktop/machine-word.js';
 // Agents P2: the mailbox lives in the coordination store (durable, acknowledged, critical first).
 import { createCoordinationService, sharedCoordinationService } from './coordination/service.js';
 import { normalizeTestDensity, testDensityStamp } from './assistant-test-density.js';
@@ -273,6 +274,9 @@ export function createAssistantRuntime({
   // Clarification (assistant-clarify.js): human prompts, the brain's own
   // question cards and the clarify cards' answers reach it from here.
   clarifier = null,
+  // Saved-route change proposals (assistant-route-proposals.js), or what returns them: their open cards are
+  // replayed to a panel that attaches, and closed with the session. Built after the runtime, so usually a getter.
+  routeChanges = null,
   // The user-context engine (assistant-user-context.js): what the Assistant knows about the
   // user, nudges from recent conversations, the learning loop and the per-turn trace.
   userContext = null,
@@ -684,7 +688,7 @@ export function createAssistantRuntime({
    * The open "control your Mac for this?" request closes without a grant: every
    * computer tool call that waited on it is refused and the card closes.
    */
-  function closeComputerAsk(live, reason, message = COMPUTER_CLOSED_NOTE) {
+  function closeComputerAsk(live, reason, message = sayMachine(COMPUTER_CLOSED_NOTE)) {
     const ask = live.computerAsk;
     if (!ask) return false;
     live.computerAsk = null;
@@ -768,7 +772,7 @@ export function createAssistantRuntime({
     live.record.status = 'awaiting';
     armControlTimeout(live, card);
     touch(live);
-    log('assistant:remote-policy', `${live.record.id}: asking to control the Mac for this turn (${rid})`);
+    log('assistant:remote-policy', `${live.record.id}: asking to control the ${machineWord()} for this turn (${rid})`);
     sendToSockets(live, card);
     return true;
   }
@@ -971,6 +975,8 @@ export function createAssistantRuntime({
   /** agents-p4: the session's Agent density: its own value, else the default level, Solo (lib/agents/density.js). */
   function agentDensityOf(record) { return normalizeAgentDensity(record?.agentDensity); }
   function computerSupported() { try { return !!desktop?.isSupported?.(); } catch { return false; } }
+  /** The platform computer use runs on ('darwin' | 'win32'), as the desktop service says; null when it does not say. */
+  function computerPlatform() { try { return desktop?.platform?.() || null; } catch { return null; } }
   /**
    * Effective computer toggle: explicit per-session value, else the service default (ON after setup).
    * A remote session has no toggle of its own: on means remoteComputerUse does not say "off"
@@ -1553,7 +1559,7 @@ export function createAssistantRuntime({
       // The brain withdrew the request itself (its turn was interrupted): nothing was approved.
       if (ask.requestId === rid) {
         live.computerAsk = null;
-        for (const id of ask.followers) { try { live.brain?.respondControl?.(id, { behavior: 'deny', message: COMPUTER_CLOSED_NOTE }); } catch {} }
+        for (const id of ask.followers) { try { live.brain?.respondControl?.(id, { behavior: 'deny', message: sayMachine(COMPUTER_CLOSED_NOTE) }); } catch {} }
       }
     }
     if (packet.type === 'control_request') {
@@ -1671,7 +1677,16 @@ export function createAssistantRuntime({
     if (live.planCard?.requestId) out.push({ id: String(live.planCard.requestId), kind: 'plan', title: clip(String(live.planCard.plan || '').split('\n')[0], 80) });
     try { for (const card of router?.pendingCards?.(live.record.id) || []) if (card?.request_id) out.push({ id: String(card.request_id), kind: 'route', title: title(card) }); } catch {}
     try { for (const card of clarifier?.pendingCards?.(live.record.id) || []) if (card?.request_id) out.push({ id: String(card.request_id), kind: 'question', title: title(card) }); } catch {}
+    for (const card of routeChangeCards(live.record.id)) if (card?.request_id) out.push({ id: String(card.request_id), kind: 'route_change', title: clip(`Change the saved ${card.request?.taskClassLabel || card.request?.taskClass || ''} route`, 80) });
     return out;
+  }
+  /** Saved-route change proposals (assistant-route-proposals.js): the instance, when the server has one. */
+  function routeChangeProposals() {
+    try { return (typeof routeChanges === 'function' ? routeChanges() : routeChanges) || null; } catch { return null; }
+  }
+  /** The open route-change cards of a session, as the panel replays them (they live in the proposals, not the brain). */
+  function routeChangeCards(id) {
+    try { return routeChangeProposals()?.pendingCards?.(String(id)) || []; } catch { return []; }
   }
   /**
    * Codex and OpenCode end a plan turn with the plan instead of asking for
@@ -2214,7 +2229,7 @@ export function createAssistantRuntime({
       hiddenTotal: Object.values(catalogValue.hiddenRows || {}).reduce((sum, rows) => sum + (Array.isArray(rows) ? rows.length : 0), 0),
       brainInfo: brainCapabilities(live.record),
       // A remote session: what remoteComputerUse says for it (a turn with untrusted content is asked either way).
-      computer: { available: computerSupported(), enabled: computerEffective(live.record), setupState, remote: computerDecision(live, { untrusted: false }) },
+      computer: { available: computerSupported(), enabled: computerEffective(live.record), setupState, platform: computerPlatform(), remote: computerDecision(live, { untrusted: false }) },
       taskClasses: TASK_CLASS_META,
       testDensity: testDensityOf(live.record),
       // agents-p4: the cap on workers per task, and the teams section that goes with it.
@@ -2450,6 +2465,8 @@ export function createAssistantRuntime({
     try { router?.cancelForSession?.(live.record.id, reason === 'closed' ? 'session_closed' : 'brain_disposed', reason === 'closed' ? {} : { origins: BRAIN_CARD_ORIGINS }); } catch {}
     // Clarify cards outlive a brain (the answers reach the next one as a mailbox turn), not the session.
     if (reason === 'closed') { try { clarifier?.cancelForSession?.(live.record.id, 'session_closed'); } catch {} }
+    // A route-change card outlives a brain too (its answer is a mailbox turn for the next one), not the session.
+    if (reason === 'closed') { try { routeChangeProposals()?.cancelForSession?.(live.record.id, 'session_closed'); } catch {} }
     live.record.status = reason === 'closed' ? 'ended' : 'idle';
     touch(live);
     sendToSockets(live, { type: 'assistant:session', session: view(live), reason });
@@ -3771,7 +3788,7 @@ export function createAssistantRuntime({
     // proved by its capability): an "allow" from anyone else, whatever origin it names, is refused
     // here, before the request is touched. It stays open.
     if (live.computerAsk?.requestId === rid && !fromPhone(authority) && inner.behavior === 'allow') {
-      return { ok: false, kind: 'computer', code: 'COMPUTER_PHONE_ONLY', message: 'Controlling the Mac from a WhatsApp conversation is approved on the owner\'s phone only. It can be denied here.' };
+      return { ok: false, kind: 'computer', code: 'COMPUTER_PHONE_ONLY', message: sayMachine('Controlling the Mac from a WhatsApp conversation is approved on the owner\'s phone only. It can be denied here.') };
     }
     const pending = live.pendingControls.get(rid);
     if (!pending) {
@@ -3832,12 +3849,21 @@ export function createAssistantRuntime({
     }
   }
   /** The open cards of a session, as the panel replays them: the brain's own, then route and clarify cards. */
+  // Only the WhatsApp bridge holds this capability. No socket or HTTP handler calls this method.
+  async function answerPhoneRouteChange(id, requestId, decision, authority) {
+    if (!fromPhone(authority) || sessionChannel(id) !== 'whatsapp') return { ok: false, code: 'PHONE_ONLY' };
+    const proposals = routeChangeProposals();
+    if (!proposals?.owns(requestId, id)) return { ok: false, code: 'ROUTE_CHANGE_NOT_OPEN' };
+    return proposals.answer(requestId, { decision }, { decidedBy: 'user', origin: 'whatsapp' });
+  }
+
   function pendingControls(id) {
     const live = sessions.get(String(id || ''));
     if (!live) return [];
     const out = [...live.pendingControls.values()];
     try { out.push(...(router?.pendingCards?.(live.record.id) || [])); } catch {}
     try { out.push(...(clarifier?.pendingCards?.(live.record.id) || [])); } catch {}
+    out.push(...routeChangeCards(live.record.id));
     return out;
   }
 
@@ -3904,6 +3930,7 @@ export function createAssistantRuntime({
     // Route and clarify cards live in the router / clarifier, not the brain: replay the open ones.
     for (const card of router?.pendingCards?.(live.record.id) || []) { try { ws.send(JSON.stringify(card)); } catch {} }
     for (const card of clarifier?.pendingCards?.(live.record.id) || []) { try { ws.send(JSON.stringify(card)); } catch {} }
+    for (const card of routeChangeCards(live.record.id)) { try { ws.send(JSON.stringify(card)); } catch {} }
     const waiting = held || [];
     held = null;
     for (const msg of waiting) receive(msg);
@@ -4013,6 +4040,7 @@ export function createAssistantRuntime({
         // The panel draws route and clarify cards only from control_request packets (deduped by request_id).
         for (const card of router?.pendingCards?.(live.record.id) || []) { try { ws.send(JSON.stringify(card)); } catch {} }
         for (const card of clarifier?.pendingCards?.(live.record.id) || []) { try { ws.send(JSON.stringify(card)); } catch {} }
+        for (const card of routeChangeCards(live.record.id)) { try { ws.send(JSON.stringify(card)); } catch {} }
         return;
       case 'switch_brain':
         await updateSession(live.record.id, { brain: { provider: msg.brain || msg.provider, model: msg.model, effort: msg.effort, accountId: msg.accountId, tools: msg.tools, cwd: msg.cwd, agent: msg.agent, permissionMode: msg.permissionMode, planMode: typeof msg.planMode === 'boolean' ? msg.planMode : undefined } });
@@ -4530,7 +4558,7 @@ export function createAssistantRuntime({
           if (computer) {
             return computer.access === 'run'
               ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', permissionDecisionReason: 'Computer use is on for this WhatsApp turn.' } }
-              : { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: 'The user is asked once per task before the Mac is controlled from WhatsApp.' } };
+              : { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: sayMachine('The user is asked once per task before the Mac is controlled from WhatsApp.') } };
           }
           if (remoteLevel(live) === 'autonomous' || REMOTE_ASK_EXEMPT.has(tool) || isReplyTool(tool)) return {};
           if (claudeReadOnlyPermission(tool, toolInput) !== 'deny') return {};
@@ -4606,7 +4634,7 @@ export function createAssistantRuntime({
       // Driven from a phone: its computer use ends here, and the phone hears it (the bridge says it in one line).
       endComputerTurn(live, 'desktop_stop');
       dropRouteComputer(live);
-      const status = { type: 'event', event: { type: 'system', subtype: 'status', text: 'Computer control was stopped on this Mac.' } };
+      const status = { type: 'event', event: { type: 'system', subtype: 'status', text: sayMachine('Computer control was stopped on this Mac.') } };
       sendToSockets(live, status);
       appendTranscript(live.record.id, { at: iso(now()), packet: status });
       sendToSockets(live, { type: 'assistant:computer', phase: 'stopped', by: 'mac', reason: reason ? String(reason).slice(0, 40) : null });
@@ -4615,6 +4643,20 @@ export function createAssistantRuntime({
     return true;
   }
   function notifySession(id, packet) { const live = sessions.get(id); if (live && packet) sendToSockets(live, packet); }
+  /**
+   * One status line in a session's conversation, kept in its transcript (a reload shows it again): something
+   * SynaBun did on the Assistant's word that the owner must be able to see afterwards (a model it switched, a saved
+   * route that was changed). → whether the session is live.
+   */
+  function statusLine(id, text, { modelSwitch = false } = {}) {
+    const live = sessions.get(String(id || ''));
+    const line = String(text || '').trim().slice(0, 600);
+    if (!live || !line) return false;
+    const packet = { type: 'event', event: { type: 'system', subtype: 'status', text: line, ...(modelSwitch ? { modelSwitch: true } : {}) } };
+    appendTranscript(live.record.id, { at: iso(now()), packet });
+    sendToSockets(live, packet);
+    return true;
+  }
 
   function subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); }
   async function shutdown() {
@@ -4687,14 +4729,14 @@ export function createAssistantRuntime({
     observeBroadcast: onPermissionBroadcast,
     testDensityFor, agentDensityFor, routerSession, routerSend, routerEvent, routerMailbox, routerContinue, routerSinks, routerRouted, routerRouteFailed, routerComputerApproved, gateCheck, isPlanning, isPlanReadOnly,
     clarifySession, clarifyEvent, clarifyGate, clarifySinks,
-    getComputerUse, getComputerTurn, supersedeComputerApproval, abortTurn, notifySession,
+    getComputerUse, getComputerTurn, supersedeComputerApproval, abortTurn, notifySession, statusLine,
     brainSpend, brainSpendByProvider, budgetSession, onBudgetChanged, onBudgetSplit, sendBudget, currentTask, usageView,
     // The shell commands of a session's OpenCode brain and a page of what one printed (the panel's terminal blocks).
     shellList, shellOutput,
     // The Background tasks view of a Claude brain (assistant-api.js /sessions/:id/background-tasks).
     backgroundTaskSource, stopBackgroundTask,
     // Programmatic surface (the WhatsApp bridge) and remote sessions.
-    observe, submit, stopTurn, steerBrain, answerControl, answerDispatchControl, pendingControls, isBusy, sessionPolicy, sessionChannel,
+    observe, submit, stopTurn, steerBrain, answerControl, answerDispatchControl, answerPhoneRouteChange, pendingRouteChanges: routeChangeCards, pendingControls, isBusy, sessionPolicy, sessionChannel,
     // whatsapp_send_file's caller identity (POST /api/assistant/whatsapp/send-file).
     sessionForBrainCredential,
     // Agents P2: the coordination service the mailbox reads from.

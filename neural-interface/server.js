@@ -18,6 +18,7 @@ import { createClaudeAccounts as createPanelClaudeAccounts } from './lib/claude-
 import { createClaudePanelAuth } from './lib/claude-panel-auth.js';
 import { createCodexPanelAuth } from './lib/codex-panel-auth.js';
 import { createCodexAccounts, applyCodexLaunchEnv, codexAppServerArgs, codexExecEnv } from './lib/codex-accounts.js';
+import { codexAppServerSession, CodexAppServerError } from './lib/codex-app-server-oneshot.js';
 import { codexWindowsSandbox, codexWindowsSandboxArgs } from './lib/agent-sandbox-elevation.js';
 import { createAdminSandboxSetting } from './lib/agent-sandbox-setting.js';
 import { createWorkerGuardSetting } from './lib/worker-guard-setting.js';
@@ -25,7 +26,7 @@ import { createAutomationBrowserOwnerAccess } from './lib/automation-browser-own
 import { resolveWorkerConfinement } from './lib/worker-confinement.js';
 import { SANDBOX_EXEC, buildWorkerSandboxProfile, canonicalPath, sandboxExecArgv, sandboxExecAvailable, sandboxSupported, workerSandboxPlan, writeWorkerSandbox } from './lib/worker-sandbox.js';
 import { createWorkerMcpChannel } from './lib/worker-mcp-channel.js';
-import { createPageSession, PAGE_SECRET_PATHS, PAGE_SECRET_REFRESH_PATH, SERVICE_WORKER_PATH } from './lib/page-session.js';
+import { createPageSession, fromAutomationBrowser, PAGE_SECRET_PATHS, PAGE_SECRET_REFRESH_PATH, SERVICE_WORKER_PATH } from './lib/page-session.js';
 import { normalizeViewUrl } from './public/shared/view-variant.js';
 import { createPeerIdentity, debugClientPolicy, PEER_VERDICT, peerAuthority } from './lib/peer-identity.js';
 import { createOwnerAuthority, isAgentCall } from './lib/owner-authority.js';
@@ -399,7 +400,8 @@ import { frontmatterData, lintText, problemCounts, asText, renameSkillDocument }
 import { readManifest } from './lib/skills/digest.js';
 import { readRevisioned, writeRevisioned } from './lib/skills/revision.js';
 import { createSkillInstaller } from './lib/skills/ownership.js';
-import { scanArtifact, scanAllows } from './lib/skills/scan.js';
+import { scanAllows } from './lib/skills/scan.js';
+import { scanArtifactOffThread } from './lib/skills/scan-task.js';
 import { readBundle, buildBundle, collectFolder, createImportStaging, writeSkillFolder, decodeBase64 } from './lib/skills/bundle.js';
 import { createSkillLibrary } from './lib/skills/library.js';
 import { createRootResolver } from './lib/skills/roots.js';
@@ -409,6 +411,8 @@ import { createReviewQueue } from './lib/skills/reviews.js';
 import { createBridgeMigration, bridgeSignature, autoMigrationAllowed } from './lib/skills/migration.js';
 import { createSkillsService } from './lib/skills/service.js';
 import { createSkillsRuntimeChecks } from './lib/skills/runtime-checks.js';
+import { createCodexPluginSource } from './lib/skills/discover-codex.js';
+import { createAntigravityCli } from './lib/skills/discover-antigravity.js';
 import { registerSkillsV2Routes } from './lib/skills/api-v2.js';
 import { createSkillCreations } from './lib/skills/creation.js';
 import { registerSkillCreationRoutes } from './lib/skills/creation-api.js';
@@ -443,6 +447,8 @@ import { semverNewer, synabunReleaseChannel } from './lib/synabun-version.js';
 import { selectSynabunUpdate, buildSynabunInstallPlan, refuseStaleUpdateClick } from './lib/synabun-update-plan.js';
 import { collectActivity, countWhere, recentCliSessions } from './lib/system-activity.js';
 import { createSystemAbout } from './lib/system-about.js';
+/** The hourly look for updates; public/shared/ui-update.js has the same value (tests/ui-update-npm-mode.test.mjs). */
+const UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 import {
   listCodexSessionsFromAccounts,
   mergeCodexSessionSummaries,
@@ -778,6 +784,7 @@ app.use(memoryStoreGate.requestGuard);
 
 import { registerCodexPlanRoutes } from './lib/codex-plan-store.js';
 import { createOpencodeHiddenModelsRouter, createOpencodeHiddenModelsStore } from './lib/opencode-hidden-models.js';
+import { createHiddenModelsAudit } from './lib/hidden-models-file.js';
 import { createEditorFilesRouter, EDITOR_BACKUP_CAPABILITIES, EDITOR_BACKUP_NAMESPACE } from './lib/editor-files-api.js';
 import { createEditorGitRouter, EDITOR_GIT_CAPABILITIES } from './lib/editor-git-api.js';
 import { confinedFolder, createFileExplorerRouter, EXPLORER_CAPABILITIES } from './lib/file-explorer-api.js';
@@ -819,7 +826,17 @@ const DATA_HOME_DIAGNOSTICS = getDataHomeDiagnostics(DATA_HOME, PACKAGE_ROOT);
 const CODEX_SIDEPANEL_PERMISSIONS_PATH = resolve(DATA_HOME, 'data', 'codex-sidepanel-permissions.json');
 // Settings → OpenCode model checkboxes (a denylist). Source of truth for the
 // Assistant catalog; browser windows mirror it into localStorage.
-const opencodeHiddenModels = createOpencodeHiddenModelsStore({ path: resolve(DATA_HOME, 'data', 'opencode-hidden-models.json') });
+// Every change of a switched-off-models list (this store and the Assistant's) is written down with who asked:
+// a model found off without anybody remembering the click names what did it (lib/hidden-models-file.js).
+const hiddenModelsAudit = createHiddenModelsAudit({
+  file: resolve(DATA_HOME, 'data', 'hidden-models-changes.jsonl'),
+  log: (tag, message) => { try { loopLog(null, `assistant:${tag}`, String(message)); } catch { /* the line is in the file */ } },
+});
+const opencodeHiddenModels = createOpencodeHiddenModelsStore({
+  path: resolve(DATA_HOME, 'data', 'opencode-hidden-models.json'),
+  audit: hiddenModelsAudit,
+  log: (tag, message) => { try { loopLog(null, `assistant:${tag}`, String(message)); } catch { /* said by the record */ } },
+});
 const codexSidepanelPermissionStore = new CodexSidepanelPermissionStore(CODEX_SIDEPANEL_PERMISSIONS_PATH);
 const CODEX_REQUEST_JOURNAL_PATH = resolve(DATA_HOME, 'data', 'codex-request-journal.json');
 const codexRequestJournal = new CodexRequestJournal(CODEX_REQUEST_JOURNAL_PATH);
@@ -1167,6 +1184,23 @@ app.get('/offline.html', (req, res) => {
 // old address lands on the main interface.
 app.get('/claude-chat.html', (req, res) => res.redirect('/'));
 
+import { desktopPlatform } from './lib/desktop/platform.js';
+import { computerLocale } from './lib/desktop/computer-locale.js';
+import { setMachineWord } from './lib/desktop/machine-word.js';
+const localePlatform = desktopPlatform();
+if (localePlatform.id === 'win32') {
+  setMachineWord(localePlatform.machine);
+  for (const locale of ['en', 'pt-BR']) {
+    let body;
+    app.get('/i18n/' + locale + '.json', (_req, res) => {
+      if (body === undefined) {
+        const messages = JSON.parse(readFileSync(join(__dirname, 'i18n', locale + '.json'), 'utf8'));
+        body = JSON.stringify(computerLocale(messages, localePlatform.machine));
+      }
+      res.type('json').send(body);
+    });
+  }
+}
 app.use('/i18n', express.static(join(__dirname, 'i18n')));
 app.use('/games', express.static(join(__dirname, 'games')));
 // ETag + no-cache (not no-store): browsers revalidate every load and get a
@@ -1818,6 +1852,7 @@ async function startWhatsAppLink() {
       getKvConfig, setKvConfig, broadcastSync, isGuestRequest,
       log: (message, level) => (level === 'warn' || level === 'error' ? console.warn(message) : console.log(message)),
       getDefaultBrain: readAssistantPanelBrain,
+      getLocale: () => loadUiState()['synabun-locale'],
       // "Same as the Assistant" or a model of the Assistant's own catalog (enabled models only).
       getCatalog: () => _assistantCatalog,
       // The issuer only: each bridge the service builds gets a fresh capability, the one before dies.
@@ -3086,7 +3121,7 @@ app.post('/api/system/run-update', async (req, res) => {
     const autoRestart = true;
 
     if (!_synabunUpdateCache.checkedAt) {
-      try { await checkSynabunUpdate(); } catch {}
+      try { await refreshSynabunUpdate(); } catch {}
     }
     const installPlan = _synabunUpdateCache.installPlan;
     if (!_synabunUpdateCache.updateAvailable || !installPlan) {
@@ -8396,13 +8431,14 @@ function codexModelListsChanged(accountId = null, { removed = false } = {}) {
   if (!removed) scheduleLaunchRefresh('codex-models');
 }
 
-// `launch` (lib/codex-accounts.js launchFor()): the list is read under the account's own credential,
-// with no inherited one, as its sessions would run (in API-key mode, the key it holds over stdin).
-async function queryCodexAppServerModels(codexHome = CODEX_DEFAULT_HOME, launch = null) {
+// How one `codex app-server` of an account is started for a question and an answer (the model list, the plugin
+// catalog): the Codex the resolver found (Settings' path first; a command line in Settings ("wsl codex") as
+// written), the account's launch plan (lib/codex-accounts.js launchFor(): its CODEX_HOME, no inherited credential,
+// in API-key mode the key it holds, which goes over stdin) and, without a plan, still the Windows sandbox the Admin
+// sandbox setting allows.
+function codexAppServerSpawnSpec(codexHome = CODEX_DEFAULT_HOME, launch = null) {
   ensureCanonicalCodexConfig({ strict: true, codexHome: launch?.home || codexHome });
-  // The Codex the resolver found (Settings' path first); a command line in Settings ("wsl codex") as written.
   let codexBin = configuredCommandLine('codex') || getCodexBin();
-  // Without an account's launch plan, still the Windows sandbox the Admin sandbox setting allows.
   const args = [...(launch?.ok ? codexAppServerArgs(launch) : codexSandboxArgs()), 'app-server'];
   if (!/\s/.test(codexBin) && /\.js$/i.test(codexBin)) {
     args.unshift(codexBin);
@@ -8416,101 +8452,57 @@ async function queryCodexAppServerModels(codexHome = CODEX_DEFAULT_HOME, launch 
     : { ...process.env, CODEX_HOME: codexHome, NO_COLOR: '1' };
   delete env.FORCE_COLOR;
   delete env.CLICOLOR_FORCE;
-  let apiKey = launch?.ok ? launch.apiKey : null;
-
-  return new Promise((resolve, reject) => {
+  return {
     // (A configured command may be a command line; a file with a space in its path is one word.)
-    const child = spawn(shellCommand(codexBin, useShell, { isFile: existsSync }), args, {
-      cwd: PACKAGE_ROOT,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: useShell,
-    });
-    let nextId = 1;
-    const stdoutLines = createLineBuffer();
-    let stderrBuf = '';
-    const pending = new Map();
-    const cleanup = () => {
-      for (const entry of pending.values()) clearTimeout(entry.timer);
-      pending.clear();
-      try { if (child.exitCode == null && !child.killed) child.kill('SIGTERM'); } catch {}
-    };
-    const fail = (err) => {
-      cleanup();
-      reject(err instanceof Error ? err : new Error(String(err || 'Codex model query failed')));
-    };
-    const request = (method, params, timeoutMs = 10000) => new Promise((resolveReq, rejectReq) => {
-      const id = nextId++;
-      const timer = setTimeout(() => {
-        pending.delete(String(id));
-        rejectReq(new Error(`Timed out waiting for Codex response to ${method}`));
-      }, timeoutMs);
-      pending.set(String(id), { resolve: resolveReq, reject: rejectReq, timer });
-      try {
-        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-      } catch (err) {
-        clearTimeout(timer);
-        pending.delete(String(id));
-        rejectReq(err);
-      }
-    });
+    command: shellCommand(codexBin, useShell, { isFile: existsSync }),
+    args, env, shell: useShell, cwd: PACKAGE_ROOT,
+    apiKey: launch?.ok ? launch.apiKey : null,
+    // This file's own spawn: a disposable copy of the server (tests/helpers/isolated-server.mjs) guards it.
+    spawnImpl: spawn,
+  };
+}
 
-    child.stdout.setEncoding('utf-8');
-    child.stderr.setEncoding('utf-8');
-    child.stderr.on('data', chunk => { stderrBuf += chunk; });
-    child.on('error', fail);
-    // Codex not installed: the shell asked to run it is gone before the first
-    // request is written, and that write fails on the stream (EPIPE). Unhandled,
-    // it ends the whole server.
-    child.stdin.on('error', fail);
-    child.on('exit', (code) => {
-      if (pending.size) {
-        const err = new Error(`Codex app-server exited while listing models (code ${code ?? 'unknown'})`);
-        err.stderr = stderrBuf.slice(-800);
-        for (const entry of pending.values()) {
-          clearTimeout(entry.timer);
-          entry.reject(err);
-        }
-        pending.clear();
-      }
-    });
-    child.stdout.on('data', (chunk) => {
-      for (const rawLine of stdoutLines.push(chunk)) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        let msg;
-        try { msg = JSON.parse(line); } catch { continue; }
-        if (msg.id === undefined || msg.method) continue;
-        const entry = pending.get(String(msg.id));
-        if (!entry) continue;
-        clearTimeout(entry.timer);
-        pending.delete(String(msg.id));
-        if (msg.error) {
-          entry.reject(new Error(msg.error.message || `Codex request ${msg.id} failed`));
-        } else {
-          entry.resolve(msg.result);
-        }
-      }
-    });
+/**
+ * One bounded conversation with the app-server of a Codex account (lib/codex-app-server-oneshot.js): a time limit,
+ * a limit on what is read, the process always ended, and a failure that says its kind (`codex_not_installed`,
+ * `codex_not_signed_in`, `codex_method_unknown`, `codex_timeout`, `codex_malformed`, …).
+ * @param {string} accountId a Codex account of SynaBun's ('default': the user's own ~/.codex)
+ * @param {(rpc: object) => Promise<any>} run the requests
+ * @param {object} [options] timeoutMs, requestTimeoutMs, maxBytes, requireAccount, clientName
+ */
+function codexAppServerOneShot(accountId, run, options = {}) {
+  let spec;
+  try { spec = codexAppServerSpecOf(accountId); }
+  catch (err) { return Promise.reject(err); }
+  return codexAppServerSession({ ...spec, ...options }, run);
+}
 
-    (async () => {
-      try {
-        await request('initialize', {
-          clientInfo: { name: 'synabun-codex-models', title: 'SynaBun Codex Models', version: '0.0.1' },
-          capabilities: { experimentalApi: true },
-        }, 15000);
-        if (apiKey) {
-          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }) + '\n');
-          try { await request('account/login/start', { type: 'apiKey', apiKey }, 15000); } finally { apiKey = null; }
-        }
-        const result = await request('model/list', { includeHidden: false }, 10000);
-        cleanup();
-        resolve(Array.isArray(result?.models) ? result.models : (Array.isArray(result?.data) ? result.data : []));
-      } catch (err) {
-        err.stderr = stderrBuf.slice(-800);
-        fail(err);
-      }
-    })();
+/**
+ * How the app-server of a Codex account is started for a one-shot, or the refusal that says why it cannot be
+ * (thrown: `codex_not_signed_in` for an account SynaBun no longer has, `codex_not_installed`). The plugin
+ * catalog's refresh takes this instead of a conversation: it holds its conversation on a worker thread
+ * (lib/skills/discover-codex-refresh.js) and starts the process here, with this file's own spawn.
+ * @param {string} accountId
+ */
+function codexAppServerSpecOf(accountId) {
+  const account = findCodexAccount(accountId || 'default');
+  const launch = account ? _codexAccounts().launchFor(account.id) : null;
+  if (!account || !launch?.ok) throw new CodexAppServerError('codex_not_signed_in', 'That Codex account is no longer set up in SynaBun.');
+  if (!configuredCommandLine('codex') && !cliFoundForWarmup('codex')) throw new CodexAppServerError('codex_not_installed', 'Codex is not installed on this computer.');
+  let spec;
+  spec = codexAppServerSpawnSpec(account.home || CODEX_DEFAULT_HOME, launch);
+  return spec;
+}
+
+// `launch` (lib/codex-accounts.js launchFor()): the list is read under the account's own credential,
+// with no inherited one, as its sessions would run (in API-key mode, the key it holds over stdin).
+async function queryCodexAppServerModels(codexHome = CODEX_DEFAULT_HOME, launch = null) {
+  const spec = codexAppServerSpawnSpec(codexHome, launch);
+  return codexAppServerSession({
+    ...spec, clientName: 'synabun-codex-models', clientTitle: 'SynaBun Codex Models', timeoutMs: 45000,
+  }, async (rpc) => {
+    const result = await rpc.request('model/list', { includeHidden: false }, { timeoutMs: 10000 });
+    return Array.isArray(result?.models) ? result.models : (Array.isArray(result?.data) ? result.data : []);
   });
 }
 
@@ -11184,7 +11176,69 @@ app.post('/api/opencode-v2/serve/stop', (req, res) => {
 });
 
 // Models disabled in Settings → OpenCode (GET / PUT, broadcasts opencode:hidden-models-changed)
-app.use('/api/opencode/hidden-models', createOpencodeHiddenModelsRouter({ store: opencodeHiddenModels, isGuestRequest, broadcastSync }));
+app.use('/api/opencode/hidden-models', createOpencodeHiddenModelsRouter({ store: opencodeHiddenModels, isGuestRequest, broadcastSync, audit: hiddenModelsAudit, ownerGate: hiddenModelsOwnerGate }));
+/**
+ * Who may switch a model off or on (both hidden-models endpoints): the owner's own page, and on the Assistant's route
+ * the owner's own Assistant (hiddenModelsAssistant: a live session's brain, by its launch credential), which sets
+ * `req.hiddenModelsAssistant = { sessionId }` for the route to record and announce. Nobody else: an agent's own call (a
+ * run's pin) passes the owner-authority gate in front and these routes only refused guests, so a worker could change the
+ * list; and where no peer lookup runs (Windows, Linux) so could any local program. The page is known by this boot's page
+ * secret, which its browser sends by itself and its fetch renews after a restart (public/shared/page-session.js). A
+ * refusal is written to the record of changes. Answers the request and returns false when it refuses.
+ */
+function hiddenModelsOwnerGate(req, res) {
+  const route = `${req.method} ${String(req.baseUrl || '')}`;
+  if (isAgentCall(req)) {
+    // The one agent that may: the owner's own Assistant, when the owner asks it to (the `agent_models` tool). It is
+    // known by the credential its brain's launch was given (hiddenModelsAssistant), which no worker holds; the switch
+    // is recorded as the Assistant's, with its session, and said in that session's panel (the router's onSwitched).
+    const who = hiddenModelsAssistant(req, route);
+    if (who.sessionId) { req.hiddenModelsAssistant = who; return true; }
+    hiddenModelsAudit.note({ store: /opencode/.test(route) ? 'opencode' : 'assistant', reason: 'refused', detail: `${route}: ${who.detail}` });
+    res.status(who.status || 403).json({ ok: false, code: who.code || 'OWNER_ONLY', error: who.error || 'Only the owner switches models on or off: in the Assistant\'s Models manager or in Settings → OpenCode.' });
+    return false;
+  }
+  // Never SynaBun's automation browser, even while the owner lets that browser act as the owner (its page secret then
+  // verifies): a page an agent drives does not switch the models agents may use (lib/page-session.js).
+  if (fromAutomationBrowser(_pageSession, req)) {
+    hiddenModelsAudit.note({ store: /opencode/.test(route) ? 'opencode' : 'assistant', reason: 'refused', detail: `${route}: SynaBun's automation browser (whatever the owner-access setting says)` });
+    res.status(403).json({ ok: false, code: 'WORKER_BROWSER', error: 'Models are switched on or off in the owner\'s own browser or the app, never in SynaBun\'s automation browser.' });
+    return false;
+  }
+  if (!browserOwnerPageOnly(req)) {
+    hiddenModelsAudit.note({ store: /opencode/.test(route) ? 'opencode' : 'assistant', reason: 'refused', detail: `${route}: no page secret (not the owner's page, or a tab from before a restart that renews it by itself)` });
+    refuseNotOwnerPage(req, res, 'Models are switched on or off from SynaBun\'s own page (its page secret, which the page\'s browser sends by itself).');
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Whether an agent's request to a hidden-models write is the owner's own Assistant: { sessionId } when it is, else
+ * { detail, code?, error?, status? } for the refusal. The Assistant is the brain of a live Assistant session, proven by
+ * the per-launch credential that brain alone holds (X-Synabun-Brain-Token, minted by the runtime for each brain launch
+ * and resolved to its session there: skillCreationCaller, the same proof AI skill creation and whatsapp_send_file
+ * use). X-Synabun-Role and X-Synabun-Terminal prove nothing (any local process can send them), a dispatched worker's
+ * environment never holds the credential, and a pin the request cannot prove is refused whatever else it carries. Only
+ * the Assistant's own route (PATCH /api/assistant/hidden-models: a difference of named ids), never Settings → OpenCode's
+ * whole-list routes. Channel attribution comes from that same session.
+ */
+function hiddenModelsAssistant(req, route = '') {
+  const worker = { detail: 'an agent\'s own call asked to switch models; only the owner\'s page and the owner\'s own Assistant do' };
+  let who = null;
+  try { who = skillCreationCaller(req); } catch { who = null; }
+  if (who?.kind === 'refused') return { detail: `a request that names a run or a brain it cannot prove it is (${who.code})`, code: who.code, error: who.error, status: who.status };
+  if (who?.kind !== 'assistant' || !who.assistantSessionId) return worker;
+  if (!/^PATCH \/api\/assistant\/hidden-models$/.test(route)) {
+    return { detail: 'the Assistant asked on a route that is the owner\'s page\'s alone', error: 'The Assistant switches models through its own tool (agent_models), one named model at a time; this route is the owner\'s page\'s.' };
+  }
+  let channel = null;
+  try { channel = _assistantRuntime?.sessionChannel?.(who.assistantSessionId) || null; } catch { channel = null; }
+  if (channel && channel !== 'whatsapp') {
+    return { detail: `the Assistant of a ${channel} conversation asked to switch models; that is done from SynaBun's own window`, code: 'PANEL_ONLY', error: 'Models are switched on or off from SynaBun on the computer: in a conversation held from outside the app the Assistant does not change the Models list. Tell the user which model to switch, in Assistant → Models.' };
+  }
+  return { sessionId: String(who.assistantSessionId), ...(channel ? { channel } : {}) };
+}
 
 // Full provider data including connected[] array and auth methods. ?view=compact: only the connected
 // providers, with what the pickers read (lib/opencode-provider-view.js); ?refresh=1 reads the serve again.
@@ -18952,6 +19006,16 @@ async function detectSynabunInstallSource() {
 // click-to-update runs: an exact pinned version, never a dist-tag) are pure and
 // live in lib/synabun-update-plan.js.
 
+let synabunCheckStarted = -Infinity;
+let synabunCheckInFlight = null;
+function refreshSynabunUpdate() {
+  if (!synabunCheckInFlight) {
+    synabunCheckStarted = Date.now();
+    synabunCheckInFlight = checkSynabunUpdate().finally(() => { synabunCheckInFlight = null; });
+  }
+  return synabunCheckInFlight;
+}
+
 async function checkSynabunUpdate() {
   let current = _synabunUpdateCache.current;
   try {
@@ -19063,12 +19127,16 @@ app.get('/api/system/version', async (req, res) => {
   // timer or a drawer that refreshes itself says `passive=1`, and never makes it look then.
   const auto = automaticUpdateCheck();
   const force = req.query.force === '1' && (auto || req.query.passive !== '1');
-  if (force || (auto && !_synabunUpdateCache.checkedAt)) {
-    try { await checkSynabunUpdate(); } catch {}
+  if (req.query.passive === '1') {
+    if (auto && (synabunCheckInFlight || Date.now() - synabunCheckStarted >= UPDATE_CHECK_INTERVAL_MS)) {
+      try { await refreshSynabunUpdate(); } catch {}
+    }
+  } else if (force || (auto && !_synabunUpdateCache.checkedAt)) {
+    try { await refreshSynabunUpdate(); } catch {}
   } else if (auto) {
     const age = Date.now() - new Date(_synabunUpdateCache.checkedAt).getTime();
-    if (age > 60 * 60 * 1000) {
-      checkSynabunUpdate().catch(() => {});
+    if (age >= UPDATE_CHECK_INTERVAL_MS) {
+      refreshSynabunUpdate().catch(() => {});
     }
   }
   res.json({ ..._synabunUpdateCache, current: _synabunUpdateCache.current || installedSynabunVersion(), autoCheck: auto });
@@ -19339,7 +19407,9 @@ function pruneBundledCliTools() {
   }
 }
 
+let toolCheckStarted = -Infinity;
 async function checkToolVersions({ force = false } = {}) {
+  toolCheckStarted = Date.now();
   markActivity('cli:versions');
   const generation = ++_toolVersionGeneration;
   // Every CLI exactly as the panels and launchers find it (lib/cli-resolver.js):
@@ -19507,7 +19577,11 @@ function refreshToolVersions({ force = false, fresh = false } = {}) {
 
 app.get('/api/system/tool-versions', async (req, res) => {
   const force = req.query.force === '1';
-  if (force || !_toolVersionCache.checkedAt) {
+  if (force && req.query.passive === '1') {
+    const pending = _toolVersionForced || _toolVersionInFlight;
+    if (pending) await pending;
+    else if (Date.now() - toolCheckStarted >= UPDATE_CHECK_INTERVAL_MS) await refreshToolVersions({ force });
+  } else if (force || !_toolVersionCache.checkedAt) {
     // force=1 (Re-check, the post-update badge refresh, the panels' poll while
     // a CLI is missing) needs fresh data: await it.
     await refreshToolVersions({ force });
@@ -25347,12 +25421,84 @@ skillsService = createSkillsService({
   // Which assistants are installed here (the CLI resolver), for the default of "My assistants" (Settings → Skills).
   installedRuntimes: () => ({ claude: cliFoundForWarmup('claude-code'), codex: cliFoundForWarmup('codex'), opencode: cliFoundForWarmup('opencode'), antigravity: cliFoundForWarmup('antigravity') }),
   runtimeChecks: skillsRuntimeChecks,
-  operationsOptions: { notify: (item) => {
-    const session = _assistantRuntime?.listSessions?.().find((s) => s.status !== 'ended');
-    if (!session) return false;
-    return _assistantRuntime.routerMailbox(session.id, item);
-  } },
+  operationsOptions: {
+    notify: (item) => {
+      const session = _assistantRuntime?.listSessions?.().find((s) => s.status !== 'ended');
+      if (!session) return false;
+      return _assistantRuntime.routerMailbox(session.id, item);
+    },
+    // Discover's archives and art are a cache: under DATA_HOME/cache, which no backup carries.
+    cacheDir: resolve(DATA_HOME, 'cache', 'skills-discover'),
+    // A Claude Code plugin from Discover: read from Claude Code's own record, installed by its own command line.
+    plugins: {
+      runtime: () => (cliFoundForWarmup('claude-code') ? { available: true } : { available: false, reason: 'not_found' }),
+      installed: () => pluginInstaller.listClaudePlugins(),
+      install: (o) => pluginInstaller.installMarketplacePlugin({ ...o, run: runClaudePluginCommand }),
+    },
+    // The Codex plugin catalog (lib/skills/discover-codex.js): what the Codex of the default account (the user's
+    // own ~/.codex) lists and installs, asked through one bounded conversation with its app-server.
+    codex: createCodexPluginSource({
+      session: (run, options) => codexAppServerOneShot('default', run, options),
+      // A refresh reads Codex's whole list (40 MB signed in) on a worker thread: it is given how to start the
+      // app-server, not a conversation.
+      spec: () => codexAppServerSpecOf('default'),
+      runtime: () => skillsCodexRuntime(),
+      home: () => { try { return _codexAccounts().homeFor('default') || CODEX_DEFAULT_HOME; } catch { return CODEX_DEFAULT_HOME; } },
+    }),
+    // The Antigravity plugin marketplaces (lib/skills/discover-antigravity.js): the agy the resolver found, asked
+    // what is installed (`plugin list --json`), for its own check of a staged folder (`plugin validate`) and, on the
+    // owner's confirming call, to install that folder (`plugin install <folder>`). Argument arrays, never a shell;
+    // the environment every agy start gets; started with this file's own execFile (the one a disposable copy of
+    // the server guards).
+    antigravity: createAntigravityCli({ launch: () => antigravityLaunch(), env: () => antigravityChildEnv(), exec: execFile }),
+  },
 });
+
+// Whether Codex is on this computer and its default account signed in, as SynaBun knows it now: read from the CLI
+// resolver and the account's own state, never by starting Codex, and kept a few seconds (Discover asks per request).
+let _skillsCodexRuntime = null;
+function skillsCodexRuntime() {
+  if (_skillsCodexRuntime && Date.now() - _skillsCodexRuntime.at < 5000) return _skillsCodexRuntime.value;
+  const available = !!configuredCommandLine('codex') || cliFoundForWarmup('codex');
+  let row = null;
+  try { row = _codexAccounts().describe('default'); } catch { row = null; }
+  const value = {
+    available, ...(available ? {} : { reason: 'not_found' }),
+    signedIn: row && typeof row.signedIn === 'boolean' ? row.signedIn : null,
+    account: { id: 'default', label: row?.label || 'Default' },
+  };
+  _skillsCodexRuntime = { at: Date.now(), value };
+  return value;
+}
+
+/**
+ * `claude plugin …` for Discover (lib/plugin-installer.js installMarketplacePlugin): the Claude Code the resolver
+ * found, with the environment every Claude Code start gets, without blocking the server while it works. The
+ * arguments are names checked by shape; the answer has the installer's own shape.
+ */
+function runClaudePluginCommand(args, { timeoutMs = 180000 } = {}) {
+  return new Promise((done) => {
+    const bin = getClaudeBin();
+    const useShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
+    let child;
+    try {
+      child = spawn(shellCommand(bin, useShell, { isFile: existsSync }), args, {
+        env: claudeChildEnv({ ...process.env, FORCE_COLOR: '0', NO_COLOR: '1', TERM: 'dumb' }),
+        stdio: ['ignore', 'pipe', 'pipe'], shell: useShell, windowsHide: true,
+      });
+    } catch (err) { return done({ ok: false, code: -1, stdout: '', stderr: String(err?.message || err), combined: String(err?.message || err), notFound: err?.code === 'ENOENT' }); }
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finish = (out) => { if (settled) return; settled = true; clearTimeout(timer); done(out); };
+    const timer = setTimeout(() => { try { child.kill('SIGTERM'); } catch {} finish({ ok: false, code: -1, stdout, stderr, combined: `${stdout}\n${stderr}\nTimed out after ${Math.round(timeoutMs / 1000)} s.`.trim() }); }, timeoutMs);
+    timer.unref?.();
+    child.stdout.on('data', (chunk) => { if (stdout.length < 65536) stdout += chunk; });
+    child.stderr.on('data', (chunk) => { if (stderr.length < 65536) stderr += chunk; });
+    child.on('error', (err) => finish({ ok: false, code: -1, stdout, stderr, combined: String(err?.message || err), notFound: err?.code === 'ENOENT' }));
+    child.on('close', (code) => finish({ ok: code === 0, code: code ?? -1, stdout, stderr, combined: `${stdout}${stderr ? `\n${stderr}` : ''}`.trim() }));
+  });
+}
 registerSkillsV2Routes(app, {
   service: skillsService, isGuestRequest,
   ownerGuard: ownerRouteGuard({ isGuestRequest, port: PORT, allowedOrigins: publicWebOrigins, refuseCrossSite: true, ownOriginsOnly: true, requireOrigin: true }),
@@ -25829,7 +25975,7 @@ async function skillSourceImport({ stagingId = null, skillId = null, artifactId 
     const skill = skillLibrary.getSkill(skillId);
     const revisionId = skill.pointers.latest || skill.pointers.upstream;
     if (!revisionId) throw Object.assign(new Error('That library skill has no version yet.'), { status: 409, code: 'source_failed' });
-    const { files } = skillLibrary.readRevisionFiles(revisionId);
+    const { files } = await skillLibrary.readRevisionFiles(revisionId);
     return { name: skill.name, files, skillId, bundled: skill.origin?.kind === 'bundled' };
   }
   const entry = await skillsService.catalogFind(artifactId);
@@ -25986,7 +26132,7 @@ function skillRefusal(message, { code, state, destination, currentDigest }) {
  * bundled skill as this app version ships it, or the user's folder as it is now (taken into the library first).
  */
 async function skillRevisionForInstall(skillName) {
-  const bundled = skillsService.bundledRevision(skillName);
+  const bundled = await skillsService.bundledRevision(skillName);
   if (bundled) return bundled;
   const scan = await skillsCatalog.scan();
   const own = scan.entries.find((e) => e.kind === 'skill' && e.family === 'claude' && e.scope === 'user' && (e.accountId || 'default') === 'default' && e.folderName === skillName);
@@ -27536,7 +27682,7 @@ function stagedHead(read) {
 // reads (lib/skills/bundle.js). `scope` is `global` or `project` with a registered `projectPath`, never guessed.
 // The answer is what the bundle is: its files, its digest, the scan of exactly those bytes (lib/skills/scan.js),
 // its problems and what it would collide with. Nothing is installed.
-app.post('/api/skills-studio/import/stage', (req, res) => {
+app.post('/api/skills-studio/import/stage', async (req, res) => {
   if (refuseStudioWrite(req, res)) return;
   try {
     const { bundle, scope, projectPath } = req.body || {};
@@ -27545,7 +27691,9 @@ app.post('/api/skills-studio/import/stage', (req, res) => {
     const collisions = read.type === 'skill' ? place.existing : importCollisions(place.root, read.files);
     const headText = stagedHead(read);
     const { parsed, lint } = lintText({ type: read.type, text: headText, folderName: read.name, knownNames: bundledSkillNames() });
-    const scan = scanArtifact({ type: read.type, name: read.name, files: read.files, frontmatter: parsed.data, digest: read.digest, knownNames: bundledSkillNames() });
+    // Off the server's thread, with a deadline (lib/skills/scan-task.js): a scan without an answer is an error
+    // record for this digest, which the commit refuses.
+    const scan = await scanArtifactOffThread({ type: read.type, name: read.name, files: read.files, frontmatter: parsed.data, digest: read.digest, knownNames: bundledSkillNames() });
     const stagingId = skillImportStaging.stage(read, {
       scope: place.root.scope, projectPath: place.root.scope === 'project' ? projectPath : null, scopeLabel: place.root.label,
       destination: place.destination, scan, lint: lint.all,
@@ -30396,10 +30544,12 @@ function noteMoreLoginContextClose(session, sessionId, context = session?.contex
     };
     // Models the user hid, every provider (Assistant → Models). OpenCode's list
     // is Settings → OpenCode's store, so both screens edit the same list.
-    const { createHiddenModels, createAssistantHiddenModelsRouter } = await import('./lib/assistant-hidden-models.js');
+    const { whatsappModelSwitchLine } = await import('./lib/whatsapp/route-change.js');
+    const { createHiddenModels, createAssistantHiddenModelsRouter, describeSwitched } = await import('./lib/assistant-hidden-models.js');
     const assistantHiddenModels = createHiddenModels({
       file: resolve(DATA_HOME, 'data', 'assistant-hidden-models.json'),
       opencodeStore: opencodeHiddenModels,
+      audit: hiddenModelsAudit,
       log: (tag, message) => assistantLog(tag, message),
     });
     // List prices: one table (lib/assistant-pricing.js) for the catalog and the ledger; a Codex
@@ -30428,10 +30578,20 @@ function noteMoreLoginContextClose(session, sessionId, context = session?.contex
       listAccounts: () => accountUsage.list(),
       readFilter: () => assistantConfigStore.routing().catalogFilter || {},
       readHidden: () => assistantHiddenModels.all(),
-      // A hidden alias ("haiku") hides the model it named when it was hidden: each build settles that.
+      // A list that cannot be read and is known nowhere is unknown, never empty: that provider runs nothing until it can be read.
+      readHiddenUnknown: () => assistantHiddenModels.unknown(),
+      // A hidden alias ("haiku") records the model it named when it was hidden: each build notes what it names now.
       reconcileHidden: (args) => assistantHiddenModels.reconcile(args),
       // A provider lists other models than before: every open window reloads its menus.
       onChange: ({ providers }) => broadcastSync({ type: 'assistant:catalog-changed', providers }),
+      // Every row is its own switch: an alias (Claude Code's `default`) is on although the model it names is
+      // switched off. The rule before 2026-12-02 switched such an alias off by itself; written down when the
+      // set changes (the first build after a start included), so the record says which aliases that is.
+      onAliasOwnSwitch: ({ provider, aliases }) => hiddenModelsAudit.note({
+        store: provider === 'opencode' ? 'opencode' : 'assistant', provider, reason: 'alias-own-switch',
+        detail: `on by their own switch although the model they name is switched off: ${aliases.map((r) => `${r.id} (names ${r.by})`).join(', ')}. An alias is off only when the alias itself is switched off.`,
+        rows: aliases,
+      }),
       // An old build answers at once while the next is made (its lists are kept by their own caches).
       staleWhileRevalidate: true,
       log: (tag, message) => assistantLog(tag, message),
@@ -30606,7 +30766,17 @@ function noteMoreLoginContextClose(session, sessionId, context = session?.contex
       console.warn('[greeting] unavailable:', reason);
     }
     app.use('/api/assistant/hidden-models', createAssistantHiddenModelsRouter({
-      hiddenModels: assistantHiddenModels, catalog: assistantCatalog, opencodeStore: opencodeHiddenModels, isGuestRequest, broadcastSync,
+      hiddenModels: assistantHiddenModels, catalog: assistantCatalog, opencodeStore: opencodeHiddenModels, isGuestRequest, broadcastSync, ownerGate: hiddenModelsOwnerGate,
+      // A switch the owner's own Assistant made (agent_models): a line in that conversation, kept in its transcript,
+      // next to the record of changes and the broadcast every window shows. A model never changes unseen.
+      onSwitched: ({ sessionId, switched, reason, channel }) => {
+        if (channel === 'whatsapp') {
+          _assistantRuntime?.statusLine?.(sessionId, whatsappModelSwitchLine(switched, reason, loadUiState()['synabun-locale']), { modelSwitch: true });
+          return;
+        }
+        const what = describeSwitched(switched);
+        if (what) _assistantRuntime?.statusLine?.(sessionId, `The Assistant ${what} in the Models list${reason ? ` (${reason})` : ''}. Change it back in ⋯ → Models….`);
+      },
     }));
     // Quotas as last read (read again in the background): a window's menu never waits for the quota probe.
     const buildCatalog = async (opts = {}) => { accountUsage.refresh().catch(() => {}); return { ...(await assistantCatalog.get(opts)), accounts: accountUsage.list({ stale: true }) }; };
@@ -30686,8 +30856,40 @@ function noteMoreLoginContextClose(session, sessionId, context = session?.contex
       log: (tag, message) => assistantLog(tag, message),
       clarifier: assistantClarifier,
     });
-    // Computer use (macOS): native helper + desktop service. Degrades to
-    // "unavailable" on its own without affecting the rest of the assistant.
+    // How a saved route is checked and saved, whoever asks (the routes editor's PUT, an approved route change), and
+    // the proposals themselves: the Assistant proposes a change of one task class's saved route, the user approves it
+    // on a card in the panel, and only then is the row saved (lib/assistant-route-proposals.js). The record of what was
+    // proposed and decided is beside the hidden-models record.
+    const [{ createRoutingSaver }, { createRouteChangeProposals, createRouteChangeRecord }] = await Promise.all([
+      import('./lib/assistant-routing-save.js'), import('./lib/assistant-route-proposals.js'),
+    ]);
+    const assistantRoutingSaver = createRoutingSaver({ configStore: assistantConfigStore, catalog: assistantCatalog, taskClasses: TASK_CLASS_META, broadcastSync });
+    const assistantRouteChanges = createRouteChangeProposals({
+      configStore: assistantConfigStore, catalog: assistantCatalog, taskClasses: TASK_CLASS_META,
+      accounts: () => accountUsage.list(),
+      refreshAccounts: () => accountUsage.refresh(),
+      getSession: (id) => _assistantRuntime?.routerSession?.(id) || null,
+      sinks: {
+        sendCard: (sessionId, packet) => _assistantRuntime?.routerSend?.(sessionId, packet),
+        cancelCard: (sessionId, requestId, reason) => _assistantRuntime?.routerSend?.(sessionId, { type: 'control_cancelled', request_id: requestId, reason }),
+        // Answered by the user on one window: every other window of the conversation locks its card with the outcome.
+        resolved: (sessionId, requestId, outcome, origin) => _assistantRuntime?.routerSend?.(sessionId, { type: 'control_resolved', request_id: requestId, origin, outcome }),
+        mailbox: (sessionId, item) => _assistantRuntime?.routerMailbox?.(sessionId, item),
+        statusLine: (sessionId, text) => _assistantRuntime?.statusLine?.(sessionId, text),
+      },
+      // beforeCommit: the card is asked again right before the routing file is written (closed meanwhile: nothing is).
+      save: ({ taskClass, preference, expectedVersion, beforeCommit }) => assistantRoutingSaver.save({ taskClass, preference, expectedVersion, beforeCommit }),
+      record: createRouteChangeRecord({ file: resolve(DATA_HOME, 'data', 'route-change-proposals.jsonl'), log: (tag, message) => assistantLog(tag, message) }),
+      // The open cards, across a restart: taken back by restore() once the runtime has loaded its sessions (below).
+      stateFile: resolve(DATA_HOME, 'data', 'route-change-proposals-open.json'),
+      log: (tag, message) => assistantLog(tag, message),
+    });
+    // Computer use (macOS and Windows): native helper + desktop service. Degrades to
+    // "unavailable" on its own without affecting the rest of the assistant. The
+    // two platforms differ in the helper and how it is built (lib/desktop/build.js:
+    // Swift with the Xcode tools; lib/desktop/build-win.js: C# with the compiler
+    // that is part of Windows) and in the shipped guard lists; everything else is
+    // one service (lib/desktop/platform.js says what differs).
     let assistantDesktop = null;
     try {
       const [
@@ -30695,11 +30897,11 @@ function noteMoreLoginContextClose(session, sessionId, context = session?.contex
         desktopBuild, { createDesktopHelperManager }, browserRisk,
       ] = await Promise.all([
         import('./lib/desktop/config.js'), import('./lib/desktop/service.js'), import('./lib/desktop/api.js'), import('./lib/desktop/audit.js'),
-        import('./lib/desktop/build.js'), import('./lib/desktop/manager.js'), import('../mcp-server/dist/services/browser-risk.js'),
+        import(process.platform === 'win32' ? './lib/desktop/build-win.js' : './lib/desktop/build.js'), import('./lib/desktop/manager.js'), import('../mcp-server/dist/services/browser-risk.js'),
       ]);
       const resolveDesktopBinary = () => desktopBuild.resolveHelperBinary({ dataHome: DATA_HOME, compile: false });
       const desktopLog = (message, level) => assistantLog('desktop', level && level !== 'info' ? `[${level}] ${message}` : message);
-      const desktopManager = process.platform === 'darwin'
+      const desktopManager = process.platform === 'darwin' || process.platform === 'win32'
         ? createDesktopHelperManager({ resolveBinary: resolveDesktopBinary, log: desktopLog })
         : null;
       // computer_ax intent + press by intent (docs/computer-use.md): the compiled
@@ -30729,7 +30931,8 @@ function noteMoreLoginContextClose(session, sessionId, context = session?.contex
           installToolchain: () => desktopBuild.installToolchain(),
           resolveBinary: resolveDesktopBinary,
         },
-        configStore: createDesktopConfigStore({ get: getKvConfig, set: setKvConfig, log: (tag, message) => assistantLog(tag, message) }),
+        // The shipped guard lists are the platform's (bundle ids on macOS, executable names on Windows).
+        configStore: createDesktopConfigStore({ get: getKvConfig, set: setKvConfig, platform: process.platform, log: (tag, message) => assistantLog(tag, message) }),
         audit: createAuditLog({ dir: resolve(DATA_HOME, 'data', 'desktop', 'audit') }),
         riskLexicon: { lexiconClass: browserRisk.lexiconClass, addressesAgent: browserRisk.addressesAgent },
         desktopRisk: desktopRisk && desktopAssistGate ? desktopRisk : null,
@@ -30864,6 +31067,8 @@ function noteMoreLoginContextClose(session, sessionId, context = session?.contex
       budget: assistantBudget,
       usage: assistantUsage,
       clarifier: assistantClarifier,
+      // The open route-change cards of a session (replayed to a panel that attaches, closed with the session).
+      routeChanges: () => assistantRouteChanges,
       userContext: assistantUserContext,
       // The greeting a conversation opened with (told to the brain once) and when the person was last here.
       greeting: _greeting,
@@ -30872,6 +31077,9 @@ function noteMoreLoginContextClose(session, sessionId, context = session?.contex
       // A brain's pin is proven by its launch credential (lib/terminal-tokens.js bind), revoked with the brain.
       terminalTokens: _terminalTokens,
     });
+    // The route-change cards the previous run left open: taken back now that the sessions are loaded (a conversation
+    // that is gone, or a row changed while SynaBun was stopped, closes its card for good; lib/assistant-route-proposals.js).
+    try { assistantRouteChanges.restore(); } catch (error) { assistantLog('route-change:restore-failed', error?.message || String(error)); }
     // ════ agents-p4 BEGIN: the team scheduler (lib/teams/scheduler.js; docs/agents.md → Teams) ════
     // One task given to several workers, each in its own git worktree (lib/teams/, phase P3), within the session's
     // Agent density. The one scheduler of this server: it takes the coordination service's own store (claims, the
@@ -30970,6 +31178,9 @@ function noteMoreLoginContextClose(session, sessionId, context = session?.contex
       pricing: assistantPricing,
       usage: assistantUsage,
       clarifier: assistantClarifier,
+      // PUT /routing and an approved route change save through the one saver; POST /route-changes (the Assistant
+      // proposes) and POST /route-changes/:id/answer (the owner's page alone approves).
+      routingSaver: assistantRoutingSaver, routeChanges: assistantRouteChanges,
       // Composer uploads (the paperclip's non-inline files), next to data/images.
       attachments: createAttachmentStore({ root: resolve(DATA_HOME, 'data', 'attachments') }),
       // Settings → Automation behavior: the layers and the digest a new conversation would get.
@@ -30999,6 +31210,7 @@ function noteMoreLoginContextClose(session, sessionId, context = session?.contex
       // Running skill evaluations: their runs are stopped, what they measured is kept (interrupted).
       try { skillEvals.shutdown(); } catch {}
       try { assistantRouter.shutdown(); } catch {}
+      try { assistantRouteChanges.shutdown(); } catch {}
       try { assistantClarifier.shutdown(); } catch {}
       try { assistantDesktop?.shutdown?.(); } catch {}
       try { _assistantRuntime?.shutdown?.(); } catch {}
@@ -41203,7 +41415,7 @@ const httpServer = app.listen(PORT, async () => {
 
   // Check for SynaBun updates (npm + github releases), unless Settings > App turned the automatic check off
   if (automaticUpdateCheck()) {
-    try { await checkSynabunUpdate(); } catch {}
+    try { await refreshSynabunUpdate(); } catch {}
   } else {
     console.log('  Updates:   automatic check off (Settings > App)');
   }
@@ -41217,7 +41429,7 @@ const httpServer = app.listen(PORT, async () => {
   // Check for CLI tool updates — fire-and-forget so boot isn't serialized
   // behind N subprocess probes + registry fetches; the route's stale-while-
   // revalidate handles the cold-cache window.
-  checkToolVersions().catch(() => {});
+  refreshToolVersions().catch(() => {});
 
   // Auto-start OpenCode server on boot so downstream UIs (Automation Studio,
   // OpenCode panel, Settings) see providers/models immediately without the

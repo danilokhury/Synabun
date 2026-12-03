@@ -47,6 +47,7 @@
 // (the runtime binds it to the turn that carries the route out). Naming another
 // model, or a card without that sentence, approves the route only.
 
+import { machineWord, sayMachine } from '../desktop/machine-word.js';
 import { CONTROL_KINDS, buildControlResponse, describeToolInput, normalizeAnswers, normalizeControlRequest } from '../../public/shared/assistant/asst-control.js';
 import { buildRouteResponse, normalizeRouteRequest, routeHereModelLabel, routeOptions, routeTitleWithEffort, routeTitleWithoutEffort } from '../../public/shared/assistant/asst-route.js';
 import { isComputerTool, isDeniedRemoteTool, providerLabel } from '../remote-policy.js';
@@ -194,7 +195,8 @@ export function cardFromPacket(packet, { sessionId = null, level = 'ask', now = 
   } else {
     return null;
   }
-  if (!normalized) return null;
+  // A saved route is a persistent preference, handled by the bridge independently of turn controls.
+  if (!normalized || normalized.kind === CONTROL_KINDS.ROUTE_CHANGE) return null;
   const card = {
     key: `${sessionId || ''}:${source}:${runId || ''}:${normalized.requestId}`,
     source, sessionId, requestId: normalized.requestId, runId, kind: normalized.kind, provider: normalized.provider,
@@ -294,7 +296,7 @@ export function renderCard(card, { formatPlan = (text) => text } = {}) {
     // The option a plain yes approves is the one the router marked: that yes also lets the Assistant control the Mac for this task.
     const mac = routeControlsMac(card);
     const lines = mac
-      ? [what ? `For "${what}", want me to do it on your Mac, here with ${choiceName(first)}? ${ROUTE_MAC_SENTENCE} (yes / no)` : `Want me to do this on your Mac, here with ${choiceName(first)}? ${ROUTE_MAC_SENTENCE} (yes / no)`]
+      ? [what ? `For "${what}", want me to do it on your ${machineWord()}, here with ${choiceName(first)}? ${ROUTE_MAC_SENTENCE} (yes / no)` : `Want me to do this on your ${machineWord()}, here with ${choiceName(first)}? ${ROUTE_MAC_SENTENCE} (yes / no)`]
       : [what ? `For "${what}", want me to ${routePhrase(first)}? (yes / no)` : `Want me to ${routePhrase(first, { it: 'this' })}? (yes / no)`];
     if (card.desktopOnly) {
       lines[0] = lines[0].replace(' (yes / no)', '');
@@ -303,7 +305,7 @@ export function renderCard(card, { formatPlan = (text) => text } = {}) {
     }
     // The other choices, the ones done here first, then the workers: "do it here with …, hand it to … or hand it to …".
     const rest = [...others.filter(runsHere), ...others.filter((choice) => !runsHere(choice))].slice(0, 4);
-    if (rest.length) lines.push(`I could also ${joinOr(rest.map((choice) => routePhrase(choice)))}: just name it.${mac ? ' Then I ask about the Mac separately.' : ''}`);
+    if (rest.length) lines.push(`I could also ${joinOr(rest.map((choice) => routePhrase(choice)))}: just name it.${mac ? ` Then I ask about the ${machineWord()} separately.` : ''}`);
     return `${lines.join('\n')}${tagHint(card)}`;
   }
   if (card.kind === CONTROL_KINDS.CLARIFY) {
@@ -334,8 +336,8 @@ export function renderCard(card, { formatPlan = (text) => text } = {}) {
     return lines.join('\n');
   }
   if (card.kind === CONTROL_KINDS.COMPUTER) {
-    if (card.desktopOnly) return `I'd need to control your Mac for this, and I can't take a yes for that from the phone (${card.desktopOnly}): answer in SynaBun on your computer, or say no and I'll skip it.`;
-    return `${COMPUTER_ASK_TEXT}${tagHint(card)}`;
+    if (card.desktopOnly) return `I'd need to control your ${machineWord()} for this, and I can't take a yes for that from the phone (${card.desktopOnly}): answer in SynaBun on your computer, or say no and I'll skip it.`;
+    return `${sayMachine(COMPUTER_ASK_TEXT)}${tagHint(card)}`;
   }
   // The worker's provider by its name ("Codex", "Antigravity"), not its id; Claude Code's is the default and goes unsaid.
   const worker = card.source === 'dispatch' ? `One of the agents${card.provider && card.provider !== 'claude-code' ? ` (${providerLabel(card.provider)})` : ''}` : null;
@@ -499,7 +501,7 @@ export function answerCard(card, reply, { quoted = false } = {}) {
     if (!tag.ok) return needTag();
     if (card.desktopOnly || !choice) return { action: 'desktop', message: 'I can\'t take that choice from the phone: pick it in SynaBun on your computer, or say no and I\'ll drop it.' };
     const onMac = routeControlsMac(card) && choice.id === card.routeChoices[0].id;
-    return respond(card, buildRouteResponse(card.route, { optionId: choice.id, remember: false }), onMac ? `doing it on your Mac, here with ${choiceName(choice)}. Esc on the Mac stops me` : runsHere(choice) ? `doing it here with ${choiceName(choice)}` : `handing it to ${choiceName(choice)}`);
+    return respond(card, buildRouteResponse(card.route, { optionId: choice.id, remember: false }), onMac ? `doing it on your ${machineWord()}, here with ${choiceName(choice)}. Esc on the ${machineWord()} stops me` : runsHere(choice) ? `doing it here with ${choiceName(choice)}` : `handing it to ${choiceName(choice)}`);
   }
   if (stop || parsed.type === 'no' || (numbers.length === 1 && numbers[0] === 2)) return deny(card, parsed.rest);
   const yes = parsed.type === 'yes' || (numbers.length === 1 && numbers[0] === 1 && !parsed.rest);

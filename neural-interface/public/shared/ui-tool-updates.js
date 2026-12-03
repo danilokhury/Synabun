@@ -202,9 +202,9 @@ export async function initToolUpdates() {
   } catch { /* silent */ }
 }
 
-export async function forceCheckToolUpdates() {
+export async function forceCheckToolUpdates({ hourly = false } = {}) {
   try {
-    const res = await fetch('/api/system/tool-versions?force=1');
+    const res = await fetch(`/api/system/tool-versions?force=1${hourly ? '&passive=1' : ''}`);
     if (!res.ok) return null;
     const data = await res.json();
     applyBadges(data);

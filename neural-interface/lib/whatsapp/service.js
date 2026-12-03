@@ -35,6 +35,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, rmSync, 
 import path from 'node:path';
 import { createWhatsAppApi } from './api.js';
 import { brainChoiceView, checkBrainChoice, cleanBrainChoice } from './brain.js';
+import { parseRouteChangeReply } from './route-change.js';
 import { createWhatsAppBridge, outboxPlan } from './bridge.js';
 import { parseCommand } from './commands.js';
 import { createWhatsAppConfigStore, currentLevel, MODES, SERVICE_DEFAULTS, TRANSCRIPTION_FIELDS, USER_DEFAULTS, USER_FIELDS } from './config.js';
@@ -138,6 +139,7 @@ export function createWhatsAppService({
   extraBackupRoots = [],
   policy = undefined,
   getDefaultBrain = null,
+  getLocale,
   getCatalog = null,
   checkTranscription = resolveTranscriptionTools,
   rng = undefined,
@@ -460,7 +462,7 @@ export function createWhatsAppService({
     if (state.bridge || disabled || state.stopping) return state.bridge;
     try {
       state.bridge = bridgeFactory({
-        getRuntime, getDispatcher, transport, config: bridgeConfig,
+        getRuntime, getDispatcher, getLocale, transport, config: bridgeConfig,
         authority: typeof phoneAuthority?.issue === 'function' ? phoneAuthority.issue() : null,
         format: { toWhatsApp, chunk }, inbound: { composePrompt, createCoalescer },
         // No policy of our own: the bridge uses the process-wide registry (defaultRemotePolicyRegistry).
@@ -698,11 +700,11 @@ export function createWhatsAppService({
   });
   function onLoggedOut(reason) {
     const cfg = config.read();
-    config.write({ owner: null, setup: { ...(cfg.setup || {}), linkedAt: null, lastEnd: { state: 'logged_out', reason, at: now() } } });
+    dropBridge().catch(() => {});
+    config.write({ owner: null, sessionId: null, previousSessionIds: [], bridgeState: null, setup: { ...(cfg.setup || {}), linkedAt: null, lastEnd: { state: 'logged_out', reason, at: now() } } });
     record('security', LOGGED_OUT_ACTIVITY[reason] || LOGGED_OUT_ACTIVITY.removed);
     clearWarning();
     endEscalation('logged out');
-    dropBridge().catch(() => {});
     // The host wiped the credentials; nothing is left for it to do.
     T.setTimeout(() => { if (!isLinked()) Promise.resolve(manager?.stop?.()).catch(() => {}); }, 1000)?.unref?.();
   }
@@ -724,10 +726,16 @@ export function createWhatsAppService({
     link.stream.write({ type: 'pairing_code', code: formatPairingCode(code), expiresAt });
     notify();
   }
+  // A fresh pairing or owner claim can follow a host reset while the service was offline.
+  // Its new owner starts a new conversation even if our saved config still names the old one.
+  function writeFreshBinding(cfg, patch) {
+    if (cfg.sessionId || cfg.previousSessionIds?.length || cfg.bridgeState) dropBridge().catch(() => {});
+    config.write({ ...patch, sessionId: null, previousSessionIds: [], bridgeState: null });
+  }
   function onLinked({ mode, me } = {}) {
     const cfg = config.read();
     const linkedMode = MODES.includes(mode) ? mode : cfg.mode;
-    config.write({ mode: linkedMode, enabled: true, owner: null, paused: false, pausedBy: null, setup: { ...(cfg.setup || {}), mode: linkedMode, linkedAt: now(), lastEnd: null } });
+    writeFreshBinding(cfg, { mode: linkedMode, enabled: true, owner: null, paused: false, pausedBy: null, setup: { ...(cfg.setup || {}), mode: linkedMode, linkedAt: now(), lastEnd: null } });
     state.linkOutcome = null;
     record('state', `Linked a WhatsApp account${me?.masked ? ` (${me.masked})` : ''} in ${linkedMode === 'self' ? '"Message yourself"' : 'second-number'} mode`);
     finishLink('linked', { type: 'linked', mode: linkedMode });
@@ -737,7 +745,7 @@ export function createWhatsAppService({
   }
   function onOwnerBound({ masked, via } = {}) {
     const cfg = config.read();
-    config.write({ owner: { masked: String(masked || '••••').slice(0, 32), boundAt: now(), via: via === 'claim' ? 'claim' : 'self_confirm' }, enabled: true, setup: { ...(cfg.setup || {}), linkedAt: cfg.setup?.linkedAt || now() } });
+    writeFreshBinding(cfg, { owner: { masked: String(masked || '••••').slice(0, 32), boundAt: now(), via: via === 'claim' ? 'claim' : 'self_confirm' }, enabled: true, setup: { ...(cfg.setup || {}), linkedAt: cfg.setup?.linkedAt || now() } });
     record('security', via === 'claim' ? `Owner confirmed with the claim code (${masked})` : `You confirmed the linked account (${masked})`);
     endClaim({ type: 'bound', masked });
     ensureBridge();
@@ -791,7 +799,7 @@ export function createWhatsAppService({
       // A bare "sb" caption on a voice note that was not transcribed still gets the note that says why.
       return rest.trim() || hasImages || message.unsupported?.type === 'audio' ? { ...message, text: rest } : null;
     }
-    if (!message.forwarded && ALLOW_RE.test(text)) return message;
+    if (!message.forwarded && (ALLOW_RE.test(text) || parseRouteChangeReply(text)?.id)) return message;
     const command = parseCommand(message);
     if (command && (command.kind === 'command' || command.kind === 'refused')) return message;
     if (message.quoted?.fromBot === true) return message;
@@ -1067,9 +1075,10 @@ export function createWhatsAppService({
     requireManager();
     const result = await manager.ownerReset();
     if (!result?.ok) throw whatsappError(409, result?.code || 'RESET_FAILED', result?.message ? redactWa(result.message) : 'Could not reset the owner.');
-    // The second account stays linked: keep that on record while the owner is unbound.
+    // End this owner's session binding before a new claimant can receive its pending cards.
+    await dropBridge();
     const cfg = config.read();
-    config.write({ owner: null, setup: { ...(cfg.setup || {}), linkedAt: cfg.setup?.linkedAt || cfg.owner?.boundAt || now() } });
+    config.write({ sessionId: null, previousSessionIds: [], bridgeState: null, owner: null, setup: { ...(cfg.setup || {}), linkedAt: cfg.setup?.linkedAt || cfg.owner?.boundAt || now() } });
     endEscalation('owner reset');
     record('security', 'Owner reset; confirm the owner again');
     notify();

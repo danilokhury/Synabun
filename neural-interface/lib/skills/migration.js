@@ -170,12 +170,12 @@ export function createBridgeMigration({ dataDir, roots, ownership, deployer, bun
       // By itself only on exact bytes (the ledger's, today's generation, or an earlier version's). A signature-only
       // bridge (edited since, or bytes no list knows) and any other file of a shipped skill wait for the owner's word.
       if (b.proof === 'none' || b.proof === 'generated-signature') {
-        const shipped = b.kind === 'file' && b.digest ? bundledRevision(b.name) : null;
+        const shipped = b.kind === 'file' && b.digest ? await bundledRevision(b.name) : null;
         if (shipped) step.offer = { digest: b.digest, revisionId: shipped.revisionId, signature: b.proof === 'generated-signature' };
         if (shipped && confirm && typeof confirm === 'object' && confirm[b.bridgeId] === b.digest) step.proof = 'owner-confirmed';
         else { step.action = 'leave'; if (b.proof === 'generated-signature' && !step.why) step.why = 'It has SynaBun\'s bridge wording but not the bytes SynaBun writes today (edited, or an older version): moved only when you confirm it.'; steps.push(step); continue; }
       }
-      const revision = bundledRevision(b.name);
+      const revision = await bundledRevision(b.name);
       if (!revision) { step.action = 'leave'; step.why = `SynaBun no longer ships a "${b.name}" skill to install in its place: left as it is.`; steps.push(step); continue; }
       const target = { runtime: b.runtime, scope: 'user', accountId: b.runtime === 'codex' ? b.accountId : 'default' };
       try {

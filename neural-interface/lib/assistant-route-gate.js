@@ -30,6 +30,9 @@ export const ROUTE_GATE_EXEMPT = Object.freeze([
   'recall', 'remember', 'reflect', 'memories', 'forget', 'restore', 'category', 'sync',
   // Orchestration (agent_dispatch is gated by the router and the clarifier itself)
   'agent_route', 'agent_clarify', 'agent_catalog', 'agent_list', 'agent_status', 'agent_read', 'agent_send', 'agent_wait', 'agent_stop', 'agent_focus', 'agent_usage', 'agent_dispatch', 'agent_team',
+  // The Models list, a switch the user asked for, and a saved-route change proposal (the server owns each rule):
+  // a proposal is made exactly when a route could not run, so it cannot wait behind a route.
+  'agent_models',
   // Asking the user (OpenCode's own tool is `question`)
   'AskUserQuestion', 'choice', 'question',
   // Tool groups, the images the user attached, the desktop lease

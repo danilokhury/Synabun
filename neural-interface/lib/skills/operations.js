@@ -8,7 +8,7 @@ import { isSkillId } from './library.js';
 
 export const OPERATIONS_DEFAULTS = Object.freeze({ telemetryEnabled: true, retentionDays: 30, healthEnabled: false, cadenceHours: 24, sources: [], scanners: [], protectedSkillIds: [] });
 
-export function attachSkillOperations(service, { dataDir, notify, request, adapters, now = Date.now }) {
+export function attachSkillOperations(service, { dataDir, notify, transport, plugins, codex, artTransport, antigravity, antigravityTransport, antigravityTask, cacheDir, adapters, now = Date.now }) {
   const store = localRecord(dataDir, 'operations', OPERATIONS_DEFAULTS, 65536);
   const settings = () => ({ ...OPERATIONS_DEFAULTS, ...store.read() });
   function configure(patch) {
@@ -31,7 +31,7 @@ export function attachSkillOperations(service, { dataDir, notify, request, adapt
   }
   service.telemetry = createSkillTelemetry({ dataDir, deployer: service.deployer, settings, now });
   service.health = createSkillHealth({ dataDir, service, settings, notify, now });
-  service.discover = createSkillDiscover({ dataDir, service, settings, ...(request ? { request } : {}), liveRoots: () => service.roots().map((r) => r.path), now });
+  service.discover = createSkillDiscover({ dataDir, service, settings, ...(transport ? { transport } : {}), ...(plugins ? { plugins } : {}), ...(codex ? { codex } : {}), ...(artTransport ? { artTransport } : {}), ...(antigravity ? { antigravity } : {}), ...(antigravityTransport ? { antigravityTransport } : {}), ...(antigravityTask ? { antigravityTask } : {}), ...(cacheDir ? { cacheDir } : {}), liveRoots: () => service.roots().map((r) => r.path), now });
   service.packages = createSkillPackages({ service });
   service.scanners = createExternalScanners({ settings, adapters, dataDir });
   service.library.setExternalEvidence((digest) => service.scanners.evidence(digest));

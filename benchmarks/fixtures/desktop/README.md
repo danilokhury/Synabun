@@ -8,6 +8,8 @@ A full run is 302 requests, roughly 0.3 M input tokens, about two cents. Run it 
 
 **Editing a fixture re-locks press by intent.** The four `.json` files are hashed (canonical JSON) into the benchmark basis as `fx:<hash>`; a recorded pass stops vouching for the configuration the moment a case is added, removed or relabelled. The basis also carries the wording (`dj1`), the shared browser lexicon (`rk1`) and the desktop rules (`dk1`), so an edit to any of them locks it too. This README and `generate.mjs` are not hashed.
 
+The macOS wording is pinned at `dj1:39d496d48fcf`. Windows intent snapshots use `dj1-win:bb33b5718543`, currently unbenchmarked. The corpus describes macOS apps. Its recorded macOS results apply only to that basis.
+
 ## Regenerating
 
 The cases are written as screens in `generate.mjs` (one scene per app and language, many intents per scene) and emitted by it:

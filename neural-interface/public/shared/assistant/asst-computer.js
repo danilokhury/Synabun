@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════
-// SynaBun Assistant — computer use (macOS desktop control) UI
+// SynaBun Assistant — computer use (desktop control on macOS and Windows) UI
 // ═══════════════════════════════════════════
 // Pure helpers (node:test covers them): tool-name detection, action verbs,
 // result-line parsing, click-marker placement and the setup state machine.
@@ -58,7 +58,7 @@ const COMPUTER_REMOTE_TIPS = Object.freeze({
   read_only: ['assistant.computer.remote.readOnly', 'Off at the Read-only level (Settings → Messages → WhatsApp → Safety)'],
   brain: ['assistant.computer.remote.brain', 'Off: this WhatsApp conversation does not run on Claude'],
   setup: ['assistant.computer.remote.setup', 'Off: computer use is not set up on this Mac yet'],
-  unsupported: ['assistant.computer.remote.unsupported', 'Computer use needs macOS'],
+  unsupported: ['assistant.computer.remote.unsupported', 'Computer use needs macOS or Windows'],
   autonomous: ['assistant.computer.remote.autonomous', 'On while Autonomous is active'],
   ask: ['assistant.computer.remote.ask', 'Asks on your phone once per task'],
   autonomous_expired: ['assistant.computer.remote.autonomousExpired', 'Autonomous ended: asks on your phone once per task'],
@@ -231,10 +231,22 @@ export function markerPercent(coordinate, size) {
   return { x: clamp((p[0] / s.width) * 100), y: clamp((p[1] / s.height) * 100) };
 }
 
+// needs_permissions / needs_relaunch are macOS states (its two grants); helper_blocked /
+// not_interactive are Windows states (lib/desktop/platform.js says which platform reaches which).
 export const COMPUTER_SETUP_STATES = Object.freeze([
   'loading', 'unsupported', 'disabled', 'not_started', 'needs_toolchain', 'compiling',
-  'compile_failed', 'starting', 'needs_permissions', 'needs_relaunch', 'ready',
+  'compile_failed', 'starting', 'needs_permissions', 'needs_relaunch', 'helper_blocked', 'not_interactive', 'ready',
 ]);
+
+/**
+ * A sentence written for a Mac ("Let the assistant use your Mac") as it reads on the
+ * machine SynaBun runs on: on Windows the word is "PC" (the same word in pt-BR).
+ * `platform` is the status's ('darwin' | 'win32'); anything else leaves the text alone.
+ */
+export function forMachine(text, platform) {
+  if (platform !== 'win32' || typeof text !== 'string') return text;
+  return text.replace(/\bMac\b(?!\s?OS)/g, 'PC');
+}
 const KNOWN_SETUP = new Set(COMPUTER_SETUP_STATES);
 
 /** Reduce a DesktopStatus into what the setup tray renders. */
@@ -242,7 +254,7 @@ export function computerSetupState(status) {
   const base = {
     state: 'loading', ready: false, supported: true, needsSetup: true, busy: true,
     screen: { granted: false, deepLink: null }, accessibility: { granted: false, deepLink: null },
-    appName: '', logTail: '', error: '', platform: '',
+    appName: '', logTail: '', error: '', platform: '', message: '', windows: false,
   };
   if (!status || typeof status !== 'object') return base;
   const setup = status.setup && typeof status.setup === 'object' ? status.setup : {};
@@ -250,9 +262,13 @@ export function computerSetupState(status) {
   const screen = { granted: perms.screenRecording?.granted === true, deepLink: perms.screenRecording?.deepLink || null };
   const accessibility = { granted: perms.accessibility?.granted === true, deepLink: perms.accessibility?.deepLink || null };
   let state = str(setup.state) || 'not_started';
-  if (status.supported === false || state === 'unsupported_platform' || state === 'unsupported') state = 'unsupported';
-  else if (state === 'ready' && (perms.screenRecording?.granted === false || perms.accessibility?.granted === false)) state = 'needs_permissions';
-  else if (perms.needsRelaunch === true && state !== 'ready' && state !== 'disabled') state = 'needs_relaunch';
+  // Windows has no grants to give: its status never turns into the two macOS permission states.
+  const windows = str(status.platform) === 'win32';
+  const grants = !windows && perms.kind !== 'session';
+  if (status.supported === false || state === 'unsupported_platform' || state === 'unsupported' || state === 'unsupported_os') state = 'unsupported';
+  else if (grants && state === 'ready' && (perms.screenRecording?.granted === false || perms.accessibility?.granted === false)) state = 'needs_permissions';
+  else if (grants && perms.needsRelaunch === true && state !== 'ready' && state !== 'disabled') state = 'needs_relaunch';
+  else if (!grants && (state === 'needs_permissions' || state === 'needs_relaunch')) state = 'not_interactive';
   if (!KNOWN_SETUP.has(state)) state = 'not_started';
   return {
     ...base,
@@ -267,6 +283,9 @@ export function computerSetupState(status) {
     logTail: str(setup.build?.logTail),
     error: str(setup.helper?.lastError),
     platform: str(status.platform),
+    // What the server says is wrong, in its own words (the Windows states carry the reason there).
+    message: str(setup.message),
+    windows,
   };
 }
 
@@ -389,7 +408,8 @@ export function createComputerToggle(hostEl, hooks = {}) {
   btn.hidden = true;
   hostEl.appendChild(btn);
   // `remote`: a WhatsApp conversation's computer use (normalizeComputerRemote), null for a desktop one.
-  const state = { visible: false, enabled: false, supported: true, setupState: 'loading', active: false, remote: null };
+  // `platform`: the status's ('darwin' | 'win32'); it only changes what the machine is called in a tip.
+  const state = { visible: false, enabled: false, supported: true, setupState: 'loading', active: false, remote: null, platform: '' };
 
   function render() {
     btn.hidden = !state.visible;
@@ -402,8 +422,9 @@ export function createComputerToggle(hostEl, hooks = {}) {
       btn.setAttribute('aria-readonly', 'true');
       btn.dataset.state = state.active ? 'active' : remote.on ? 'ready' : 'off';
       btn.dataset.remote = remote.state;
-      btn.setAttribute('data-tooltip', remote.tip);
-      btn.setAttribute('aria-label', `${t('assistant.computer.toggle', 'Computer')} — ${remote.tip}`);
+      const remoteTip = forMachine(remote.tip, state.platform);
+      btn.setAttribute('data-tooltip', remoteTip);
+      btn.setAttribute('aria-label', `${t('assistant.computer.toggle', 'Computer')} — ${remoteTip}`);
       return;
     }
     btn.removeAttribute('aria-readonly');
@@ -415,9 +436,9 @@ export function createComputerToggle(hostEl, hooks = {}) {
           : state.setupState === 'ready' ? 'ready' : 'setup';
     btn.dataset.state = view;
     const tip = {
-      unsupported: t('assistant.computer.tipUnsupported', 'Computer use needs macOS'),
+      unsupported: t('assistant.computer.tipUnsupported', 'Computer use needs macOS or Windows'),
       active: t('assistant.computer.tipActive', 'Controlling your computer — Esc stops'),
-      off: t('assistant.computer.tipOff', 'Let the assistant use your Mac'),
+      off: forMachine(t('assistant.computer.tipOff', 'Let the assistant use your Mac'), state.platform),
       ready: t('assistant.computer.tipReady', 'Computer use is on'),
       setup: t('assistant.computer.tipSetup', 'Computer use is on — finish setup'),
     }[view];
@@ -644,15 +665,25 @@ export function createComputerPanel(hostEl, hooks = {}) {
         title.textContent = t('assistant.computer.checking', 'Checking computer use…');
         break;
       case 'unsupported':
-        title.textContent = t('assistant.computer.unsupported', 'Computer use needs macOS');
-        note(t('assistant.computer.unsupportedBody', 'SynaBun controls the desktop through a small native helper that only runs on a Mac.'));
+        title.textContent = t('assistant.computer.unsupported', 'Computer use needs macOS or Windows');
+        note(t('assistant.computer.unsupportedBody', 'SynaBun controls the desktop through a small native helper that runs on macOS 14 or newer and on Windows 10 (version 1809) or newer.'));
         break;
       case 'not_started':
         title.textContent = t('assistant.computer.setupStart', 'Set up computer use');
-        note(t('assistant.computer.setupStartBody', 'SynaBun builds a small helper that takes screenshots and moves the pointer. It needs Screen Recording and Accessibility access.'));
+        note(info.windows
+          ? t('assistant.computer.setupStartBodyWin', 'SynaBun builds a small helper with the C# compiler that is part of Windows. It takes screenshots and moves the pointer. Windows asks for no permission.')
+          : t('assistant.computer.setupStartBody', 'SynaBun builds a small helper that takes screenshots and moves the pointer. It needs Screen Recording and Accessibility access.'));
         button(t('assistant.computer.setupStartBtn', 'Set up'), 'primary', () => runStep('start'), 'start');
         break;
       case 'needs_toolchain':
+        if (info.windows) {
+          // Nothing to download: the compiler is a Windows feature that is switched off or missing.
+          title.textContent = t('assistant.computer.needsToolchainWin', 'Turn on .NET Framework 4.8');
+          note(t('assistant.computer.needsToolchainBodyWin', 'The helper is built with the C# compiler that is part of Windows (.NET Framework 4), and it was not found. Turn on ".NET Framework 4.8 Advanced Services" in Windows Features, then press Check again.'));
+          button(t('assistant.computer.openWindowsFeatures', 'Open Windows Features'), 'primary', () => runStep('install_toolchain'), 'install_toolchain');
+          button(t('assistant.computer.checkAgain', 'Check again'), 'secondary', () => runStep('recheck'), 'recheck');
+          break;
+        }
         title.textContent = t('assistant.computer.needsToolchain', 'Install the Xcode command line tools');
         note(t('assistant.computer.needsToolchainBody', 'The helper is compiled with swiftc. macOS will ask to install the command line tools.'));
         button(t('assistant.computer.install', 'Install'), 'primary', () => runStep('install_toolchain'), 'install_toolchain');
@@ -661,7 +692,9 @@ export function createComputerPanel(hostEl, hooks = {}) {
       case 'compiling':
         spinner();
         title.textContent = t('assistant.computer.compiling', 'Building the SynaBun helper…');
-        note(t('assistant.computer.compilingBody', 'This takes about a minute the first time.'));
+        note(info.windows
+          ? t('assistant.computer.compilingBodyWin', 'This takes a few seconds the first time.')
+          : t('assistant.computer.compilingBody', 'This takes about a minute the first time.'));
         break;
       case 'starting':
         spinner();
@@ -701,6 +734,18 @@ export function createComputerPanel(hostEl, hooks = {}) {
         button(t('assistant.computer.checkAgain', 'Check again'), 'secondary', () => runStep('recheck'), 'recheck');
         break;
       }
+      // Windows: the helper was built, or could have been, and Windows would not let it run.
+      case 'helper_blocked':
+        title.textContent = t('assistant.computer.helperBlocked', 'Windows blocked the helper');
+        note(t('assistant.computer.helperBlockedBody', "Smart App Control, an App Control or AppLocker policy, or the antivirus stopped SynaBun's helper. It is built on this PC and is not signed. Allow it there, then press Check again."));
+        button(t('assistant.computer.checkAgain', 'Check again'), 'primary', () => runStep('recheck'), 'recheck');
+        break;
+      // Windows: SynaBun runs where there is no desktop (a service, session 0, a remote shell).
+      case 'not_interactive':
+        title.textContent = t('assistant.computer.notInteractive', 'No desktop to control');
+        note(t('assistant.computer.notInteractiveBody', 'SynaBun is running without a desktop it can see (a Windows service, session 0 or a remote shell). Start SynaBun from the signed-in desktop, then press Check again.'));
+        button(t('assistant.computer.checkAgain', 'Check again'), 'primary', () => runStep('recheck'), 'recheck');
+        break;
       case 'needs_relaunch':
         title.textContent = t('assistant.computer.needsRelaunch', 'Restart needed');
         note(t('assistant.computer.needsRelaunchBody', 'Quit and reopen {app}, then restart SynaBun.', { app: info.appName || t('assistant.computer.theApp', 'the app that runs SynaBun') }));

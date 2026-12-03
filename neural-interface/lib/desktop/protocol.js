@@ -1,7 +1,26 @@
 // Desktop helper protocol — shared by the manager (manager.js), the fake helper
 // (fake-helper.js) and the desktop service. The native side is
-// helper/SynabunDesktop.swift; keep both in step and bump PROTOCOL_VERSION on
-// any incompatible change (the manager refuses a helper speaking another one).
+// helper/SynabunDesktop.swift on macOS and helper/win/SynabunDesktop.cs on
+// Windows; keep all three in step and bump PROTOCOL_VERSION on any incompatible
+// change (the manager refuses a helper speaking another one).
+//
+// One protocol, two platforms. What a field means on Windows:
+//   points        physical pixels of the virtual screen (the helper is
+//                 per-monitor DPI aware): origin at the top-left of the primary
+//                 display, y down, other displays may have negative origins —
+//                 the shape of Quartz global display points. A display's
+//                 `scale` is 1 there (its unit is already the pixel) and
+//                 `dpiScale` carries the Windows scale factor (1.25, 1.5 …).
+//   bundleId      the executable's file name, lower-cased ("notepad.exe")
+//   role/subrole  the macOS accessibility names (AXButton, AXTextField …),
+//                 mapped from UI Automation control types, so every rule above
+//                 the helper reads one vocabulary; `native` is the UIA type
+//   permissions   screenRecording / accessibility say "there is an interactive
+//                 desktop"; plus interactive, elevated, integrity
+//   session_state plus secureDesktop (UAC or Ctrl+Alt+Del has the screen) and
+//                 remote (a Remote Desktop session); `secureInput` is false
+//   probe         plus `elevated` (see matchGuard)
+//   ready.features axVerify:false — `verify` on ax_action is not implemented
 //
 // JSON lines over the helper's stdio (UTF-8, one object per line):
 //   request  {"id":17,"cmd":"click","args":{...}}
@@ -378,8 +397,24 @@ export function matchGuard(probe, guard, context = '') {
       };
     }
   }
+  // Windows only (a macOS probe never carries `elevated`): the target belongs to
+  // a process at a higher integrity level than the helper. Windows drops
+  // synthetic input and UI Automation calls aimed at such a window without an
+  // error (UIPI), so the helper refuses before it acts and says why. Checked
+  // after the rules above, so a blocked app keeps its own, more specific answer.
+  if (p.elevated === true) {
+    return {
+      code: ERROR_CODES.PROTECTED_WINDOW,
+      message: `${p.windowTitle ? `the window "${p.windowTitle}"` : (p.app || 'this app')} is protected (${ELEVATED_RULE_REASON})`,
+      details: { probe: p, rule: { index: -1, id: ELEVATED_RULE_ID, reason: ELEVATED_RULE_REASON, matched: 'integrity' }, context },
+    };
+  }
   return null;
 }
+
+/** The built-in rule of an elevated (administrator) window on Windows; it is not in any configured list. */
+export const ELEVATED_RULE_ID = 'elevated-window';
+export const ELEVATED_RULE_REASON = 'it runs as administrator, and Windows does not let a program that is not elevated control it';
 
 // ── ax_action verify (protocol 2) ──────────────────────────────────────────
 

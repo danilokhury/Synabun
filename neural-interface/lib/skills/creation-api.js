@@ -182,7 +182,7 @@ export function registerSkillCreationRoutes(app, { creations, service, isGuestRe
     next();
   }, safe(async (req, res) => {
     const file = typeof req.query?.file === 'string' && req.query.file ? req.query.file : 'SKILL.md';
-    const revision = service.bundledRevision(SKILL_FORGE);
+    const revision = await service.bundledRevision(SKILL_FORGE);
     if (!revision) return res.status(404).json({ ok: false, error: 'This SynaBun ships no skill-forge.', code: 'guide_missing' });
     const entry = revision.manifest.files.find((f) => f.path === file);
     if (!entry) return res.status(404).json({ ok: false, error: `skill-forge has no file "${String(file).slice(0, 200)}".`, code: 'file_not_found', files: revision.manifest.files.map((f) => f.path) });

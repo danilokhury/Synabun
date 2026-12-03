@@ -12,12 +12,12 @@ import { fromEditing, toEditing } from '../../public/shared/skills/ss-doc.js';
 export const PACKAGE_FORMATS = ['bundle', 'skill', 'portable', 'claude-upload', 'claude-plugin', 'claude-api', 'github'];
 const bad = (code, message, status = 422, extra = {}) => { throw Object.assign(new Error(message), { code, status, ...extra }); };
 export function createSkillPackages({ service }) {
-  function prepare(revisionId, { format = 'bundle', profile = null, excludeEvals = false } = {}) {
+  async function prepare(revisionId, { format = 'bundle', profile = null, excludeEvals = false } = {}) {
     if (!PACKAGE_FORMATS.includes(format)) bad('invalid_format', `format is ${PACKAGE_FORMATS.join(', ')}.`, 400);
     if (profile && !service.profileIds().includes(profile)) bad('invalid_profile', 'Unknown export profile.', 400);
-    const source = service.library.readRevisionFiles(revisionId);
+    const source = await service.library.readRevisionFiles(revisionId);
     const skill = service.library.getSkill(source.revision.skillId);
-    const sourceScan = service.scanFolder(source, { name: effectiveInstallName(skill, source.files), digest: source.revision.contentDigest, skill });
+    const sourceScan = source.revision.scan;
     if (sourceScan.status === 'incomplete' || sourceScan.coverage?.complete === false) bad('scan_incomplete', 'The source scan is incomplete.');
     if (sourceScan.gate === 'blocked') bad('scan_blocked', 'The source scan blocks export.');
     let folder = { files: source.files, dirs: source.dirs };
@@ -47,7 +47,7 @@ export function createSkillPackages({ service }) {
     const studioErrors = lint.studio.diagnostics.filter((d) => d.severity === 'error' && (targetProfile || d.ruleId !== 'name-length'));
     const diagnostics = [...studioErrors, ...(profileLint?.diagnostics || []).filter((d) => d.severity === 'error'), ...lint.resources.diagnostics.filter((d) => d.severity === 'error')];
     const digest = folderDigest(folder);
-    const scan = service.scanFolder(folder, { name, digest, skill });
+    const scan = await service.scanFolder(folder, { name, digest, skill });
     if (diagnostics.length) bad('export_blocked', 'Fix the package validation errors before exporting.', 422, { reason: 'lint', diagnostics });
     if (scan.gate === 'blocked' || scan.coverage?.complete === false) bad(scan.status === 'incomplete' ? 'scan_incomplete' : 'scan_blocked', 'Fix the blocked scan before exporting.');
     const license = readHeadOf(folder.files).parsed.data?.license || null;
@@ -64,9 +64,9 @@ export function createSkillPackages({ service }) {
       requiresAcknowledgement: losses.length > 0 || sourceScan.gate === 'review' || scan.gate === 'review' || ['github', 'claude-plugin'].includes(format) && !license,
       note: format === 'claude-api' ? 'Offline full snapshot only. Uploading would create a shared remote resource; no API call is made.' : format === 'github' ? 'Reproducible distribution archive only; no push or release is made.' : null } };
   }
-  function preview(revisionId, options) { return prepare(revisionId, options).manifest; }
-  function download(revisionId, options = {}) {
-    const { folder, manifest } = prepare(revisionId, options);
+  async function preview(revisionId, options) { return (await prepare(revisionId, options)).manifest; }
+  async function download(revisionId, options = {}) {
+    const { folder, manifest } = await prepare(revisionId, options);
     if (manifest.requiresAcknowledgement && options.acknowledgedDigest !== manifest.artifactDigest) bad('export_review_required', 'Review the losses, license and findings, then acknowledge this exact export digest.', 409);
     const { name, format } = manifest;
     let bytes, filename, contentType;

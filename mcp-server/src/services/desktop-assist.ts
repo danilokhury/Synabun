@@ -42,6 +42,8 @@ export interface IntentPayload {
   helperTruncated: boolean;
   counts: Partial<DesktopCandidateCounts>;
   pressContext: string | null;
+  /** Why no press can follow, when the platform is the reason (Windows): said verbatim. */
+  pressNote: string | null;
 }
 
 export interface IntentArgs {
@@ -104,6 +106,7 @@ export function intentPayloadOf(res: DesktopResponse): IntentPayload | null {
     helperTruncated: o.helperTruncated === true,
     counts: (o.counts && typeof o.counts === 'object' ? o.counts : {}) as Partial<DesktopCandidateCounts>,
     pressContext: typeof o.pressContext === 'string' && o.pressContext ? o.pressContext : null,
+    pressNote: typeof o.pressNote === 'string' && o.pressNote ? oneLine(o.pressNote, 400) : null,
   };
 }
 
@@ -257,6 +260,8 @@ export async function pressByIntent(args: IntentArgs, options: { signal?: AbortS
     return end('INTENT_PRESS_OFF', `Press by intent is off${why}; nothing was pressed. If a listed control is the one you mean, press its ref yourself.`);
   }
   if (signal?.aborted) return end('CANCELLED', 'The call was cancelled; nothing was pressed.');
+  // The platform has no press by intent (Windows): that is the answer, whatever Jev said.
+  if (payload.pressNote && !payload.pressContext) return end('INTENT_PRESS_OFF', payload.pressNote);
   if (!judged.verdict || !eligibility) return end('JEV_UNAVAILABLE', 'Jev gave no usable answer (off, rate limited, timed out or unreadable); nothing was pressed and it is not retried. Press a listed ref yourself if one fits.');
   if (!eligibility.eligible) {
     if (eligibility.candidateId) countDesktopAssist('blockedBySafety');

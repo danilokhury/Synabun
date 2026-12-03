@@ -1,3 +1,33 @@
+# SynaBun v.2.4.10
+
+Discover in Skills Studio is now a store where you can browse and install skills and plugins from Claude, Codex, OpenAI and Antigravity catalogs. The Assistant can now suggest a new saved route for you to approve, in the panel or on WhatsApp, and computer use comes to Windows. This release also fixes models that switched themselves off and makes the skill and plugin scan harder to fool.
+
+## ✨ New
+
+- **Discover is a store.** Skills Studio → Discover now opens on a storefront: a featured skill and plugin, shelves by category and source, and "Browse all" with search, filters, sorting, and grid or list views. Every item shows its name, publisher, description, picture and whether it is already installed. Get opens one install sheet with the scan result, the license and where the item will go, and nothing is installed until you confirm. The official catalogs can be switched on in one step under Sources, and a catalog older than a day refreshes by itself when you open Discover.
+- **Codex plugins in Discover.** Discover now lists the plugins Codex offers, with their logos, screenshots, categories and developers. With a signed-in Codex that is the whole catalog of more than fourteen thousand plugins, loaded without slowing SynaBun down.
+- **Antigravity plugins in Discover.** The Antigravity plugin marketplaces are now a Discover source. Each plugin is pinned to an exact version and scanned before it can be installed, and you can disable, enable or uninstall it from the store.
+- **Install a skill into several assistants at once.** A skill from Discover can go to Claude Code, Codex, OpenCode and Antigravity in one step, each into its own skills folder. The receipt shows where it was installed.
+- **The Assistant can suggest a new saved route.** When the model or account behind a saved route runs out of usage, the Assistant no longer just tells you to change it in Model routes. It suggests another model that can do the job and shows you a card with the current route, the suggested one, the reason and how much usage is left. Nothing changes until you press Approve. An approved route stays saved until you change it.
+- **Switch models by asking.** Ask the Assistant to switch named models on or off and it does it. Every switch is recorded and shown in the conversation. It only switches models when you ask.
+- **Approve route changes and switch models from WhatsApp.** Route suggestions also show up in your linked WhatsApp chat. Reply Approve or Not now (Brazilian Portuguese works too). Only the linked owner can answer, and whichever answer comes first, on the phone or in the panel, is the one that counts. You can also ask from WhatsApp to switch models.
+- **Computer use on Windows.** The Assistant can now operate desktop apps on Windows 10 (version 1809 or newer) and Windows 11, with the same tools and the same safety rules as on macOS. Password managers, sign-in and administrator prompts, Windows Security, terminals and browsers stay off-limits, and so does any window running as administrator. The small helper it needs is built on your PC the first time you use it, with nothing to download. This is the first Windows version, so please report anything that does not work.
+
+## 🛠 Fixed
+
+- **Models no longer switch themselves off.** Models you had left on in the Assistant's Models list or in Settings → OpenCode could turn up off again with no click. Four things caused it, and all four are fixed. A window with an old copy of the list could save it over newer changes. A save that failed went unnoticed until the next reload. A quick double-click could hit the next row after the list moved. And an agent could change the list. Now each click changes only the model you clicked. A save that fails tells you so, a click right after the list moves is ignored, and only you can switch models from the page. Every change is recorded.
+- **Switching a model off no longer switches off its aliases.** An alias such as `default` now has its own on/off switch. Before, switching a model off also switched off every alias that pointed to it, which looked like a model turning itself off.
+- **Route-change cards are safer.** A route you save while a card is being approved is no longer overwritten. Pressing Not now while a save is under way no longer gives a confusing result. Open cards survive a restart, and the automation browser can no longer approve a card or switch models.
+- **The skill and plugin scan is harder to fool.** Downloads hidden with quotes or backslashes, such as `c''url`, are now caught. So are private paths and start-up files written with quotes. Text hidden inside a picture or a font is checked the same way as any other text. The scan can no longer be made to run for minutes, it runs off SynaBun's main thread with a time limit, and very large reference packages are now read in full.
+- **Discover is easier to read.** Scan findings and fixes appear in your page's language, and a plugin's Disable, Enable and Uninstall look like buttons. Featured cards show the item's own icon without blowing it up, names keep their acronyms, and installs default to your main home folder.
+- **SynaBun says "PC" on Windows.** On Windows, SynaBun now says "PC" instead of "Mac" in routing, Settings, Skills Studio and WhatsApp, in English and Portuguese.
+
+## ⚙️ Changed
+
+- **Update checks every hour.** While the Neural Interface is open, it quietly checks every hour for SynaBun updates and refreshes the CLI version badges. If a tab has been in the background past an hourly check, it checks once when you return. The desktop app still handles its own updates.
+
+---
+
 # SynaBun v.2.4.9
 
 This release fixes OpenCode dropping to offline again and again on a computer that answers one of SynaBun's start-up checks slowly, as reported on a Windows PC. It also adds a guide to crash reports.
