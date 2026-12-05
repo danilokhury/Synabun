@@ -35,10 +35,7 @@ export { loadIfaceConfig, saveIfaceConfig, applyIfaceConfig, restoreInterfaceCon
 setCliInstallTranslator((key, params) => kit.tx(`cliInstall.${key}`, params));
 import { setGitBashTranslator } from './git-bash-view.js';
 import { gitBashRowHtml, wireGitBashRow } from './ui-git-bash.js';
-import { setOpencodeVerifyTranslator } from './opencode-verify-view.js';
-import { opencodeVerifyRowHtml, wireOpencodeVerifyRow } from './ui-opencode-verify.js';
 setGitBashTranslator((key, params) => kit.tx(`gitBash.${key}`, params));
-setOpencodeVerifyTranslator((key, params) => kit.tx(`opencodeVerify.${key}`, params));
 import { initI18n, isReady as i18nReady, SUPPORTED_LOCALES, LOCALE_NAMES, SYSTEM_LOCALE, getLocale, getLocaleChoice, setLocaleChoice, getSystemLocale, englishTranslator, loadEnglishTranslator } from './i18n.js';
 import { wireSettingsShell, wireSettingsSearch, collectSearchRows, revealSettingsTarget, followSettingsTarget, onSettingsTakeover, applyStoredSections, storeSectionState } from './settings/settings-shell.js';
 import { buildSettingsSearchIndex } from './settings/settings-search.js';
@@ -1034,7 +1031,6 @@ function buildTerminalTab(cliConfig) {
           ${kit.help('CLI002', { forId: 'cli-paths-detect' })}
           ${cliProfiles.map(pathRow).join('')}
           ${gitBashRowHtml()}
-          ${opencodeVerifyRowHtml()}
           <button type="button" class="stg-action-btn stg-save-btn" id="cli-paths-save" ${kit.inv('CLI006')} aria-describedby="cli-paths-save-help">
             ${kit.L('CLI006')}
           </button>
@@ -5301,7 +5297,6 @@ async function openSettingsModalNow(options = {}) {
     });
     // Windows: the Git Bash every Claude Code SynaBun starts gets (ui-git-bash.js; hidden on macOS and Linux).
     wireGitBashRow(overlay.querySelector('#cli-git-bash'));
-    wireOpencodeVerifyRow(overlay.querySelector('#cli-opencode-verify'));
     overlay.querySelector('#cli-path-diagnostics')?.addEventListener('click', async () => {
       try {
         const response = await fetch('/api/cli/path');

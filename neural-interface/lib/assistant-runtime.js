@@ -936,11 +936,12 @@ export function createAssistantRuntime({
   function sessionBusy(live) {
     return !!live && (live.running || (Number(live.turnPending) || 0) > 0 || !!activeWork(live) || !!live.brain?.isBusy?.());
   }
-  /**
-   * A Claude brain built for another level: without the remote hook (built
-   * before the session became remote), or with bypass allowed at a level that
-   * no longer allows it (or the reverse).
-   */
+  // A local Codex app-server snapshots its MCP environment at launch. Switching off
+  // revokes its token immediately, including if the owner switches back on before the next turn.
+  function codexGrantChanged(live) {
+    return computerEffective(live.record) ? !live.desktopGrant : live.brainComputerMode !== 'off';
+  }
+
   function brainNeedsRestart(live) {
     if (!live?.brain) return false;
     if (live.brain.needsRestart?.()) return true;
@@ -951,6 +952,7 @@ export function createAssistantRuntime({
       if (key !== null && key !== live.brainUserContext) return true;
     }
     const policy = remotePolicyFor(live);
+    if (!policy && live.brainProvider === 'codex') return codexGrantChanged(live);
     // A Codex / OpenCode brain built before the session became remote is not read-only yet.
     if (live.brainProvider !== 'claude-code') return !!policy && live.brainRemoteReadOnly !== true;
     if (!policy) return false;
@@ -2290,9 +2292,12 @@ export function createAssistantRuntime({
     // advertised only to callers presenting it). Revoked when the brain goes.
     // A remote session's Claude brain gets one only when remoteComputerUse does
     // not say "off" for it, and it is minted HELD: it resolves to nothing until
-    // a turn may use the computer (syncComputerGrant). Codex / OpenCode: never.
-    const computerMode = remote ? (brain.provider === 'claude-code' ? computerDecision(live, { untrusted: false })?.state || 'off' : 'off') : null;
-    if ((!remote || computerMode !== 'off') && !live.desktopGrant && computerSupported() && desktop?.mintGrant) {
+    // a turn may use the computer (syncComputerGrant). Other remote brains get none.
+    // A local Codex launch sees the effective session toggle, including on resume.
+    let computerMode = null;
+    if (remote) computerMode = brain.provider === 'claude-code' ? computerDecision(live, { untrusted: false })?.state || 'off' : 'off';
+    else if (brain.provider === 'codex') computerMode = computerEffective(live.record) ? 'allowed' : 'off';
+    if (computerMode !== 'off' && !live.desktopGrant && computerSupported() && desktop?.mintGrant) {
       try {
         const info = brainCapabilities(live.record);
         live.desktopGrant = desktop.mintGrant({
@@ -2387,6 +2392,10 @@ export function createAssistantRuntime({
       // No brain was made, so disposeBrain has nothing to dispose and would leave the credential bound (and known to
       // the scrubbers) for as long as the server runs: it ends here.
       live.brainCredential = null;
+      if (live.desktopGrant) {
+        desktop.revokeFor({ token: live.desktopGrant });
+        live.desktopGrant = null;
+      }
       if (pinned) { try { terminalTokens?.revoke?.(live.record.id); } catch { /* the failure goes on */ } }
       throw error;
     }
@@ -3387,18 +3396,25 @@ export function createAssistantRuntime({
     if (remotePolicyFor(live)) return;
     const value = enabled === null || enabled === undefined ? null : !!enabled;
     live.record.computerUse = value;
-    try { desktop?.onSessionToggle?.(live.record.id, computerEffective(live.record)); } catch {}
+    const enabledNow = computerEffective(live.record);
+    try { desktop?.onSessionToggle?.(live.record.id, enabledNow); } catch {}
+    if (!enabledNow && live.record.brain.provider === 'codex' && live.desktopGrant) {
+      desktop.revokeFor({ token: live.desktopGrant });
+      live.desktopGrant = null;
+    }
   }
-  async function updateSession(id, patch = {}, internal = {}) {
-    const live = sessions.get(id);
-    if (!live) return null;
+  async function withSessionUpdate(live, apply) {
     const previous = live.switching;
     const pending = (async () => {
       if (previous) await previous.catch(() => {});
-      return applySessionUpdate(id, patch, internal);
+      return apply();
     })();
     live.switching = pending;
     try { return await pending; } finally { if (live.switching === pending) live.switching = null; }
+  }
+  async function updateSession(id, patch = {}, internal = {}) {
+    const live = sessions.get(id);
+    return live ? withSessionUpdate(live, () => applySessionUpdate(id, patch, internal)) : null;
   }
   async function applySessionUpdate(id, patch = {}, { fromTurn = false } = {}) {
     const live = sessions.get(id);
@@ -4065,6 +4081,21 @@ export function createAssistantRuntime({
           // …and so was the frozen user-context digest.
           if (moved) { try { userContext?.conversationReplaced(live.record); } catch {} }
           touch(live);
+          if (live.brain && live.brainProvider === 'codex' && !remotePolicyFor(live) && codexGrantChanged(live)) {
+            if (sessionBusy(live)) { reply({ type: 'error', code: 'ASSISTANT_BUSY', message: BUSY_MESSAGE }); return; }
+            // Keep the saved thread and its account binding while replacing the app-server.
+            const brain = live.brain;
+            const gen = live.gen;
+            await withSessionUpdate(live, async () => {
+              if (live.brain !== brain || live.closing) return;
+              await disposeBrain(live, 'policy');
+              if (!live.closing && live.closedGen <= gen) {
+                const fresh = await ensureBrain(live);
+                await fresh?.resume?.(msg.providerSessionId);
+              }
+            });
+            return;
+          }
           await live.brain?.resume?.(msg.providerSessionId);
         }
         return;

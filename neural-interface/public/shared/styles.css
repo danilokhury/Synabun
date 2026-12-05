@@ -14915,14 +14915,6 @@
     padding: 0 0 0 4px; font-size: 12px; font-weight: 400; letter-spacing: 0; background: none; color: var(--stg-help);
   }
   .settings-panel .stg-card .cli-path-status.detected { color: var(--stg-ok); }
-  /* Settings → Executable paths → Verify OpenCode: one block per OpenCode serve, its state said in words and shown by
-     the block's edge (verified / refused / being checked), the file it runs in mono. */
-  .settings-panel .opencode-verify-serve { margin-top: 6px; padding-left: 8px; border-left: 2px solid var(--stg-help); }
-  .settings-panel .opencode-verify-serve[data-state="ok"] { border-left-color: var(--stg-ok); }
-  .settings-panel .opencode-verify-serve[data-state="checking"] { border-left-color: var(--stg-warn); }
-  .settings-panel .opencode-verify-serve[data-state="refused"] { border-left-color: var(--stg-err); }
-  .settings-panel .opencode-verify-serve[data-state="refused"] .opencode-verify-serve-line { color: var(--stg-err); }
-  .settings-panel .opencode-verify-path { font-family: 'JetBrains Mono', monospace; overflow-wrap: anywhere; }
   .settings-panel .stg-card .cli-path-status.not-found { color: var(--stg-err); }
 
   /* The save bar under a pane: the panel's own surface and a hairline */

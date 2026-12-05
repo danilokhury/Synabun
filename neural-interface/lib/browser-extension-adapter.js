@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { basename, extname, isAbsolute, resolve } from 'node:path';
 import express from 'express';
 import { readConfinedFileWithMetadata } from './confined-fs.js';
-import { errorDetail, EVALUATE_SCRIPT_MAX, EVALUATE_TIMEOUT_MAX, EVALUATE_WORLDS, fail, handle, HISTORY, LOAD_STATES, MAX_FILE, NETWORK_IDLE_TIMEOUT_MAX, PAGED_READERS, READER_IDS, READS_SINCE, safeError, uploadType } from './browser-extension-protocol.js';
+import { errorDetail, EVALUATE_SCRIPT_MAX, EVALUATE_TIMEOUT_MAX, EVALUATE_WORLDS, fail, FRONT_SINCE, handle, HISTORY, LOAD_STATES, MAX_FILE, NETWORK_IDLE_TIMEOUT_MAX, PAGED_READERS, RAISE_SINCE, READER_IDS, READS_SINCE, safeError, uploadType } from './browser-extension-protocol.js';
 import sharp from 'sharp';
 import { parseScreenshotOptions, screenshotPathRefusal, defaultScreenshotPath, writeScreenshotFile } from './browser-screenshot.js';
 import { ownerOnlyCreateFields } from './browser-automation-routes.js';
@@ -38,6 +38,32 @@ export function pageOf(whole, query = {}, defaultMax, separator) {
 const SELECTOR_ONE = 'Content selector must match exactly one element.';
 const argumentKeys = ['url', 'ref', 'selector', 'nthMatch', 'value', 'text', 'key', 'direction', 'distance', 'maxChars', 'offset', 'timeout', 'state'];
 const unsupported = reason => Object.assign(new Error(reason), { code: 'UNSUPPORTED_IN_EXTENSION_MODE' });
+// browser_session "front" in the owner's everyday browser: the extension's command `front` (FRONT_SINCE), which selects
+// the tab inside its window and never focuses, raises or restores the window (browser-extension/engine.js).
+export const FRONT_EXTENSION_METHOD = 'chrome.tabs.update';
+// With `raise` (RAISE_SINCE, 1.8.0) the extension may also restore and focus the window: the method then names both calls.
+export const FRONT_RAISE_METHOD = 'chrome.tabs.update + chrome.windows.update';
+export function frontNeedsUpdate(running, required = FRONT_SINCE) {
+  const what = required === FRONT_SINCE ? 'browser_session front' : 'browser_session front with raise';
+  return `${what} needs SynaBun Browser Bridge ${required} or later in the owner's everyday browser, and the paired browser runs ${running ? `version ${running}` : 'an older version'}. Nothing was changed. The owner updates the extension in SynaBun Settings → Browser (or reloads it on the browser's extensions page once SynaBun has put the new version in its folder). Until then, in full control, browser_screenshot selects your tab (it may also focus the browser window).`;
+}
+// ── The automatic raise (Browser Bridge 1.8.0) ──
+// A site whose page draws nothing useful while it is hidden: WhatsApp Web keeps its message list at one row in a
+// background tab or a minimized / covered window (live tests 2026-12-04), and a Send can stall with the media editor
+// open. Before an agent's action on its own tab on one of these hosts (exact hostname, https only), the adapter runs
+// `front` with `raise` first: the tab is selected, and the window restored and focused only when the page still reads
+// hidden. A deliberate, site-scoped exception to "automations never take focus" (docs/browser-v2.md): the list is
+// code, not a setting; add a host only for a site that does not work hidden.
+export const AUTO_RAISE_HOSTS = Object.freeze(['web.whatsapp.com']);
+// The actions it precedes: the ones that read the page or act on it. Navigation, history, waits, hover, select, scroll
+// and screenshots are left as they are (a screenshot brings its tab forward by itself).
+export const AUTO_RAISE_OPS = Object.freeze(['click', 'fill', 'type', 'press', 'upload', 'evaluate', 'snapshot', 'content', 'markdown', 'extract']);
+// A tab confirmed visible this recently is not probed again (the probe is one extension round trip, two page reads).
+export const AUTO_RAISE_FRESH_MS = 3000;
+export const OWNER_PAGE = 'owner-page';
+export function autoRaiseHost(url) {
+  try { const u = new URL(url); return u.protocol === 'https:' && AUTO_RAISE_HOSTS.includes(u.hostname); } catch { return false; }
+}
 // A whole number of milliseconds from a request body, 1 to `most`; undefined when none (or nothing usable) was given.
 const milliseconds = (value, most) => { const n = Number(value); return Number.isFinite(n) && n >= 1 ? Math.min(most, Math.floor(n)) : undefined; };
 // A refusal always says what its code means, also when the extension answered the code alone.
@@ -74,8 +100,11 @@ const HISTORY_DESTINATION = 'The page this history step reached is not on an app
 // `ensureConnected({ waitMs })` (lib/browser-extension-launch.js createExtensionLauncher ensure): when the bridge is not
 // connected, start the paired browser if it is closed and wait for the bridge; answers { ok } or { ok: false, error }.
 // Without one (tests of the adapter alone) a disconnected bridge is refused at once, as before.
+// `userActive()`: true while the owner is using the mouse or keyboard, by computer use's own signal (server.js
+// _desktopControlProbe → control.userActiveUntil; it exists only while the desktop helper runs). The automatic raise
+// then only selects the tab (no window is raised under the owner's hands). Without one, nobody counts as active.
 export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, ownerPage, selected, dataHome, log = () => {}, evaluateGate = null,
-  htmlToMarkdown = null, ensureConnected = null, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+  htmlToMarkdown = null, ensureConnected = null, userActive = null, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   const salt = randomBytes(32).toString('hex');
   const agent = owner => createHash('sha256').update(`${salt}:${owner}`).digest('hex');
   let sessionId = null, chain = Promise.resolve();
@@ -395,13 +424,91 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
     try { return { ok: true, result: valueOf(await read(s, owner, tab, { reader: id })) }; }
     catch (error) { if (error?.answer) return error.answer; throw error; }
   }
+  // browser_session "front" (POST /sessions/:id/front): the extension selects the agent's own tab in its window
+  // (chrome.tabs.update, never chrome.windows.update) and reads the page's visibilityState with a fixed function. The
+  // answer has the Playwright route's shape ({ ok, tabId, url, method, before, visibilityState, visible, waitedMs }),
+  // plus `windowFocused: false`. An extension from before the command is never sent it (it would end the connection on
+  // a command it does not know) and never answered as if it had worked: EXTENSION_RELOAD_REQUIRED with the versions.
+  // `raise` (RAISE_SINCE, 1.8.0): the extension may also restore and focus the window when the page still reads hidden;
+  // the answer then carries `raised` and `windowFocused` as the extension reported them. A raise is never sent to an
+  // older extension (its protocol refuses a front with arguments) and never quietly dropped to a plain front: it is
+  // EXTENSION_RELOAD_REQUIRED with requiredVersion 1.8.0, and the caller decides (the automatic rule falls back on
+  // purpose, and says so).
+  async function front(s, owner, tab, { raise = false } = {}) {
+    const running = bridge.status().extensionVersion, required = raise ? RAISE_SINCE : FRONT_SINCE;
+    if (compareVersions(running, required) < 0) {
+      return { ok: false, code: 'EXTENSION_RELOAD_REQUIRED', error: `EXTENSION_RELOAD_REQUIRED: ${frontNeedsUpdate(running, required)}`, tabId: tab,
+        requiredVersion: required, ...(running ? { extensionVersion: running } : {}) };
+    }
+    const result = worded(finish(s, tab, await bridge.request('front', tab, agent(owner), raise ? { raise: true } : {})));
+    const raised = raise && result.raised === true;
+    const how = { tabId: tab, method: raised ? FRONT_RAISE_METHOD : FRONT_EXTENSION_METHOD, windowFocused: raised && result.windowFocused === true,
+      ...(raise ? { raised } : {}) };
+    if (!result.ok) {
+      const { url: _url, title: _title, raised: _r, windowFocused: _w, ...refusal } = result;
+      return { ...refusal, ...how };
+    }
+    return { ok: true, ...how, url: result.url, ...(typeof result.title === 'string' ? { title: result.title } : {}), before: result.before || 'unknown',
+      visibilityState: result.visibilityState, visible: true, waitedMs: result.waitedMs ?? 0 };
+  }
+  // The automatic raise (AUTO_RAISE_HOSTS). Before `op` on the agent's own tab: null when nothing is to be said (not
+  // such a host or action, the owner's page, confirmed visible within AUTO_RAISE_FRESH_MS, or front worked), else
+  // `{ notice, ... }` for the action's answer. Never refuses the action: whatever happens here, the action runs.
+  // Cost: nothing for any other site; for a WhatsApp tab one front command (two reads of the page, no effect when the
+  // tab is already shown) at most every AUTO_RAISE_FRESH_MS, and a raise only when the page reads hidden.
+  const shownAt = new Map(), warnedOld = new Set();
+  async function autoRaise(s, owner, tab, op) {
+    if (!AUTO_RAISE_OPS.includes(op) || owner === OWNER_PAGE || !ownsTab(s, owner, tab) || !autoRaiseHost(s.tabs.get(tab)?.url)) return null;
+    const seen = shownAt.get(tab);
+    if (seen !== undefined && now() - seen < AUTO_RAISE_FRESH_MS) return null;
+    const running = bridge.status().extensionVersion;
+    if (compareVersions(running, FRONT_SINCE) < 0) {
+      // Nothing to probe with: said once per tab, so a long WhatsApp run is not filled with it.
+      if (warnedOld.has(tab)) return null;
+      warnedOld.add(tab);
+      return { notice: `WhatsApp tab may be hidden: SynaBun could not check or bring it forward, because the paired browser runs Browser Bridge ${running || 'older than ' + FRONT_SINCE} and this needs ${RAISE_SINCE}. A hidden WhatsApp page draws only some rows and a Send can stall. The owner updates the extension in SynaBun Settings → Browser.`, autoRaise: 'unsupported' };
+    }
+    let active = false;
+    try { active = typeof userActive === 'function' && userActive() === true; } catch {}
+    const canRaise = compareVersions(running, RAISE_SINCE) >= 0;
+    let answer;
+    try { answer = await front(s, owner, tab, { raise: canRaise && !active }); } catch (error) { answer = safeError(error); }
+    if (answer?.ok) {
+      shownAt.set(tab, now());
+      try { log({ command: 'autoRaise', tab: null, code: answer.raised ? 'RAISED' : 'SHOWN' }); } catch {}
+      return null;
+    }
+    shownAt.delete(tab);
+    const code = typeof answer?.code === 'string' ? answer.code : 'OPERATION_FAILED';
+    try { log({ command: 'autoRaise', tab: null, code }); } catch {}
+    const why = !canRaise ? ` Browser Bridge ${running} only selects the tab; ${RAISE_SINCE} also restores and focuses the window (the owner updates it in SynaBun Settings → Browser).`
+      : active ? ' The owner is using the mouse or keyboard right now, so the window was not raised; the next action tries again.'
+      : answer?.raised ? ' The window was restored and focused, and the page still reads hidden (another Space, or the operating system kept it back).'
+      : '';
+    const state = typeof answer?.visibilityState === 'string' ? ` (visibilityState "${answer.visibilityState}")` : '';
+    return { notice: `WhatsApp tab is hidden${state}: SynaBun could not bring it forward [${code}], so this action ran on a hidden page, where WhatsApp draws only some message rows and a Send can stall.${why}`,
+      autoRaise: 'failed', autoRaiseCode: code };
+  }
+  // Every agent operation: the automatic raise first (AUTO_RAISE_HOSTS; only on a connected bridge, so a closed browser
+  // is started by the operation itself), then the operation. A raise that did not work never stops the operation: its
+  // answer carries `visibilityNotice` (the MCP tools show it after their own text).
   async function operation(s, owner, tab, action, body = {}, req = null) {
+    const op = aliases[action] || action;
+    if (!AUTO_RAISE_OPS.includes(op) || !bridge.status().connected || !s?.tabs?.has(tab)) return operate(s, owner, tab, action, body, req);
+    const raising = await autoRaise(s, owner, tab, op);
+    const result = await operate(s, owner, tab, action, body, req);
+    return raising && result && typeof result === 'object' ? { ...result, visibilityNotice: raising.notice, autoRaise: raising.autoRaise, ...(raising.autoRaiseCode ? { autoRaiseCode: raising.autoRaiseCode } : {}) } : result;
+  }
+  async function operate(s, owner, tab, action, body = {}, req = null) {
     // A browser that was closed is started again (its bridge connects); the tab this call names went with it, so the
     // answer is then TAB_CLOSED below and the agent opens a new one (browser_session create), which finds it running.
     await ready(requestWait(req));
     if (!s || !tab || !s.tabs.has(tab)) fail('TAB_CLOSED');
     if (!ownsTab(s, owner, tab)) fail('NOT_OWNED');
     const op = aliases[action] || action;
+    // browser_session "front" (Page.bringToFront on the other backends): the extension's own command (1.7.0), with
+    // `raise` (1.8.0) when the caller asks for it.
+    if (op === 'front') return front(s, owner, tab, { raise: body.raise === true || body.raise === 'true' });
     if (!supported.has(op)) throw unsupported('This operation is not supported by the extension backend. No debugger is attached; page JavaScript runs through browser_evaluate only.');
     if (op === 'evaluate' && body.extractor !== undefined && body.extractor !== null && readsReaders()) return evaluateReader(s, owner, tab, body);
     if (op === 'evaluate') return evaluate(s, owner, tab, body, req);
@@ -512,7 +619,7 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
       const who = caller(req);
       if (who.automation && (!who.id || who.status !== 'verified')) fail('AUTH_FAILED');
       if (!who.automation && !ownerPage(req)) fail('AUTH_FAILED');
-      const owner = who.id || 'owner-page';
+      const owner = who.id || OWNER_PAGE;
       if (req.method === 'POST' && ['/sessions', '/acquire'].includes(req.path)) {
         if (who.automation && ownerOnlyCreateFields(req.body).length) fail('PERMISSION_REQUIRED');
         const adopt = req.body?.takeOverTab;
@@ -555,10 +662,10 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
       if (!['GET', 'POST'].includes(req.method)) throw unsupported('Tab management is through the extension popup.');
       // Every extension session endpoint is intercepted, including CDP, raw screenshot and UI routes.
       const result = await operation(s, owner, tab, match[2], body, req);
-      // 409: the publish gate's refusal, as the Playwright routes answer it.
-      return res.status(result.ok ? 200 : result.code === 'TAB_CLOSED' ? 410 : result.quoteGuard ? 409 : 400).json(result);
+      // 409: the publish gate's refusal, and a tab front selected but whose page stays hidden, as the Playwright routes answer them.
+      return res.status(result.ok ? 200 : result.code === 'TAB_CLOSED' ? 410 : result.quoteGuard || result.code === 'TAB_NOT_VISIBLE' ? 409 : 400).json(result);
     } catch (error) {
-      const command = supported.has(match?.[2]) ? match[2] : req.method === 'POST' && ['/sessions', '/acquire'].includes(req.path) ? 'create' : 'session', said = safeError(error);
+      const command = supported.has(match?.[2]) || match?.[2] === 'front' ? match[2] : req.method === 'POST' && ['/sessions', '/acquire'].includes(req.path) ? 'create' : 'session', said = safeError(error);
       try { log({ command, tab: null, code: said.code, ...(errorDetail(said) ? { detail: errorDetail(said) } : {}) }); } catch {}
       return denied(res, error);
     }

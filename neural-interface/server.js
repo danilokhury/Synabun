@@ -72,6 +72,7 @@ import { attachConsoleBuffer, readConsoleBuffer, parseConsoleSince } from './lib
 import { resolveBrowserLanguage, validateBrowserLanguageConfig } from './lib/browser-language.js';
 import { parseScreenshotOptions, captureScreenshot, screenshotPathRefusal, defaultScreenshotPath, writeScreenshotFile } from './lib/browser-screenshot.js';
 import { openBackgroundPageStrict, backgroundTabsEnabled, newContextWithId, selectedTabReading, pageTargetId } from './lib/browser-background-tab.js';
+import { bringTabToFront } from './lib/browser-tab-front.js';
 import { withMemoryWrite } from '../mcp-server/dist/services/sqlite-write.js';
 import { memoryRevision } from '../mcp-server/dist/services/memory-maintenance.js';
 import { startGatedMemoryMaintenance, stopGatedMemoryMaintenance } from './lib/memory-timers.js';
@@ -188,7 +189,7 @@ import {
 import { createCliResolver, spawnArgsFor } from './lib/cli-resolver.js';
 import { osPath } from './lib/os-path.js';
 import { createCliInstaller, CLI_INSTALL_GUIDES } from './lib/cli-install.js';
-import { createCliInstallApi, createCliPathApi, createGitBashApi, createOpencodeServeVerifyApi } from './lib/cli-install-api.js';
+import { createCliInstallApi, createCliPathApi, createGitBashApi } from './lib/cli-install-api.js';
 import { createAppControlsApi, createAppSettingsStore } from './lib/app-controls-api.js';
 import { createCrashNoticeApi } from './lib/crash-notice-api.js';
 import { createLoginStart } from './lib/login-start.js';
@@ -225,7 +226,7 @@ import * as opencodeV2Client from './lib/opencode-v2-client.js';
 import { OPENCODE_MIN_VERSION, basicAuthHeader, checkPrivateOpencodeServer as checkOpencodeServer, createServeLogRedactor, opencodeInstallCommands, opencodeProblemText, opencodeSupportFor, redactServeOutput, servePasswordReader, serveSpecFor, serveUnsetCommand, withServeEnv } from './lib/opencode-protocol.js';
 import { SERVE_TOKEN_ENV } from './lib/process-identity.js';
 import { commandArgs, createServeRecords } from './lib/opencode-serve-records.js';
-import { activeOpencodeSessions, binaryFileKey as opencodeBinaryFileKey, createServeEnds, staleServePlan } from './lib/opencode-turn-release.js';
+import { activeOpencodeSessions, binaryFileKey as opencodeBinaryFileKey, binaryIdentity as opencodeBinaryIdentity, createServeEnds, staleServePlan } from './lib/opencode-turn-release.js';
 import { opencode2Proxy } from './lib/opencode2-proxy.js';
 import { macScreenshotDir } from './lib/screenshot-location.js';
 import { integrationCredentialIds, integrationsWithCredentials } from './lib/opencode2-translate.js';
@@ -262,43 +263,13 @@ import {
 } from './lib/native-loop-providers.js';
 import { createOpenCodeActivityRelay } from './lib/opencode-worker-activity.js';
 import { browserServePortDenial, browserSessionLossRule } from './lib/browser-tool-policy.js';
-import { createNativeServeBoundary, createVerdictFile, nativeContextRevocation, nativeServeCapability, nativeServeReason, nativeServeVersionPolicy, narrowOffenders } from './lib/opencode-native-boundary.js';
-import { isolatedServeFailure } from './lib/opencode-launch-error.js';
-import { reconcilePreflightProfiles, preflightExcludedPorts, runOpencodeBuildPreflight, startOpencodeAtBoot } from './lib/opencode-build-preflight.js';
-import { binaryIdentity as opencodeBinaryIdentity, binaryKey as opencodeBinaryKey } from './lib/opencode-serve-probe.js';
-// Every OpenCode serve SynaBun starts is probed once it answers (lib/opencode-serve-probe.js: loopback only, every
-// sensitive /api request and WebSocket upgrade refused without its password, SynaBun's password accepted); what is
-// learned about a build is kept in DATA_HOME/data/opencode-serve-verdicts.json (read on first use).
-const nativePreflightProfiles = new Set();
-const nativeStaleProfilesLogged = new Set();
-const nativeServeBoundary = createNativeServeBoundary({
-  preflight: async (info, operations) => {
-    const cfg = loadBrowserConfig();
-    const profiles = new Map(normalizeAgentProfiles(cfg).map(p => [p.envId, p]));
-    const defaultId = moreLoginDefaultEnvId(cfg);
-    if (defaultId && !profiles.has(String(defaultId))) profiles.set(String(defaultId), { envId: String(defaultId) });
-    for (const envId of nativePreflightProfiles) {
-      if (!profiles.has(envId)) profiles.set(envId, { envId });
-    }
-    const remote = [...profiles.values()].filter(p => !moreLogin.isLocalProfileId(p.envId));
-    const liveProfiles = remote.length ? await reconcilePreflightProfiles(remote,
-      () => moreLogin.listCompleteProfiles({ savedCfg: cfg, firstPageTimeout: 5000 }),
-      { allowUnavailable: true, log: line => { if (!nativeStaleProfilesLogged.has(line)) { nativeStaleProfilesLogged.add(line); console.warn(`[opencode] ${line}`); } } }) : [];
-    const excludedPorts = await preflightExcludedPorts(liveProfiles,
-      envId => moreLogin.profileDetail(envId, { savedCfg: cfg, timeout: 5000 }));
-    const token = opencodeServeRecords.newToken();
-    return runOpencodeBuildPreflight(info, { ...operations, excludedPorts,
-      spawnProcess: (command, args, options) => spawn(command, args, { ...options, env: { ...options.env, [SERVE_TOKEN_ENV]: token } }),
-      track: (proc, detail) => {
-        operations.track(proc, { ...detail, kill: signal => signalOpencodeServeProcess(proc, signal) });
-        // A crash must leave the throwaway serve on the same ownership record as every normal serve.
-        trackOpencodeServe(proc, { kind: 'isolated', id: 'build-preflight', port: detail.port, token, boundaryTracked: true, recordOnAnswer: false });
-      },
-    });
-  },
-  verdicts: createVerdictFile({ file: () => resolve(DATA_HOME, 'data', 'opencode-serve-verdicts.json') }),
-  log: (line) => console.warn(`[opencode] ${line}`),
-});
+import { isolatedServeFailure, sanitizeLaunchText } from './lib/opencode-launch-error.js';
+// OpenCode and the browser know nothing of each other (decided by the owner on 2026-12-04): no start, restart or stop
+// of an OpenCode serve reads MoreLogin or asks whether a browser profile is attached, open, closed or reachable, and
+// no browser session is refused, delayed or taken away because of an OpenCode serve. (Until then a "native serve
+// boundary" probed every serve beside an attached MoreLogin profile, stopped the ones that failed and revoked the
+// browser's contexts: OpenCode broke with MoreLogin closed, with its profile list unreachable and after every update.)
+// What protects a serve is its own: it listens on loopback only and asks for the password it made for this launch.
 import { setBrowserNetworkRule, usesNativeBrowserNetworkGuard, disposeBrowserNetworkGuard, recoverBrowserNetworkGuard, MONEY_PATTERNS, SERVE_PORT_PATTERNS } from './lib/browser-network-guard.js';
 import { browserPolicyRoots } from './lib/browser-policy-roots.js';
 import {
@@ -1185,6 +1156,7 @@ app.get('/offline.html', (req, res) => {
 app.get('/claude-chat.html', (req, res) => res.redirect('/'));
 
 import { desktopPlatform } from './lib/desktop/platform.js';
+import { isGrantToken } from './lib/desktop/grants.js';
 import { computerLocale } from './lib/desktop/computer-locale.js';
 import { setMachineWord } from './lib/desktop/machine-word.js';
 const localePlatform = desktopPlatform();
@@ -4078,48 +4050,41 @@ function getNativeCodexBin() {
 // serveSpecFor). Every production serve uses `passwordFrom: 'stdout'`: no password variable at all
 // (the login shell unsets both after the profile ran): the serve prints the
 // password it made, `password` is null and the caller reads it from stdout.
-async function opencodeServeLaunch(port, { env = process.env, password = null, passwordFrom = 'stdout', preflightOnly = false } = {}) {
+// `binary` in the answer is the file that is started (its real path, size and times: lib/opencode-turn-release.js
+// binaryIdentity), null for a command line from Settings: what an update of OpenCode changes
+// (retireStaleOpencodeServes). Nothing here asks about a browser or about MoreLogin: no start is refused, delayed or
+// changed for either.
+async function opencodeServeLaunch(port, { env = process.env, password = null, passwordFrom = 'stdout' } = {}) {
   const found = cliResolver.launcher('opencode');
   _noteCliLookup('opencode', found, 'OpenCode');
   const line = configuredCommandLine('opencode');
-  const nativeWebSocketSafe = nativeServeCapability({ version: found.version, commandLine: !!line, passwordFrom });
-  // What the browser boundary names when this serve is the one that blocks a native (MoreLogin) context. A command
-  // line from Settings runs whatever it names: the resolver's version is of another binary, so none is reported.
-  // The binary's identity (real path, size, times) and version are the build its runtime check is filed under: a
-  // Homebrew update is a new build, checked again.
-  const policy = line ? null : nativeServeVersionPolicy(found.version);
-  const identity = line ? null : opencodeBinaryIdentity(found.launchPath || found.path || null);
-  const nativeServe = { version: line ? null : (policy?.version || found.version || null), path: line || found.launchPath || found.path || null,
-    reason: nativeServeReason({ version: found.version, commandLine: !!line, passwordFrom }),
-    identity, key: opencodeBinaryKey(identity, policy?.version || null), knownGood: !!policy?.knownGood };
-  await nativeServeBoundary.prepareBuild(nativeWebSocketSafe, { port, ...nativeServe });
-  nativeServeBoundary.assertLaunch(nativeWebSocketSafe, { port, ...nativeServe });
-  if (preflightOnly) return nativeServe;
+  const binary = line ? null : opencodeBinaryIdentity(found.launchPath || found.path || null);
   const spec = serveSpecFor(port, { env, password, passwordFrom });
   const words = spec.args.join(' ');
   if (IS_WIN) {
     const spawnEnv = withPathEnv(spec.env, getAugmentedPath());
     if (!line && found.spec) {
       const launch = spawnArgsFor(found.spec, spec.args, { env: spawnEnv });
-      return { command: launch.command, args: launch.args, options: { ...launch.options, env: spawnEnv, windowsHide: true }, label: `${found.launchPath} ${words}`, password: spec.password, passwordFrom: spec.passwordFrom, nativeWebSocketSafe, nativeServe };
+      return { command: launch.command, args: launch.args, options: { ...launch.options, env: spawnEnv, windowsHide: true }, label: `${found.launchPath} ${words}`, password: spec.password, passwordFrom: spec.passwordFrom, binary };
     }
     const text = `${line || 'opencode'} ${words}`;
-    return { command: DEFAULT_SHELL, args: ['/d', '/s', '/c', text], options: { env: spawnEnv, windowsHide: true }, label: text, password: spec.password, passwordFrom: spec.passwordFrom, nativeWebSocketSafe, nativeServe };
+    return { command: DEFAULT_SHELL, args: ['/d', '/s', '/c', text], options: { env: spawnEnv, windowsHide: true }, label: text, password: spec.password, passwordFrom: spec.passwordFrom, binary };
   }
-  // The file whose identity and version were just read is the one exec'd: its real path, not a link that could be
-  // pointed elsewhere between the read and the start (the boundary checks the listening process runs that file).
-  const cmd = line || (identity?.realpath ? shellSingleQuote(identity.realpath) : found.path ? shellSingleQuote(found.path) : 'opencode');
+  // The file whose identity was just read is the one exec'd: its real path, not a link that could be pointed
+  // elsewhere between the read and the start.
+  const cmd = line || (binary?.realpath ? shellSingleQuote(binary.realpath) : found.path ? shellSingleQuote(found.path) : 'opencode');
   const unset = spec.passwordFrom === 'stdout' ? `${serveUnsetCommand()}; ` : '';
   // A packaged application's runtime and npm after the user's own (the login shell adds the user's profile on top).
-  return { command: DEFAULT_SHELL, args: ['-lc', `${unset}exec ${cmd} ${words}`], options: { env: withPackagedPathLast(spec.env) }, label: `${cmd} ${words}`, password: spec.password, passwordFrom: spec.passwordFrom, nativeWebSocketSafe, nativeServe };
+  return { command: DEFAULT_SHELL, args: ['-lc', `${unset}exec ${cmd} ${words}`], options: { env: withPackagedPathLast(spec.env) }, label: `${cmd} ${words}`, password: spec.password, passwordFrom: spec.passwordFrom, binary };
 }
 
 // Which OpenCode the binary SynaBun starts is: the resolver's `--version` of it
 // (cached by the file, so an upgrade in place is read again), then
 // lib/opencode-protocol.js opencodeSupportFor. `{ major, version, supported,
 // reason, path }`; `supported` false with a `major` is an OpenCode SynaBun does
-// not drive (OpenCode 0 and 1, OpenCode 2 older than OPENCODE_MIN_VERSION, 3
-// and later), `reason` the sentence that says so. A command line in Settings
+// not drive (OpenCode 0 and 1, OpenCode 2 older than OPENCODE_MIN_VERSION),
+// `reason` the sentence that says so. OpenCode 3 and later is `supported` with
+// a `warning` (it is started; SynaBun was not checked against it). A command line in Settings
 // has no version to read (`major` null): its serve's answer says which version
 // it is (checkOpencodeServer).
 async function detectOpencode({ force = false } = {}) {
@@ -6223,6 +6188,7 @@ CRITICAL — When you need clarification during planning:
       ...(codexRole === 'assistant' && codexBrainCredential ? { SYNABUN_BRAIN_TOKEN: codexBrainCredential } : {}),
       ...(codexTerminalToken ? { [TERMINAL_TOKEN_ENV]: codexTerminalToken } : {}),
     };
+    if (!codexDesktopGrant) delete env.SYNABUN_DESKTOP_GRANT;
     // Never one inherited from the launching shell: only this brain's own credential reaches its MCP child.
     if (!(codexRole === 'assistant' && codexBrainCredential)) delete env.SYNABUN_BRAIN_TOKEN;
     // …and only this app-server's own terminal token.
@@ -7284,7 +7250,10 @@ CRITICAL — When you need clarification during planning:
         supportsUserVerification = msg.userVerification === true && msg.role !== 'assistant';
         if (msg.windowId) wsWindowId = msg.windowId;
         if (!child && msg.role === 'assistant') codexRole = 'assistant';
-        if (!child && msg.role === 'assistant' && typeof msg.desktopGrant === 'string' && /^sbd_[A-Za-z0-9_-]{43}$/.test(msg.desktopGrant)) codexDesktopGrant = msg.desktopGrant;
+        if (!child) {
+          codexDesktopGrant = msg.role === 'assistant' && brainCredentialOf(ws) && isGrantToken(msg.desktopGrant)
+            ? msg.desktopGrant : null;
+        }
         // Only the in-process brain's socket carries one (a client's WebSocket never does); no message field is read.
         if (!child && msg.role === 'assistant' && brainCredentialOf(ws)) codexBrainCredential = brainCredentialOf(ws);
         if (!child && msg.role === 'assistant' && msg.routeGate && Array.isArray(msg.routeGate.flags) && msg.routeGate.flags.every((f) => typeof f === 'string')) {
@@ -8555,7 +8524,7 @@ let _ocpVersion = null;
 // says why OpenCode cannot be used (shown by the panel, Settings and the tray).
 let _ocpPassword = null;
 let _ocpProblem = null;
-let _ocpStartRefusal = null; // The MoreLogin check that refused the last start (startOpencodeAtBoot reads it).
+let _ocpWarnedVersion = null; // the newer-major version the log was last warned about
 let _ocpHistoryClearInProgress = false;
 let _ocpSessionCacheWarmup = null;
 
@@ -8652,7 +8621,7 @@ function migrateOpencodeManagedPid() {
 // serves, the completion serve.
 // The ports SynaBun's own OpenCode serves hold right now: every spawn goes through trackOpencodeServe (shared,
 // isolated, completion), and the shared serve counts while it answers (an adopted one too). The automation browser
-// never opens them (installServePortGuard).
+// opens no page on them (installServePortGuard): a rule about addresses, which never refuses, delays or stops a serve.
 const _opencodeServePortCounts = new Map(); // port → live spawns on it
 function liveOpencodeServePorts() {
   const ports = new Set(_opencodeServePortCounts.keys());
@@ -8666,12 +8635,7 @@ function noteOpencodeServePort(port, delta) {
   if (next > 0) _opencodeServePortCounts.set(p, next); else _opencodeServePortCounts.delete(p);
 }
 
-function trackOpencodeServe(proc, { kind, id = null, port, token, nativeWebSocketSafe = false, nativeServe = null, boundaryTracked = false, recordOnAnswer = true }) {
-  // A serve that fails its runtime check while a native context is attached is stopped (its pages could reach it).
-  // A serve that fails its runtime check is stopped by the boundary: SIGTERM, then SIGKILL, until the OS confirms
-  // its process and its listener are gone (lib/opencode-native-boundary.js terminate).
-  // The pre-flight coordinator already tracked this handle and retained its cleanup evidence.
-  if (!boundaryTracked) nativeServeBoundary.track(proc, { ...(nativeServe || {}), port, safe: nativeWebSocketSafe, kill: (signal) => signalOpencodeServeProcess(proc, signal) });
+function trackOpencodeServe(proc, { kind, id = null, port, token }) {
   const pid = Number(proc?.pid) || null;
   const exited = () => !proc || proc.exitCode != null || proc.signalCode != null;
   if (!exited()) {
@@ -8683,9 +8647,8 @@ function trackOpencodeServe(proc, { kind, id = null, port, token, nativeWebSocke
     proc.once?.('error', () => { if (!proc.pid || exited()) release(); });
   }
   // Right after the spawn the process may not show its environment yet (its token): a miss here is expected when
-  // answering() records it again once it answers, and only that second try says why (recordOnAnswer: the caller
-  // calls answering(); the build pre-flight does not, so its one try says it).
-  const spawned = pid ? opencodeServeRecords.record({ kind, id, port, pid, token, quiet: recordOnAnswer }).catch(() => null) : Promise.resolve(null);
+  // answering() records it again once it answers, and only that second try says why.
+  const spawned = pid ? opencodeServeRecords.record({ kind, id, port, pid, token, quiet: true }).catch(() => null) : Promise.resolve(null);
   let started = Promise.resolve(null);
   const forget = () => {
     spawned.then((record) => { if (record) opencodeServeRecords.remove(record); }).catch(() => {});
@@ -8695,15 +8658,9 @@ function trackOpencodeServe(proc, { kind, id = null, port, token, nativeWebSocke
   else proc.once?.('exit', forget);
   return {
     spawned,
-    // `password`: the one the serve printed, which its runtime check proves it accepts.
-    async answering({ password = null } = {}) {
+    async answering() {
       await spawned;
       const who = await opencodeServeRecords.answering({ port, pid, exited });
-      // Every caller has already passed private HTTP/WS readiness. A port
-      // collision never becomes a native capability; a new native attachment
-      // must wait until this check, including starts already under way, and
-      // until the serve's runtime check (started here, in the background) passed.
-      if (who.state !== 'foreign' && !exited()) nativeServeBoundary.ready(proc, { pid: who.state === 'ours' ? who.pid : pid, password });
       if (who.state !== 'ours') return who.state;
       // Read again now that it answers (its login shell has exec'd OpenCode by now), and the process that answers
       // when the spawned one started it.
@@ -8958,16 +8915,6 @@ async function endOpencodeChild(proc, timeoutMs = 3000) {
   return false;
 }
 
-// One signal to a serve SynaBun spawned. Windows has no SIGTERM: taskkill ends the tree, /F for SIGKILL.
-function signalOpencodeServeProcess(proc, signal = 'SIGTERM') {
-  if (!proc || proc.exitCode != null || proc.signalCode != null) return;
-  if (IS_WIN && proc.pid) {
-    spawn('taskkill', ['/pid', String(proc.pid), '/T', ...(signal === 'SIGKILL' ? ['/F'] : [])], { windowsHide: true, stdio: 'ignore' }).on?.('error', () => {});
-    return;
-  }
-  proc.kill(signal);
-}
-
 function killIsolatedServeProcess(proc) {
   try {
     if (proc && !proc.killed && proc.exitCode == null) {
@@ -9206,11 +9153,6 @@ async function ensureIsolatedServe(termId, { xdgRoot: requestedXdgRoot = null, c
     const wanted = () => _ocpIsoServes.get(termId) === entry;
     let check = null;
     let started = 'cancelled';
-    // Validate this run's pin once, before taking the global start lock. An offline API must not delay every
-    // other start, nor be listed again for each port collision. Later live pages retain the normal 15s budget.
-    const pin = runMoreLoginPin(termId);
-    if (pin?.envId && !moreLogin.isLocalProfileId(pin.envId)) await reconcilePreflightProfiles([],
-      () => moreLogin.listCompleteProfiles({ ..._moreLoginOpts(), firstPageTimeout: 5000 }), { requested: [pin.envId], allowUnavailable: true });
     // Another server that takes the port while this serve boots is a start collision: it is left running (and never
     // put on record), this start's own process is ended, and the start tries the next free port (three at most).
     for (let attempt = 1; attempt <= 3; attempt++) {
@@ -9237,9 +9179,9 @@ async function ensureIsolatedServe(termId, { xdgRoot: requestedXdgRoot = null, c
         entry.proc = proc;
         entry.password = launch.password || null;
         // The file this serve runs: an update of OpenCode makes it a serve of the old program (retireStaleOpencodeServes).
-        entry.fileKey = opencodeBinaryFileKey(launch.nativeServe?.identity);
+        entry.fileKey = opencodeBinaryFileKey(launch.binary);
         // On record from its spawn: a crash of SynaBun from here on does not leave it running for good.
-        const tracked = trackOpencodeServe(proc, { kind: 'isolated', id: termId, port, token, nativeWebSocketSafe: launch.nativeWebSocketSafe, nativeServe: launch.nativeServe });
+        const tracked = trackOpencodeServe(proc, { kind: 'isolated', id: termId, port, token });
         // While it boots, its start sees an exit itself (another server on the port is a collision); afterwards
         // its exit ends the serve.
         let booting = true;
@@ -9280,7 +9222,7 @@ async function ensureIsolatedServe(termId, { xdgRoot: requestedXdgRoot = null, c
           if (readPassword && !entry.password) { if (proc.exitCode != null || proc.signalCode != null) { outcome = 'exited'; break; } continue; }
           check = await checkOpencodeServer({ port, password: entry.password, timeoutMs: 3000 });
           if (check.ok) {
-            if (await tracked.answering({ password: entry.password }) !== 'foreign') { booting = false; return 'ready'; }
+            if (await tracked.answering() !== 'foreign') { booting = false; noteOpencodeBuildAnswered(entry.fileKey); return 'ready'; }
             outcome = 'collision';
             break;
           }
@@ -9594,6 +9536,16 @@ function currentOpencodeFileKey() {
 // message starts one, as after the idle reaper). A serve in use is left for the next look. Looked at after every
 // check of the CLI versions and once a minute while a serve of SynaBun's runs.
 let _ocpRetireInFlight = null;
+// The files (opencodeBinaryFileKey) a serve SynaBun started from has answered its health check as: what says that
+// the OpenCode on disk does start, before a session's working serve of the earlier program is stopped for it. In
+// memory; the newest few.
+const _ocpAnsweredBuilds = new Set();
+function noteOpencodeBuildAnswered(fileKey) {
+  if (!fileKey) return;
+  _ocpAnsweredBuilds.delete(fileKey);
+  _ocpAnsweredBuilds.add(fileKey);
+  while (_ocpAnsweredBuilds.size > 8) _ocpAnsweredBuilds.delete(_ocpAnsweredBuilds.values().next().value);
+}
 function retireStaleOpencodeServes(reason = 'watch') {
   if (_ocpRetireInFlight) return _ocpRetireInFlight;
   _ocpRetireInFlight = (async () => {
@@ -9605,17 +9557,26 @@ function retireStaleOpencodeServes(reason = 'watch') {
       shared: { key: _ocpServeFileKey, managed: !!_ocpProc, ready: _ocpReady, starting: _ocpStarting },
       isolated: [..._ocpIsoServes].map(([termId, entry]) => ({ termId, key: entry.fileKey || null, busy: isolatedServeBusy(termId, entry) })),
     });
-    for (const termId of plan.isolated) {
-      console.log(`[ocp-iso] OpenCode on disk changed: stopping serve ${String(termId).slice(-8)}, which runs the earlier program (${reason}); its session's next message starts a new one`);
-      stopIsolatedServe(termId);
-    }
+    if (!plan.isolated.length && plan.shared !== 'restart') return plan;
+    // An update never leaves the user without a working OpenCode. (`current` is null, and nothing is decided, for an
+    // OpenCode SynaBun would not start: currentOpencodeFileKey.) The shared serve goes first (somebody has to): it
+    // is the one whose start says whether the new program works.
     if (plan.shared === 'restart') {
       const turns = await activeOpencodeSessions({ port: _ocpPort, password: _ocpPassword });
       // Asked again after the wait: a stop or a restart meanwhile has already replaced it.
       if (turns.ok && !turns.ids.length && _ocpProc && _ocpReady && !_ocpStarting && _ocpServeFileKey && _ocpServeFileKey !== current) {
         console.log(`[opencode] OpenCode on disk changed: restarting SynaBun's shared serve, which runs the earlier program (v${_ocpVersion || '?'}; ${reason})`);
-        try { await takeoverOpencodeServer(); } catch (error) { console.warn(`[opencode] shared serve restart after an OpenCode update failed: ${error?.message || error}`); }
+        let restarted = false;
+        try { restarted = (await takeoverOpencodeServer()) !== false; } catch (error) { console.warn(`[opencode] shared serve restart after an OpenCode update failed: ${error?.message || error}`); }
+        if (!restarted) return plan;
       }
+    }
+    // A session's serve is stopped only once a serve of the new program has answered (the shared one above, or one a
+    // new session or run started): until then it keeps working on the earlier program.
+    if (!_ocpAnsweredBuilds.has(current)) return plan;
+    for (const termId of plan.isolated) {
+      console.log(`[ocp-iso] OpenCode on disk changed: stopping serve ${String(termId).slice(-8)}, which runs the earlier program (${reason}); its session's next message starts a new one`);
+      stopIsolatedServe(termId);
     }
     return plan;
   })().catch(() => null).finally(() => { _ocpRetireInFlight = null; });
@@ -10166,14 +10127,6 @@ async function freeSharedOpencodePortIfHeld(check) {
   return moveSharedOpencodePort(opencodeProblemText({ check, port: _ocpPort }));
 }
 
-// Why the build's pre-flight refused a start of OpenCode, as one sentence for the panel: the serve it names and what
-// was found, without the paragraph about native browsers that leads the boundary's own message.
-function opencodePreflightRefusalText(err) {
-  const text = String(err?.message || 'OpenCode build verification failed.');
-  const at = text.indexOf('Blocking: ');
-  return at >= 0 ? `OpenCode was not started. ${text.slice(at + 'Blocking: '.length)}` : text;
-}
-
 // Tell every OpenCode panel that OpenCode cannot be used, and why.
 function reportOpencodeProblem(problem) {
   _ocpProblem = problem || 'OpenCode could not be started.';
@@ -10204,7 +10157,11 @@ async function ensureOpencodeServer({ allowDuringHistoryClear = false } = {}) {
     return false;
   }
   _ocpProblem = null;
-  _ocpStartRefusal = null;
+  // A major newer than the ones SynaBun was checked against is started all the same; the log says so once per version.
+  if (detected.warning && _ocpWarnedVersion !== detected.version) {
+    _ocpWarnedVersion = detected.version;
+    console.warn(`[opencode] ${detected.warning}`);
+  }
   // A serve already running is adopted when it answers SynaBun: only to the password SynaBun gave it, and only
   // as a version SynaBun drives (checkOpencodeServer). A serve an earlier SynaBun left running (on this port or any other it used) goes before anything here is
   // adopted, and its port with it.
@@ -10268,9 +10225,9 @@ async function ensureOpencodeServer({ allowDuringHistoryClear = false } = {}) {
           shell: false,
         });
         _ocpProc = proc;
-        _ocpServeFileKey = opencodeBinaryFileKey(launch.nativeServe?.identity);
+        _ocpServeFileKey = opencodeBinaryFileKey(launch.binary);
         // On record from its spawn: a crash of SynaBun from here on does not leave it running for good.
-        tracked = trackOpencodeServe(proc, { kind: 'shared', id: 'shared', port: _ocpPort, token, nativeWebSocketSafe: launch.nativeWebSocketSafe, nativeServe: launch.nativeServe });
+        tracked = trackOpencodeServe(proc, { kind: 'shared', id: 'shared', port: _ocpPort, token });
         const readPassword = servePasswordReader();
         const outLog = createServeLogRedactor(line => console.log(`[opencode:stdout] ${line.trim()}`));
         const errLog = createServeLogRedactor(line => console.log(`[opencode:stderr] ${line.trim()}`));
@@ -10309,17 +10266,9 @@ async function ensureOpencodeServer({ allowDuringHistoryClear = false } = {}) {
           broadcastToOpencodeV2Clients({ type: 'server:status', status: 'offline', port: _ocpPort });
         });
       } catch (err) {
-        console.error(`[opencode] Failed to spawn: ${err.message}`);
-        // A MoreLogin check that refused this start: the panel says why instead of staying silently offline.
-        if (err?.sharedPreflight) {
-          _ocpStartRefusal = err;
-          reportOpencodeProblem(err.message);
-        } else if (err?.code === 'NATIVE_SERVE_UNVERIFIED') {
-          // The build's pre-flight refused this start (lib/opencode-native-boundary.js prepareBuild): said to the
-          // panel too, which was silently offline. One that only got no answer is `transient`, tried again at boot.
-          _ocpStartRefusal = err;
-          reportOpencodeProblem(opencodePreflightRefusalText(err));
-        }
+        // The program itself could not be started (not there any more, not executable): said to the panel, which
+        // would otherwise be silently offline.
+        reportOpencodeProblem(`OpenCode could not be started: ${sanitizeLaunchText(err?.message || 'the program did not start')}`);
         return 'not-spawned';
       }
       const isGone = () => procExited || proc.exitCode != null || proc.signalCode != null;
@@ -10337,7 +10286,7 @@ async function ensureOpencodeServer({ allowDuringHistoryClear = false } = {}) {
           if (isGone()) { exitedEarly = true; break; }
           // Only SynaBun's own process counts (the spawned one, or one it started): another server that took the
           // port meanwhile answers for itself.
-          if (await tracked.answering({ password: _ocpPassword }) !== 'foreign') return 'ready';
+          if (await tracked.answering() !== 'foreign') { noteOpencodeBuildAnswered(_ocpServeFileKey); return 'ready'; }
           if (_ocpProc === proc) _ocpProc = null;
           killIsolatedServeProcess(proc);
           await endOpencodeChild(proc);
@@ -10906,7 +10855,8 @@ app.delete('/api/opencode/history', async (req, res) => {
 // What OpenCode is installed (the resolver's `--version`, cached by the file) and whether SynaBun drives it:
 // Settings shows the version, or the sentence that says why not and how to get OpenCode 2 (`code`, `minimum` and
 // `commands` let it word that in the page's language; `reason` is the server's English one).
-// `supported` is true for a version SynaBun drives, false for one it refuses (`code` says why), null while the
+// `supported` is true for a version SynaBun drives (with `code` 'newer' and a `warning` for a major it was not
+// checked against, which it starts all the same), false for one it refuses (`code` says why), null while the
 // version is not known (a command line in Settings, a `--version` that could not be read): the serve's own
 // answer decides when it starts.
 function opencodeInstallStateOf(detected) {
@@ -10920,6 +10870,8 @@ function opencodeInstallStateOf(detected) {
     minimum: OPENCODE_MIN_VERSION,
     commands: opencodeInstallCommands(process.platform),
     ...(refused ? { code: detected.code || null, reason: detected.reason } : {}),
+    // A major SynaBun was not checked against (OpenCode 3 and later): started, and said as a warning.
+    ...(!refused && detected.supported === true && detected.warning ? { code: detected.code || 'newer', warning: detected.warning } : {}),
   };
 }
 
@@ -15381,7 +15333,7 @@ app.post('/api/loop/launch', async (req, res) => {
       if (acq.error) {
         loopLog(terminalSessionId, 'launch:browser', 'ABORT: browser acquisition failed — returning 500', { error: acq.error });
         forgetRunMoreLoginProfile(terminalSessionId);
-        return res.status(acq.code === PROFILE_NOT_ALLOWED ? 403 : 500).json({ error: acq.error, ...(acq.code ? { code: acq.code, offenders: acq.offenders } : {}) });
+        return res.status(acq.code === PROFILE_NOT_ALLOWED ? 403 : 500).json({ error: acq.error, ...(acq.code ? { code: acq.code } : {}) });
       }
       browserSessionId = acq.browserSessionId;
       browserTabId = acq.browserTabId;
@@ -15867,7 +15819,7 @@ app.post('/api/loop/recover-browser', async (req, res) => {
     if (acq?.code === 'MORELOGIN_CLOSED_OUTSIDE') {
       return res.status(409).json(closedOutsideAnswer(acq));
     }
-    if (acq) return res.status(500).json({ error: acq.error, ...(acq.code ? { code: acq.code, offenders: acq.offenders } : {}), ...(acq.needsUser ? { needsUser: true } : {}) });
+    if (acq) return res.status(500).json({ error: acq.error, ...(acq.code ? { code: acq.code } : {}), ...(acq.needsUser ? { needsUser: true } : {}) });
     res.status(err.status || 500).json({ error: err.message, ...(err.code ? { code: err.code, problems: err.problems } : {}) });
   }
 });
@@ -18774,7 +18726,7 @@ app.post('/api/agents/launch', async (req, res) => {
       if (acq.error) {
         forgetRunMoreLoginProfile(`agent:${agentId}`);
         console.warn(`[agent] Browser tab acquire failed: ${acq.error}`);
-        return res.status(acq.code === PROFILE_NOT_ALLOWED ? 403 : 500).json({ error: `Could not start browser session for this automation: ${acq.error}`, ...(acq.code ? { code: acq.code, offenders: acq.offenders } : {}) });
+        return res.status(acq.code === PROFILE_NOT_ALLOWED ? 403 : 500).json({ error: `Could not start browser session for this automation: ${acq.error}`, ...(acq.code ? { code: acq.code } : {}) });
       }
       browserSessionId = acq.browserSessionId;
       browserTabId = acq.browserTabId;
@@ -19626,20 +19578,6 @@ const cliInstaller = createCliInstaller({
 app.use('/api/cli/install', createCliInstallApi({ installer: cliInstaller, isGuestRequest, port: () => PORT, log: (line) => console.warn(line) }));
 // Settings beside the CLIs: the Git Bash Claude Code gets on Windows, its download and a new look (lib/git-bash/).
 app.use('/api/cli/git-bash', createGitBashApi({ manager: gitBash, isGuestRequest, port: () => PORT, onRecheck: async () => { syncGitBashSettings(); } }));
-// Settings → Executable paths → Verify OpenCode: the serves SynaBun runs, each one's runtime authentication check
-// (lib/opencode-serve-probe.js through nativeServeBoundary), a check again on request, and the OpenCode SynaBun would
-// start with what is known about that build.
-app.use('/api/cli/opencode-serves', createOpencodeServeVerifyApi({ boundary: nativeServeBoundary, isGuestRequest, port: () => PORT,
-  executable: () => {
-    if (configuredCommandLine('opencode')) return { commandLine: true, path: null, version: null, policy: 'command-line', verdict: null };
-    const found = cliResolver.launcher('opencode');
-    if (!found.path) return { commandLine: false, path: null, version: null, policy: 'missing', verdict: null };
-    const policy = nativeServeVersionPolicy(found.version);
-    const key = opencodeBinaryKey(opencodeBinaryIdentity(found.launchPath || found.path), policy.version);
-    const known = key ? nativeServeBoundary.buildVerdict(key) : null;
-    return { commandLine: false, path: found.path, version: policy.version || found.version || null, knownGood: policy.knownGood,
-      policy: policy.ok ? 'ok' : policy.reason, verdict: known ? { ok: known.ok, failed: known.failed || null, detail: known.detail || null, at: known.at || null } : null };
-  } }));
 
 // ═══════════════════════════════════════════
 // FULL SYSTEM BACKUP & RESTORE
@@ -20371,7 +20309,7 @@ const editorCompletionServe = createOpencodeCompletionEngine({
   // On record from its spawn (spawnServe), its record gone with its process: a crash of SynaBun does not leave it
   // running. Once something answers on its port: is it this start's own serve ('foreign': another server took the
   // port, which the engine leaves running while it tries another)?
-  trackServe: ({ proc, password }) => editorCompletionServeTracks.get(proc)?.answering({ password }),
+  trackServe: ({ proc }) => editorCompletionServeTracks.get(proc)?.answering(),
   // As the isolated serves are started (opencodeServeLaunch): the CLI the resolver found, through the login shell,
   // with the password OpenCode prints privately for this start; its start waits its turn among every serve SynaBun starts
   // (one OpenCode database cannot be opened by two serves at once).
@@ -20383,7 +20321,7 @@ const editorCompletionServe = createOpencodeCompletionEngine({
     const token = opencodeServeRecords.newToken();
     const launch = await opencodeServeLaunch(port, { env: { ...env, [SERVE_TOKEN_ENV]: token }, passwordFrom: 'stdout' });
     const proc = spawn(launch.command, launch.args, { stdio: ['ignore', 'pipe', 'pipe'], ...launch.options, cwd, detached: false, shell: false, windowsHide: true });
-    editorCompletionServeTracks.set(proc, trackOpencodeServe(proc, { kind: 'completion', id: 'editor-complete', port, token, nativeWebSocketSafe: launch.nativeWebSocketSafe, nativeServe: launch.nativeServe }));
+    editorCompletionServeTracks.set(proc, trackOpencodeServe(proc, { kind: 'completion', id: 'editor-complete', port, token }));
     const outLog = createServeLogRedactor(line => console.log(`[editor-complete:out] ${line.trim().slice(0, 500)}`));
     const errLog = createServeLogRedactor(line => console.log(`[editor-complete:err] ${line.trim().slice(0, 500)}`));
     proc.stdout?.on('data', d => outLog.push(d));
@@ -21358,7 +21296,6 @@ app.post('/api/morelogin/start', async (req, res) => {
     // profile itself is how it is fixed, and goes on. The owner's Start is never asked.
     const failedBar = startOwner ? runProfileSwitchRefusal(startOwner, { envId: String(envId), name: _moreLoginEnvNames.get(String(envId)) || null, resolved: true }, { action: 'start' }) : null;
     if (failedBar) return refuseProfileSwitchAfterFailure(res, failedBar);
-    nativePreflightProfiles.add(String(envId));
     // The run's own profile (its pin, else the MoreLogin default) that fails to start here bars it from switching, as a
     // failed browser start does (acquireSharedBrowserTab).
     const ownProfile = startOwner ? runEffectiveProfile(startOwner) : null;
@@ -30386,8 +30323,6 @@ const _moreLoginStoppedBySynaBun = new Map();
 /**
  * A MoreLogin profile session's browser context closed (createBrowserSession's context 'close' handler): who closed
  * it, said once. Returns what it decided:
- *   'revoked' — SynaBun's OpenCode serve boundary let go of the context (lib/opencode-native-boundary.js
- *               revokeNativeContext: the profile's window is kept). Never "outside SynaBun", never a mark.
  *   'synabun' — SynaBun closed it: its own teardown (destroyBrowserSession took the session out of the map first) or
  *               POST /api/morelogin/stop in the last minute.
  *   'outside' — nobody in SynaBun: the evidence line (lib/browser-close-evidence.js), and the close is remembered for
@@ -30395,18 +30330,12 @@ const _moreLoginStoppedBySynaBun = new Map();
  *               of MoreLogin's daily launches) until the owner starts it, a new scheduled run fires, or MoreLogin's
  *               daily reset. The runs it orphaned are kept on the mark (their loops end after their turn).
  *   null      — not a MoreLogin profile (a local profile, another browser).
- * Before 2026-11-15 a revocation was reported as closed outside SynaBun: the 21:13:30 and 21:14:22 lines of that night
- * were SynaBun's own (a foreign OpenCode serve failed its check while it was exiting, and the revocation closed every
- * page of P-1 and P-4).
+ * (Until 2026-12-04 an OpenCode serve check could take a profile's context away, 'revoked'; nothing of OpenCode
+ * touches a browser any more.)
  */
-function noteMoreLoginContextClose(session, sessionId, context = session?.context) {
+function noteMoreLoginContextClose(session, sessionId) {
   if (session?._profileMode !== 'morelogin' || !session._mlEnvId || moreLogin.isLocalProfileId(String(session._mlEnvId))) return null;
   const envId = String(session._mlEnvId);
-  const revoked = nativeContextRevocation(context);
-  if (revoked) {
-    console.log(`[morelogin] SynaBun let go of profile ${envId} (session ${sessionId}): the OpenCode serve check revoked its browser context (${revoked.why || 'no reason given'}). Its window was kept open; nobody else closed it, and the runs there attach again without a new start`);
-    return 'revoked';
-  }
   if (browserSessions.get(sessionId) !== session || session._tearingDown
     || Date.now() - (_moreLoginStoppedBySynaBun.get(envId) || 0) < 60_000) return 'synabun';
   const owners = [...(session._loopOwned || [])];
@@ -30901,7 +30830,7 @@ function noteMoreLoginContextClose(session, sessionId, context = session?.contex
       ]);
       const resolveDesktopBinary = () => desktopBuild.resolveHelperBinary({ dataHome: DATA_HOME, compile: false });
       const desktopLog = (message, level) => assistantLog('desktop', level && level !== 'info' ? `[${level}] ${message}` : message);
-      const desktopManager = process.platform === 'darwin' || process.platform === 'win32'
+      const desktopManager = desktopPlatform().supported
         ? createDesktopHelperManager({ resolveBinary: resolveDesktopBinary, log: desktopLog })
         : null;
       // computer_ax intent + press by intent (docs/computer-use.md): the compiled
@@ -33937,6 +33866,9 @@ const extensionAdapter = createExtensionAdapter({
   htmlToMarkdown: html => nhm.translate(html),
   selected: req => loadBrowserConfig().connectMode === 'extension' && !runMoreLoginPin(browserCaller(req).id),
   ensureConnected: options => extensionLauncher.ensure(options),
+  // The automatic raise of WhatsApp tabs (Browser Bridge 1.8.0) steps aside while computer use sees the owner typing or
+  // moving the mouse (its only "user active" signal, read while its desktop helper runs).
+  userActive: () => !!_desktopControlProbe?.()?.userActiveUntil,
 });
 // The extension folder the owner loads (DATA_HOME/browser-extension/unpacked). Its files are the one package this
 // release pins (lib/browser-extension-pin.js), downloaded from synabun.ai and verified (lib/browser-extension-package.js):
@@ -34601,7 +34533,6 @@ async function acquireSharedBrowserTab({ requestedBrowserSessionId = null, owner
     }
 
     if (!browserSessionId) {
-      if (createError?.sharedPreflight) return createError;
       // The run's own profile (its pin, else the MoreLogin default) failed to start or connect in this run: from now on
       // it may not move to another profile (POST /api/morelogin/use answers 409 PROFILE_FAILED_NO_SWITCH) until that
       // profile connects again for it (below), the owner moves it, or it ends (lib/morelogin-profile-failures.js).
@@ -34639,7 +34570,7 @@ async function acquireSharedBrowserTab({ requestedBrowserSessionId = null, owner
           : createError
           ? `Could not start the shared browser session: ${createError.error}${profileAdvice ? `${/[.!?]$/.test(String(createError.error || '').trim()) ? '' : '.'} ${profileAdvice}` : ''}`
           : 'Could not start the shared browser session. Open Browser Settings and verify the selected profile can launch.',
-        ...(createError?.code ? { code: createError.code, offenders: createError.offenders } : {}),
+        ...(createError?.code ? { code: createError.code } : {}),
         ...(createError?.needsUser ? { needsUser: true } : {}),
         ...(createError?.resetAt ? { resetAt: createError.resetAt } : {}),
         ...(_launch ? { _launch } : {}),
@@ -36169,50 +36100,17 @@ async function installMoneyGuardRoute(ctx) {
 // ── SynaBun's own OpenCode serves: never opened by the automation browser ──
 // A serve's API changes a session's rules and moves it to another folder, and a page that knew a serve's password could
 // use it (OpenCode 2 accepts any http://localhost:* and http://127.0.0.1:* origin), outside every sandbox a worker's
-// shell is in. HTTP to live serve ports (any host, including redirect hops) is
-// still aborted. Managed contexts also block WS through Playwright. MoreLogin
-// retains native WS only behind the verified server authentication boundary and
-// credentials confined to this server, never an environment, page or log.
-// Records of serves this server did not start that may still run: each one could answer a page's WebSocket.
-function unverifiedServeRecords() {
-  return opencodeServeRecords.list().filter(record =>
-    !opencodeServeRecords.ownedHere(record) && opencodeServeRecords.verifySync(record) !== 'gone')
-    .map(record => ({ ...record, claimable: (() => { try { return opencodeServeRecords.claimable(record); } catch { return false; } })() }));
-}
-const NATIVE_SERVE_WAIT_MS = Number(process.env.SYNABUN_NATIVE_SERVE_WAIT_MS) || 20_000;
-const NATIVE_SERVE_SWEEP_MS = Number(process.env.SYNABUN_NATIVE_SERVE_SWEEP_MS) || 10_000;
-// Left of a request's deadline for the answer itself (a browser request is answered within BROWSER_REQUEST_MAX_MS,
-// 120 s, lib/browser-execution.js; the MCP client waits 150 s for a create, SESSION_CREATE_TIMEOUT).
-const NATIVE_SERVE_REPLY_MARGIN_MS = 5_000;
-// Before refusing, repair what SynaBun can itself, bounded: stop the serves an ended SynaBun left running (the records'
-// own sweep, which signals only a provably-SynaBun process whose owner has ended; at most NATIVE_SERVE_SWEEP_MS, in the
-// background while the rest is read) and wait for SynaBun's own verified serves still starting (at most
-// NATIVE_SERVE_WAIT_MS), both inside the request's deadline. The context is held by the boundary from before the
-// first look (nativeServeBoundary.attach), so no unverified serve starts meanwhile. Nothing is cached: every attempt
-// reads the live state again. Authentication is never relaxed: what is left is named.
-async function protectNativeServeContext(ctx, { deadline = Infinity, signal = null } = {}) {
-  try {
-    return await nativeServeBoundary.attach(ctx, {
-      state: () => ({ ports: [...liveOpencodeServePorts()], unverifiedRecords: unverifiedServeRecords() }),
-      sweep: () => opencodeServeRecords.sweep(),
-      waitMs: NATIVE_SERVE_WAIT_MS, sweepMs: NATIVE_SERVE_SWEEP_MS,
-      deadline: Number.isFinite(deadline) ? deadline - NATIVE_SERVE_REPLY_MARGIN_MS : Infinity, signal,
-    });
-  } catch (error) {
-    if (error?.offenders) console.warn(`[browser] native serve boundary refused: ${JSON.stringify(error.offenders)}`);
-    throw error;
-  }
-}
+// shell is in. So a page's HTTP request to a live serve port (any host, including redirect hops) is aborted, and a
+// managed context's WebSocket to one is closed (Playwright routing). A MoreLogin (native) context keeps its own
+// WebSockets: routing them would replace WebSocket on every page of the owner's profile, and a serve answers one
+// only to the password it made for its launch, which no page holds.
+// This is a rule about the addresses a page opens and nothing else: installing it asks nothing of any serve, waits
+// for none, and never refuses or takes away a browser because of one (the "native serve boundary" that did was
+// removed on 2026-12-04, with its check of every serve and of the OpenCode serves SynaBun did not start).
 
-// The answer a failed browser start gives its caller: the sentence, and for the native serve boundary its code and
-// the serves it names (narrowed: never a token or a whole record).
+// The answer a failed browser start gives its caller: the sentence and, where the caller acts on it, its code.
 function browserStartFailure(err) {
   const out = { error: err?.message || String(err) };
-  if (err?.sharedPreflight) {
-    return { error: `Shared OpenCode build verification blocked browser acquisition. ${out.error}`,
-      sharedPreflight: true, code: err.code, offenders: err.offenders.map(({ envId, reason }) => ({ envId, reason })) };
-  }
-  if (err?.code === 'NATIVE_SERVE_UNVERIFIED') { out.code = err.code; out.offenders = narrowOffenders(err.offenders); }
   if (err?.code === 'MORELOGIN_NOT_CHROMIUM' || err?.code === 'MORELOGIN_NOT_DEVTOOLS') out.code = err.code;
   // MoreLogin refused the start (a plan limit, …): the user has to act, a retry or another run hits the same answer.
   if (err?.code === 'MORELOGIN_START_REFUSED') {
@@ -36233,35 +36131,20 @@ function browserStartFailure(err) {
   return out;
 }
 
-async function installServePortGuard(ctx, { deadline = Infinity, signal = null } = {}) {
+async function installServePortGuard(ctx) {
   if (!ctx || ctx.__servePortGuardInstalled) return;
-  // routeWebSocket installs page bindings and replaces WebSocket on navigation,
-  // even with an empty matcher. Native contexts rely on the verified server's
-  // authentication; never silently route or drop protection for unknown serves.
-  const native = usesNativeBrowserNetworkGuard(ctx);
   const refused = (url) => { try { return !!browserServePortDenial(url?.href ?? url, liveOpencodeServePorts()); } catch { return false; } };
-  const installRule = () => setBrowserNetworkRule(ctx, 'serve-port', {
-    patterns: SERVE_PORT_PATTERNS,
-    decide: request => refused(request.url) ? { abort: true } : null,
-  });
-  if (native) {
-    // Held first (assertLaunch refuses an unverified start from here on), then the HTTP rule, then the bounded check.
-    // Warm the selected build before reserving/admitting this context. An existing attached context refuses a
-    // new build here; its pre-flight must never be exposed through MoreLogin's 0.0.0.0 bypass.
-    await opencodeServeLaunch(0, { preflightOnly: true });
-    const release = nativeServeBoundary.reserve(ctx);
-    try { await installRule(); } catch (error) {
-      release();
-      throw new Error(`Failed to install the OpenCode serve guard: ${error.message}`);
-    }
-    await protectNativeServeContext(ctx, { deadline, signal });
-    ctx.__servePortGuardInstalled = true;
-    return;
-  }
   try {
-    await installRule();
-    if (typeof ctx.routeWebSocket !== 'function') throw new Error('WebSocket routing is unavailable');
-    await ctx.routeWebSocket(refused, ws => Promise.resolve(ws.close({ code: 1008, reason: 'SynaBun: not an address the browser opens' })).catch(() => {}));
+    await setBrowserNetworkRule(ctx, 'serve-port', {
+      patterns: SERVE_PORT_PATTERNS,
+      decide: request => refused(request.url) ? { abort: true } : null,
+    });
+    // routeWebSocket installs page bindings and replaces WebSocket on navigation, even with an empty matcher: never
+    // on a native (MoreLogin) context.
+    if (!usesNativeBrowserNetworkGuard(ctx)) {
+      if (typeof ctx.routeWebSocket !== 'function') throw new Error('WebSocket routing is unavailable');
+      await ctx.routeWebSocket(refused, ws => Promise.resolve(ws.close({ code: 1008, reason: 'SynaBun: not an address the browser opens' })).catch(() => {}));
+    }
     ctx.__servePortGuardInstalled = true;
   } catch (error) {
     throw new Error(`Failed to install the OpenCode serve guard: ${error.message}`);
@@ -36660,7 +36543,6 @@ async function createBrowserSession(options = {}) {
       await waitOutProfileRestart(envId);
       // requireCdp: a Firefox-type profile has no DevTools endpoint and is refused, before it is started when
       // MoreLogin says what it is up front.
-      nativePreflightProfiles.add(String(envId));
       // `moreloginStartGuard` (acquireSharedBrowserTab): the run's own reason not to spend a launch. Asked only when
       // MoreLogin says the profile is not running. A profile closed outside SynaBun is refused by startProfile for
       // everybody but `moreloginAfterOutsideClose` ('owner': the owner's page; 'schedule': a new scheduled firing).
@@ -37041,7 +36923,7 @@ async function createBrowserSession(options = {}) {
     const startServeDenial = browserServePortDenial(startUrl, liveOpencodeServePorts());
     if (startServeDenial) throw new Error(startServeDenial);
     await installMoneyGuardRoute(context);
-    await installServePortGuard(context, { deadline: options.browserRequest?.deadline, signal: options.browserRequest?.signal });
+    await installServePortGuard(context);
     if (typeof _pageSession !== 'undefined') {
       const marked = await _pageSession.markWorkerBrowserContext(context, { port: PORT, hostNames: machineNames.names() });
       if (!marked) throw new Error('Cannot protect browser owner authority: local worker marker failed');
@@ -37209,10 +37091,10 @@ async function createBrowserSession(options = {}) {
     context.on('close', () => {
       const orphanedLoops = session._loopOwned?.size > 0 ? [...session._loopOwned] : [];
       console.log(`Browser context closed for session ${sessionId}${session._agentOwnedSet?.size ? ` (agent-owned: ${[...session._agentOwnedSet].join(',')})` : ''}${orphanedLoops.length ? ` (orphaning loops: ${orphanedLoops.map(logOwnerId).join(', ')})` : ''}`);
-      // A MoreLogin profile's browser went away: who closed it (SynaBun's own revocation or teardown, or somebody
+      // A MoreLogin profile's browser went away: who closed it (SynaBun's own teardown, or somebody
       // else: then one line of evidence, and the runs it orphaned do not start it again). The profile is never
       // reopened from here (each start spends one of MoreLogin's daily launches).
-      try { noteMoreLoginContextClose(session, sessionId, context); } catch { /* the close goes on */ }
+      try { noteMoreLoginContextClose(session, sessionId); } catch { /* the close goes on */ }
       session.screencastActive = false;
       detachScreencastFrameHandler(session);
       // Stop autosave interval
@@ -38814,7 +38696,7 @@ app.post('/api/browser/sessions', async (req, res) => {
       try {
         result = await createBrowserSession({
           url, width, height, screenWidth, screenHeight, deviceScaleFactor, timezone, _realHeaders,
-          // Its deadline bounds the native serve check (installServePortGuard) inside the caller's timeout.
+          // The request's deadline and cancellation: a launch whose caller has gone is not handed over.
           browserRequest: req.browserRequest,
           // Optional per-session override to target a specific MoreLogin env (multi-identity)
           ...(connectMode === 'morelogin' ? { connectMode } : {}),
@@ -38865,7 +38747,7 @@ app.post('/api/browser/sessions', async (req, res) => {
     console.error('Browser session create error:', err.message);
     const acq = err?.acquisition;
     if (acq?.code === 'MORELOGIN_CLOSED_OUTSIDE') return res.status(409).json(closedOutsideAnswer(acq));
-    if (acq) return res.status(500).json({ error: acq.error, ...(acq.code ? { code: acq.code, offenders: acq.offenders } : {}), ...(acq.needsUser ? { needsUser: true } : {}) });
+    if (acq) return res.status(500).json({ error: acq.error, ...(acq.code ? { code: acq.code } : {}), ...(acq.needsUser ? { needsUser: true } : {}) });
     const failure = browserStartFailure(err);
     if (failure.code === 'MORELOGIN_CLOSED_OUTSIDE') return res.status(409).json(closedOutsideAnswer(failure));
     res.status(500).json(failure);
@@ -38937,7 +38819,7 @@ app.post('/api/browser/acquire', async (req, res) => {
     const acq = err?.acquisition;
     // The profile was closed outside SynaBun and SynaBun does not reopen it: 409, the user acts (never a replacement).
     if (acq?.code === 'MORELOGIN_CLOSED_OUTSIDE') return res.status(409).json(closedOutsideAnswer(acq));
-    if (acq) return res.status(500).json({ error: acq.error, ...(acq.code ? { code: acq.code, offenders: acq.offenders } : {}), ...(acq.needsUser ? { needsUser: true } : {}) });
+    if (acq) return res.status(500).json({ error: acq.error, ...(acq.code ? { code: acq.code } : {}), ...(acq.needsUser ? { needsUser: true } : {}) });
     res.status(err.status || 500).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
   }
 });
@@ -39442,6 +39324,33 @@ app.post('/api/browser/sessions/:id/reload', async (req, res) => {
       ...(recovery && { tabRecovered: !!recovery.recovered }),
       ...(recovery?.sessionInvalidated && { sessionInvalidated: true }),
       ...(recovery?.wedgedTabRetired && { wedgedTabRetired: true }),
+    });
+  }
+});
+
+// POST …/front — browser_session action "front": make the caller's own tab the selected tab of its window, so its page
+// is visible (lib/browser-tab-front.js). Only on request: create and navigate keep opening tabs in the background.
+// getTargetPage hands an automation its own tab and nothing else (404 otherwise). Page.bringToFront also raises the
+// browser window (and on macOS may switch the Space); the answer carries the page's visibilityState afterwards.
+// `raise` (the Browser Bridge's 1.8.0 option to restore and focus the window) is accepted here and changes nothing:
+// Page.bringToFront already activates the window.
+// Nothing here recovers a lost tab: bringing a blank replacement forward would help nobody.
+app.post('/api/browser/sessions/:id/front', async (req, res) => {
+  const session = browserSessions.get(req.params.id);
+  if (!session) return res.status(404).json({ error: 'Session not found' });
+  const routed = getTargetPage(session, req);
+  if (!routed) return res.status(404).json({ error: `Tab ${req.body?.tabId} not found in session` });
+  try {
+    const front = await runBrowserRequest(req, () => bringTabToFront(routed.page), 15_000);
+    console.log(`[browser] Brought tab ${routed.tabId} of session ${req.params.id} to the front (visibilityState ${front.before} → ${front.visibilityState})`);
+    res.json({ ok: true, tabId: routed.tabId, url: routed.page.url(), ...front });
+  } catch (err) {
+    const status = err.code === 'TAB_NOT_VISIBLE' ? 409 : err.code === 'TAB_CLOSED' ? 410 : err.code === 'FRONT_UNSUPPORTED' ? 501 : 502;
+    res.status(err.code === 'BROWSER_OPERATION_TIMEOUT' ? 504 : status).json({
+      ok: false, error: err.message, code: err.code || 'FRONT_FAILED', tabId: routed.tabId,
+      ...(err.visibilityState && { visibilityState: err.visibilityState }),
+      ...(err.before && { before: err.before }),
+      ...(err.selected && { selected: true }),
     });
   }
 });
@@ -41436,7 +41345,7 @@ const httpServer = app.listen(PORT, async () => {
   // user having to click Start each time.
   try {
     markActivity('startup:opencode-serve');
-    const ready = await startOpencodeAtBoot(() => ensureOpencodeServer(), () => _ocpStartRefusal);
+    const ready = await ensureOpencodeServer();
     if (ready) console.log(`  OpenCode:  auto-started on :${_ocpPort}`);
     else console.log('  OpenCode:  auto-start skipped (binary missing or failed to launch)');
   } catch (err) {

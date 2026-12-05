@@ -11,8 +11,9 @@
 //   describeOpencodeInstall(installed, { th, tx })   → { tone, status, html, text }
 //
 // `installed` is `{ installed, version, supported, code, path, minimum, commands }`: `supported`
-// is true for a version SynaBun drives, false for one it refuses (`code` says why: 'opencode1',
-// 'outdated', 'newer'), null while the version is not known (a command line, a version that could
+// is true for a version SynaBun drives (with `code` 'newer' for an OpenCode 3 or later: started, with
+// a warning that SynaBun was not checked against it), false for one it refuses (`code` says why:
+// 'opencode1', 'outdated'), null while the version is not known (a command line, a version that could
 // not be read: the serve's own answer decides when it starts). `th(key, html)` and `tx(key, params)`
 // are the kit's: `th` escapes the string and puts raw HTML in its `{names}` (every value here is
 // escaped first), `tx` gives the plain text, for a toast.
@@ -24,8 +25,8 @@ const code = (text) => `<code class="stg-code">${esc(text)}</code>`;
 const REFUSAL_KEYS = {
   opencode1: 'settings.redesign.opencode.refusal.opencode1',
   outdated: 'settings.redesign.opencode.refusal.outdated',
-  newer: 'settings.redesign.opencode.refusal.newer',
 };
+const NEWER_KEY = 'settings.redesign.opencode.newerWarning';
 const UPDATE_COMMAND = 'opencode upgrade';
 
 /** "2.1.4" from "opencode v2.1.4" (a prerelease kept whole), as the server's own sentence shows it. */
@@ -75,6 +76,20 @@ export function describeOpencodeInstall(installed, { th, tx }) {
       status: 'notSupported',
       html: th(key, { path: code(path), version: esc(version), commands: commands.html, update: code(UPDATE_COMMAND), minimum: esc(minimum) }),
       text: tx(key, { path, version, commands: commands.text, update: UPDATE_COMMAND, minimum }),
+    };
+  }
+  // A refusal this page has no string for (a server from before 2026-12-04 still refuses OpenCode 3, and `public/`
+  // reloads before `lib/` restarts): the sentence the server sent, as it is.
+  if (installed.supported === false && typeof installed.reason === 'string' && installed.reason.trim()) {
+    return { tone: 'warn', status: 'notSupported', html: esc(installed.reason), text: installed.reason };
+  }
+  // A major SynaBun was not checked against: it runs, so no status word; the note says what to expect.
+  if (installed.supported === true && installed.code === 'newer' && version) {
+    return {
+      tone: 'warn',
+      status: null,
+      html: th(NEWER_KEY, { version: esc(version), path: code(path) }),
+      text: tx(NEWER_KEY, { version, path }),
     };
   }
   if (installed.supported === true && version) {

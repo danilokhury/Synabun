@@ -43,6 +43,17 @@ function browserOf(browser, context) {
 const backgroundPages = new WeakSet();
 // Their DevTools target ids, as Target.createTarget answered them.
 const backgroundTargetIds = new WeakMap();
+// Per context, the tab last brought to the front on request (lib/browser-tab-front.js) and the pages open then.
+const broughtToFront = new WeakMap();
+
+/**
+ * Record that `page` was made the selected tab of its window (browser_session "front"), for selectedTabReading:
+ * it holds the selection until a tab opened the usual way after it takes it.
+ */
+export function noteBroughtToFront(page) {
+  const context = page.context();
+  broughtToFront.set(context, { page, before: new WeakSet(context.pages()) });
+}
 
 /**
  * The DevTools target id of a page: the one it was created with here, else asked of the browser (given up after
@@ -138,7 +149,10 @@ export async function openBackgroundPage(browser, context, { timeoutMs = 5000, b
  * read from the order tabs were opened in: a tab opened the usual way takes the
  * selection, one opened by openBackgroundPage does not. `likely` is the newest
  * open tab of the context that was not opened in the background; `unlikely` a
- * tab with a newer such tab, or one opened in the background. It is an
+ * tab with a newer such tab, or one opened in the background. A tab brought to the
+ * front on request (noteBroughtToFront) is `likely` (basis `brought-to-front`)
+ * and every other tab of its context `unlikely`, until a tab is opened there the
+ * usual way. It is an
  * inference, checked against a real window in Chromium 147 only
  * (tests/browser-screenshot-window.browser.mjs): a tab the user selects by hand,
  * the selected tab closing next to a background tab, or a second window make it
@@ -149,6 +163,11 @@ export function selectedTabReading(page) {
     const open = page.context().pages().filter((other) => !other.isClosed?.());
     const at = open.indexOf(page);
     if (at < 0) return { reading: 'unknown', basis: 'not-in-context' };
+    // A tab brought to the front on request is the selected one until a tab opened the usual way after that.
+    const front = broughtToFront.get(page.context());
+    if (front && open.includes(front.page) && !open.some((other) => !front.before.has(other) && !backgroundPages.has(other))) {
+      return front.page === page ? { reading: 'likely', basis: 'brought-to-front' } : { reading: 'unlikely', basis: 'other-tab-brought-to-front' };
+    }
     if (backgroundPages.has(page)) return { reading: 'unlikely', basis: 'opened-in-background' };
     if (open.slice(at + 1).some((other) => !backgroundPages.has(other))) return { reading: 'unlikely', basis: 'newer-tab-open' };
     return { reading: 'likely', basis: 'newest-foreground-tab' };

@@ -95,23 +95,29 @@ export async function handleBrowserWait(args: {
 // ── browser_session ──
 
 export const browserSessionSchema = {
-  action: z.enum(['list', 'status', 'create', 'close']).describe('"list" = the open sessions with your own tabs (id, address, title; your current tab marked), and in the owner\'s everyday browser with full control also the owner\'s open tabs you can take over, "status" = the session and tab your browser calls use now, with its address and whether SynaBun replaced a lost tab, "create" = open a new browser tab of your own (starting the browser if needed) and continue there, "close" = close a session.'),
+  action: z.enum(['list', 'status', 'create', 'close', 'front']).describe('"list" = the open sessions with your own tabs (id, address, title; your current tab marked), and in the owner\'s everyday browser with full control also the owner\'s open tabs you can take over, "status" = the session and tab your browser calls use now, with its address and whether SynaBun replaced a lost tab, "create" = open a new browser tab of your own (starting the browser if needed) and continue there, "close" = close a session, "front" = make your own tab the selected tab of its window so its page is visible (answers its visibilityState); on MoreLogin and the other Playwright browsers this also brings the browser window forward on the user\'s screen (in the owner\'s everyday browser it selects the tab without focusing the window), so call it only right before a step that needs a visible page.'),
   url: z.string().optional().describe('Starting URL for "create" action (default: about:blank).'),
   sessionId: z.string().optional().describe('Session ID for "close" action. Required for close when multiple sessions exist (or pass your tabId).'),
-  tabId: z.string().optional().describe('Your tab id, as the other browser tools take it. "status" / "list": says whether it is still your current tab (a lost tab names the tab that replaced it). "close": closes only this tab of yours; a tab that is not yours is refused and nothing is closed. "create": in the owner\'s everyday browser with full control, the id of one of the owner\'s open tabs that "list" shows: you take that tab over (it becomes yours until you close it, and closing it leaves it open for the owner) instead of opening a new one. Otherwise "create" ignores it and opens a new tab of your own.'),
+  tabId: z.string().optional().describe('Your tab id, as the other browser tools take it. "status" / "list": says whether it is still your current tab (a lost tab names the tab that replaced it). "close": closes only this tab of yours; a tab that is not yours is refused and nothing is closed. "front": the tab of yours to bring to the front (default: your current tab); a tab that is not yours is refused and nothing changes. "create": in the owner\'s everyday browser with full control, the id of one of the owner\'s open tabs that "list" shows: you take that tab over (it becomes yours until you close it, and closing it leaves it open for the owner) instead of opening a new one. Otherwise "create" ignores it and opens a new tab of your own.'),
+  raise: z.boolean().optional().describe('"front" only. In the owner\'s everyday browser (Browser Bridge 1.8.0 or later): when your tab, once selected, still reads hidden (its window minimized or covered), restore and focus that browser window so the page is shown. This brings the browser forward on the user\'s screen, so ask for it only right before a step that needs the page drawn. An older Browser Bridge answers EXTENSION_RELOAD_REQUIRED and nothing changes. On MoreLogin and the other Playwright browsers it is accepted and changes nothing (front already activates the window there). WhatsApp Web tabs get this automatically before each action (see the description).'),
   moreloginProfile: z.string().optional().describe('"create" only: the MoreLogin profile (its id or its name, as the morelogin tool\'s "list" shows it) to work in from now on. The new tab opens in that profile and your later browser calls stay there; the default browser and other sessions are not touched. "default" goes back to the default profile. The same as calling morelogin with action "use" first, with the same rule: only a profile the owner allowed agents to choose (morelogin "list" says which); a refusal for a profile not on that list means tell the user to switch it on in SynaBun\'s Settings, never another profile. Omit it to stay in the profile you work in.'),
 };
 
 export const browserSessionDescription =
-  'Manage browser sessions — list open sessions and your tabs in them, see which tab you work in ("status"), create a new one, or close one (pass your tabId to close only that tab of yours). Use "status" to find your current tab id. When a browser tool\'s answer starts with "Your tab … was lost; a replacement tab … is open", continue in that tab (no create). Use "create" when your browser session or tab was lost (closed, disconnected, "Session not found", "Tab … not found"): it opens a new tab of your own in the SynaBun browser, starting the browser when it is not running, and in a loop or a dispatched run your next browser calls go to it. Only if create fails too, stop and report it; never switch to another browser. To work in a MoreLogin profile other than the default (a second account, while other automations use the default one), pass moreloginProfile to "create" or call morelogin with action "use": your browser tools then drive that profile in a tab of your own and nobody else is moved (only a profile the owner allowed agents to choose; when it is refused as not on the owner\'s list, tell the user to switch it on in SynaBun\'s Settings and stop). Closing a session other automations still use closes only your own tab in it; the session stays open for them. In the owner\'s everyday browser (the extension, full control) "list" also shows the owner\'s open tabs; "create" with one of their ids as tabId takes that tab over.';
+  'Manage browser sessions — list open sessions and your tabs in them, see which tab you work in ("status"), create a new one, or close one (pass your tabId to close only that tab of yours). Use "status" to find your current tab id. When a browser tool\'s answer starts with "Your tab … was lost; a replacement tab … is open", continue in that tab (no create). Use "create" when your browser session or tab was lost (closed, disconnected, "Session not found", "Tab … not found"): it opens a new tab of your own in the SynaBun browser, starting the browser when it is not running, and in a loop or a dispatched run your next browser calls go to it. Only if create fails too, stop and report it; never switch to another browser. To work in a MoreLogin profile other than the default (a second account, while other automations use the default one), pass moreloginProfile to "create" or call morelogin with action "use": your browser tools then drive that profile in a tab of your own and nobody else is moved (only a profile the owner allowed agents to choose; when it is refused as not on the owner\'s list, tell the user to switch it on in SynaBun\'s Settings and stop). Closing a session other automations still use closes only your own tab in it; the session stays open for them. In the owner\'s everyday browser (the extension, full control) "list" also shows the owner\'s open tabs; "create" with one of their ids as tabId takes that tab over. ' +
+  'Your tabs open in the background and stay there (create and navigate never select them), so a page there is hidden (document.visibilityState "hidden") and some pages draw nothing until shown (WhatsApp Web\'s message list). "front" makes your own tab the selected tab of its window and answers the page\'s visibilityState: call it only when a step needs a visible page (right before posting or sending), not by routine. In every browser the tab that was showing in that window (the user\'s or another automation\'s) goes to the background. Side effect on MoreLogin and the other Playwright browsers (Page.bringToFront): it also activates the browser window, so on the user\'s screen the browser comes forward (on macOS it can switch Spaces). In the owner\'s everyday browser (the Browser Bridge extension, 1.7.0 or later) it only selects the tab inside its window (chrome.tabs.update): the window is never focused, raised, restored or moved to another Space, so a page in a minimized or covered window stays hidden, unless you pass raise: true (Browser Bridge 1.8.0): then, only when the selected page still reads hidden, the extension restores and focuses its window (the answer says the window was raised). It fails with TAB_NOT_VISIBLE when the tab was selected but its page still reads hidden (window minimized, covered or hidden, or with raise on another Space; `selected` says whether it is still the selected tab). WhatsApp Web (web.whatsapp.com) is the one automatic exception: in the owner\'s everyday browser, before a click, fill, type, press, upload, evaluate, snapshot, content read or WhatsApp extractor on your own WhatsApp tab, SynaBun checks the page and, when it is hidden, runs front with raise first (a deliberate, WhatsApp-only exception: the browser window may come forward). When that fails the action still runs and its answer ends with a "WhatsApp tab is hidden: …" notice: message rows may be missing. An older Browser Bridge answers EXTENSION_RELOAD_REQUIRED (an older SynaBun UNSUPPORTED_IN_EXTENSION_MODE) and nothing changes: there, browser_screenshot makes your tab the active tab of its window (it may also focus the window on a retry or when the window is minimized), and the tab stays selected afterwards.';
 
 export async function handleBrowserSession(args: {
   action: string;
   url?: string;
   sessionId?: string;
   tabId?: string;
+  raise?: boolean;
   moreloginProfile?: string;
 }) {
+  if (args.raise !== undefined && args.action !== 'front') {
+    return text('raise goes with action "front". Nothing ran.');
+  }
   if (args.moreloginProfile && args.action !== 'create') {
     return text('moreloginProfile goes with action "create" (or call morelogin with action "use"). Nothing ran.');
   }
@@ -203,7 +209,46 @@ export async function handleBrowserSession(args: {
     return text(`Closed session ${resolved.sessionId}`);
   }
 
-  return text(`Unknown action "${args.action}". Use "list", "status", "create", or "close".`);
+  if (args.action === 'front') return bringToFront(args);
+
+  return text(`Unknown action "${args.action}". Use "list", "status", "create", "close", or "front".`);
+}
+
+/**
+ * browser_session front: the caller's own tab (a named one must be listed as its own; none named is its current tab)
+ * made the selected tab of its window. Never opens, recovers or moves a tab.
+ */
+async function bringToFront(args: { sessionId?: string; tabId?: string; raise?: boolean }) {
+  let named = args.sessionId;
+  if (args.tabId) {
+    const status = await ni.browserRouteStatus();
+    if (status.error) return text(`Front failed: ${status.error}`);
+    const owner = status.sessions.find(s => s.tabs.some(t => t.id === args.tabId));
+    if (!owner) {
+      if (isGoneTab(status, args.tabId)) return text(`Tab ${args.tabId} is gone; nothing was brought to the front.${status.current?.open && status.current.tabId ? ` Your current tab is ${status.current.tabId}.` : ''}`);
+      return text(`Front refused: tab ${args.tabId} is not one of your tabs. You can bring only your own tab to the front; nothing changed. Call browser_session with action "status" to see your tab id.`);
+    }
+    if (named && named !== owner.id) return text(`Front refused: your tab ${args.tabId} is in session ${owner.id}, not ${named}; nothing changed.`);
+    named = owner.id;
+  }
+  const resolved = await ni.resolveSession(named, undefined, args.tabId);
+  if ('error' in resolved) return text(resolved.error);
+  const result = await ni.bringTabToFront(resolved.sessionId, resolved.tabId, args.raise === true);
+  const tab = typeof result.tabId === 'string' ? result.tabId : resolved.tabId || '(your current tab)';
+  if (result.error) {
+    const reading = typeof result.visibilityState === 'string' ? ` (visibilityState "${result.visibilityState}")` : '';
+    return text(`Front failed${typeof result.code === 'string' ? ` [${result.code}]` : ''}: ${result.error}${reading}`);
+  }
+  const before = typeof result.before === 'string' && result.before !== 'unknown' ? ` (was "${result.before}")` : '';
+  // The owner's everyday browser selects the tab inside its window and leaves the window alone (chrome.tabs.update);
+  // the Playwright backends' Page.bringToFront also activates the window.
+  // With raise (Browser Bridge 1.8.0) the extension restores and focuses the window only when the page still read hidden.
+  const windowNote = result.raised === true
+    ? 'The page read hidden, so the browser window was restored and focused (raise): it came forward on the user\'s screen.'
+    : result.windowFocused === false
+      ? `The browser window was not focused or brought forward (the tab was selected inside its window only${result.raised === false ? '; raise was not needed' : ''}).`
+      : 'The browser window was brought forward on the user\'s screen.';
+  return text(`Tab ${tab} of session ${resolved.sessionId} is now the selected tab of its window: the page reports visibilityState "${String(result.visibilityState)}"${before}. ${windowNote} It stays selected until another tab is selected; call front again before a later step that needs it visible.`);
 }
 
 /** Lost tabs of the caller's that the route status knows about. */

@@ -164,12 +164,27 @@ export function inventory(value) {
   }
   return value;
 }
-export const COMMANDS = ['create', 'claim', 'release', 'navigate', 'back', 'forward', 'reload', 'snapshot', 'click', 'hover', 'fill', 'type', 'press', 'select', 'scroll', 'wait', 'content', 'screenshot', 'upload', 'download', 'evaluate', 'read', 'revokeTab', 'revokeSite', 'disconnect', 'revoke', 'mode', 'reset', 'selfReload'];
+export const COMMANDS = ['create', 'claim', 'release', 'navigate', 'back', 'forward', 'reload', 'snapshot', 'click', 'hover', 'fill', 'type', 'press', 'select', 'scroll', 'wait', 'content', 'screenshot', 'upload', 'download', 'evaluate', 'read', 'front', 'revokeTab', 'revokeSite', 'disconnect', 'revoke', 'mode', 'reset', 'selfReload'];
 // The first extension version that knows `evaluate` and `wait` with `loadState`. An older one ends the connection on a
 // command it does not know, so the server never sends it one (it answers EXTENSION_RELOAD_REQUIRED itself).
 export const LONG_OPS_SINCE = '1.4.0';
 // The first extension version that reloads itself on the owner's one click (Settings → Update now).
 export const SELF_RELOAD_SINCE = '1.5.0';
+// ── front (1.7.0): the agent's own tab made the selected tab of its window (browser_session action "front") ──
+// chrome.tabs.update(tab, { active: true }) and nothing else: never chrome.windows.update, so the window is neither
+// focused, raised, restored nor moved to the user's Space. The page's visibilityState is read before and after by a
+// fixed function of the extension (readers.js pageVisibility), never by code an agent sends. Full control only: in
+// restricted mode the extension never selects a tab (a tab that already is the selected one is only read). The
+// command carries a tab and no arguments. An older extension ends the connection on a command it does not know, so the
+// server answers EXTENSION_RELOAD_REQUIRED itself (requiredVersion).
+export const FRONT_SINCE = '1.7.0';
+// ── front with `raise` (1.8.0): the one exception to "never chrome.windows.update" ──
+// `args: { raise: true }` (the only argument front takes, and only ever true): when the selected tab's page still reads
+// hidden, the window is restored if minimized and focused (chrome.windows.update(windowId, { focused: true }, plus
+// state 'normal' when minimized)), the page is waited for, and the answer adds `raised` and `windowFocused`. Without
+// it, front is exactly 1.7.0's. A 1.7.0 extension refuses a front with arguments (INVALID_MESSAGE), so the server
+// never sends it one: it answers EXTENSION_RELOAD_REQUIRED itself (requiredVersion), never a front that did not raise.
+export const RAISE_SINCE = '1.8.0';
 // ── Readers (1.5.0): fixed, read-only page functions shipped in the extension ──
 // `read` runs one of READER_IDS in the agent's tab through chrome.scripting.executeScript({ func }) in the isolated
 // world: no page JavaScript, no "Allow User Scripts", no debugger. A reader is named by its id and nothing else; its
@@ -198,6 +213,7 @@ export const READ_TEXT_MAX = 1000000;
 // The extension version an operation needs (null: any paired one). The server answers EXTENSION_RELOAD_REQUIRED itself
 // for an older peer, which would otherwise end the connection on the command or argument it does not know.
 export function requiredVersion(op, args = {}) {
+  if (op === 'front') return args?.raise === true ? RAISE_SINCE : FRONT_SINCE;
   if (op === 'read' || op === 'wait' && args?.loadState === 'domcontentloaded' || op === 'snapshot' && args?.offset !== undefined) return READS_SINCE;
   if (longOp(op, args)) return LONG_OPS_SINCE;
   return null;
@@ -262,10 +278,12 @@ export function command(value) {
     return value;
   }
   const a = value.args; object(a, ['url', 'ref', 'selector', 'nthMatch', 'value', 'text', 'key', 'direction', 'distance', 'maxChars', 'offset', 'timeout', 'state', 'files', 'site', 'fullControl', 'version',
-    'expression', 'body', 'params', 'world', 'frame', 'loadState', 'reader', 'step']);
+    'expression', 'body', 'params', 'world', 'frame', 'loadState', 'reader', 'step', 'raise']);
   if (value.deadline > commandWait(value.op, a)) fail('INVALID_MESSAGE');
   for (const [k, v] of Object.entries(a)) {
     if (k === 'fullControl') { if (typeof v !== 'boolean') fail('INVALID_MESSAGE'); }
+    // `raise` (1.8.0) is front's alone, and only ever true: a front without it is sent without the key.
+    else if (k === 'raise') { if (v !== true || value.op !== 'front') fail('INVALID_MESSAGE'); }
     else if (k === 'version') { if (!Number.isSafeInteger(v) || v < 0) fail('INVALID_MESSAGE'); }
     // A frame of the tab, by Chrome's frame id (0, the default, is the top document).
     else if (k === 'frame') { if (!Number.isSafeInteger(v) || v < 0 || v > 2147483647) fail('INVALID_MESSAGE'); }
@@ -294,6 +312,8 @@ export function command(value) {
   if (value.op === 'upload' && !a.files) fail('INVALID_MESSAGE');
   // History traversal names no destination: it carries a tab and nothing else.
   if (HISTORY.includes(value.op) && (value.tab === null || Object.keys(a).length)) fail('INVALID_MESSAGE');
+  // front likewise: the agent's tab and nothing else (no address), at most with `raise: true` (1.8.0, checked above).
+  if (value.op === 'front' && (value.tab === null || Object.keys(a).some(k => k !== 'raise'))) fail('INVALID_MESSAGE');
   if (a.direction !== undefined && !['up', 'down', 'left', 'right'].includes(a.direction)) fail('INVALID_MESSAGE');
   if (a.state !== undefined && !['visible', 'hidden', 'attached', 'detached'].includes(a.state)) fail('INVALID_MESSAGE');
   // evaluate: exactly one of `expression` (one JavaScript expression; a function it evaluates to is called with the
@@ -362,8 +382,13 @@ export function payload(value) {
     // `errorMessage` and `errorStack` (what the page's script threw). A load-state wait adds `loadState`.
     // read (1.5.0) adds `loading` (a paged extractor's feed showed a loading marker); a snapshot asked with an `offset`
     // adds `snapshotTotal` (characters of the whole snapshot) and `snapshotNext` (the offset of what did not fit).
+    // front (1.7.0) adds `before` and `visibilityState` (the page's document.visibilityState before and after),
+    // `waitedMs`, and with TAB_NOT_VISIBLE `selected` (the tab is the selected one of its window) and `windowState`.
+    // front with `raise` (1.8.0) adds `raised` (chrome.windows.update was called for it) and `windowFocused` (the
+    // window reported itself focused afterwards).
     object(value.result, ['ok', 'code', 'error', 'url', 'title', 'snapshotText', 'mode', 'snapshotId', 'content', 'text', 'base64', 'mimeType', 'tab', 'downloadId', 'files',
-      'value', 'truncated', 'valueLength', 'errorMessage', 'errorStack', 'loadState', 'loading', 'snapshotTotal', 'snapshotNext']);
+      'value', 'truncated', 'valueLength', 'errorMessage', 'errorStack', 'loadState', 'loading', 'snapshotTotal', 'snapshotNext',
+      'before', 'visibilityState', 'waitedMs', 'selected', 'windowState', 'raised', 'windowFocused']);
     if (typeof value.result.ok !== 'boolean') fail('INVALID_MESSAGE');
     for (const [k, v] of Object.entries(value.result)) {
       if (k === 'ok') continue;
@@ -378,8 +403,9 @@ export function payload(value) {
         }
         if (total > MAX_FILE) fail('INVALID_MESSAGE');
       } else if (k === 'downloadId') { if (!Number.isSafeInteger(v)) fail('INVALID_MESSAGE'); }
-      else if (['valueLength', 'snapshotTotal', 'snapshotNext'].includes(k)) { if (!Number.isSafeInteger(v) || v < 0) fail('INVALID_MESSAGE'); }
-      else if (k === 'truncated' || k === 'loading') { if (typeof v !== 'boolean') fail('INVALID_MESSAGE'); }
+      else if (['valueLength', 'snapshotTotal', 'snapshotNext', 'waitedMs'].includes(k)) { if (!Number.isSafeInteger(v) || v < 0) fail('INVALID_MESSAGE'); }
+      else if (['truncated', 'loading', 'selected', 'raised', 'windowFocused'].includes(k)) { if (typeof v !== 'boolean') fail('INVALID_MESSAGE'); }
+      else if (['before', 'visibilityState', 'windowState'].includes(k)) { if (!/^[a-z-]{1,24}$/.test(string(v, 24))) fail('INVALID_MESSAGE'); }
       else string(v, k === 'base64' ? MAX_MESSAGE - 4096 : ['content', 'text', 'snapshotText', 'value'].includes(k) ? EVALUATE_RESULT_MAX : 8192);
     }
   } else if (value?.type === 'capabilities') { object(value, ['type', 'capabilities']); capabilityReport(value.capabilities); }
@@ -407,6 +433,8 @@ export const ERROR_TEXT = Object.freeze({
   STALE_REF: 'This element reference is stale. Take a fresh snapshot; no action was performed.',
   UNSUPPORTED_IN_EXTENSION_MODE: 'This operation is unavailable with the extension backend. See docs/browser-extension-bridge.md.',
   ACTIVE_TAB_REQUIRED: 'The extension captures screenshots with chrome.tabs.captureVisibleTab, which draws only the tab a window is showing (no debugger is attached, so a tab in the background cannot be drawn), and the tab was not, or stopped being, the one shown while capturing. In full control the extension brings the agent’s own tab to the front of its window for the capture: retry. In restricted mode it never does: the owner activates the tab, or switches the extension to full control. To read the page instead, use browser_snapshot or browser_content.',
+  TAB_NOT_VISIBLE: 'The tab was made the selected tab of its window, but its page still reports itself hidden (document.visibilityState): its window is minimized, covered, on another Space, or the browser application is hidden (or another tab was selected meanwhile: `selected` says whether it still is the selected one). Without `raise` the extension never focuses, raises or restores a window for this, so nothing else was changed: the owner shows the browser window, then call front again. With `raise` (1.8.0) it restored and focused the window and the page still reads hidden (the window is on another Space, or the operating system kept it back): `raised` and `windowFocused` say what happened.',
+  FULL_CONTROL_REQUIRED: 'Selecting a tab needs full control: with "Only sites and tabs I share" the extension never selects a tab for an agent. The owner selects the tab, or switches the extension to full control in its popup. Nothing was changed.',
   TAB_LIMIT: 'This bridge already controls 200 tabs. Close an agent tab before opening another.',
   TAB_BUSY: 'Chrome is editing tabs (for example during a drag). Retry navigation after the tab strip settles.',
   NAVIGATION_FAILED: 'Chrome refused tabs.update for this navigation. Check the browser site-access policy and destination, then retry.',

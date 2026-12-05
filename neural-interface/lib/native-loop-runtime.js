@@ -68,7 +68,7 @@ function rawDescriptor(record) {
     claimedBy: record.claimedBy || null,
     claimedAt: record.claimedAt || null,
     error: record.error || null,
-    ...(record.errorCode ? { errorCode: record.errorCode, offenders: record.offenders } : {}),
+    ...(record.errorCode ? { errorCode: record.errorCode } : {}),
     // The commands its stop could not end (an OpenCode command in the background): they may still be running, and the
     // client keeps trying to end them (lib/opencode2-client.js abortSession force).
     ...(Array.isArray(record.abandonedCommands) && record.abandonedCommands.length ? { abandonedCommands: record.abandonedCommands } : {}),
@@ -993,14 +993,14 @@ export class NativeLoopRuntime {
     clearTimeout(record.timer);
     record.status = status === 'interrupted' ? 'interrupted' : 'failed';
     record.error = errorText(error);
-    if (error?.code) { const safe = isolatedServeFailure(error); record.errorCode = safe.code; record.offenders = safe.offenders; }
+    if (error?.code) record.errorCode = isolatedServeFailure(error).code;
     record.stoppedReason = reason;
     record.completedAt = iso(this.now());
     if (record.status === 'interrupted') record.stopProvenance = stampStopProvenance(reason, null, record.completedAt);
     if (record._resolveIdentity) { record._resolveIdentity(null); record._resolveIdentity = null; }
     try { record.startupAbortController?.abort(reason); } catch {}
     if (record._cancelStartup) { record._cancelStartup(reason); record._cancelStartup = null; }
-    this._writeTerminalState(record, { active: false, pending: false, completedAt: record.completedAt, stoppedReason: reason, error: record.error, errorCode: record.errorCode, offenders: record.offenders });
+    this._writeTerminalState(record, { active: false, pending: false, completedAt: record.completedAt, stoppedReason: reason, error: record.error, errorCode: record.errorCode });
     await this._abortAdapter(record, reason);
     try { await record.adapter?.dispose?.({ preserveSession: true }); } catch {}
     this._releaseRuntimeRefs(record);

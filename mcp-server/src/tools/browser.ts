@@ -1,5 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { isBrowserV2Enabled, runWithBrowserCancellation, withPlatformRoute } from '../services/neural-interface.js';
+import { isBrowserV2Enabled, runWithBrowserCancellation, runWithVisibilityNotices, withPlatformRoute } from '../services/neural-interface.js';
 import { browserBatchSchema, browserBatchDescription, handleBrowserBatch } from './browser-batch.js';
 
 import {
@@ -70,10 +70,26 @@ import {
 // here so index.ts imports every browser-group registrar from one module.
 export { registerBlueskyTools } from './bluesky.js';
 
-/** Carry MCP cancellation through all browser handler and transport awaits. */
+/**
+ * Carry MCP cancellation through all browser handler and transport awaits, and end the tool's answer with what the
+ * server said about its tab's visibility (a WhatsApp tab SynaBun could not bring forward: `visibilityNotice`).
+ */
 export function withBrowserCancellation<TArgs, TResult>(handler: (args: TArgs, extra?: { signal?: AbortSignal }) => TResult) {
-  return (args: TArgs, extra?: { signal?: AbortSignal }): TResult =>
-    runWithBrowserCancellation(extra?.signal, () => handler(args, extra));
+  return (args: TArgs, extra?: { signal?: AbortSignal }): TResult => {
+    const { result, notices } = runWithVisibilityNotices(() => runWithBrowserCancellation(extra?.signal, () => handler(args, extra)));
+    return appendVisibilityNotices(result, notices);
+  };
+}
+
+/** The notices as one more text item of an MCP tool result (`content`), read once the handler has finished. */
+export function appendVisibilityNotices<TResult>(result: TResult, notices: readonly string[]): TResult {
+  const add = (value: unknown): unknown => {
+    const content = (value as { content?: unknown } | null)?.content;
+    if (!notices.length || !value || typeof value !== 'object' || !Array.isArray(content)) return value;
+    return { ...(value as object), content: [...content, { type: 'text', text: notices.join('\n') }] };
+  };
+  if (result && typeof (result as { then?: unknown }).then === 'function') return (result as unknown as Promise<unknown>).then(add) as TResult;
+  return add(result) as TResult;
 }
 
 /**

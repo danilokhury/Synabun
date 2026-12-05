@@ -201,7 +201,7 @@ async function request(path, body, opts = {}) {
     e.code = 'MORELOGIN_UNREACHABLE';
     // A response/abort deadline says nothing about whether a browser is live. Both loopback hosts must have
     // provably never connected (UND_ERR_CONNECT_TIMEOUT is connect-only); even one ambiguous attempt, or a
-    // deadline that left a host untested, keeps the OpenCode pre-flight closed.
+    // deadline that left a host untested, is not "MoreLogin is not running".
     e.unavailable = failures.length === hosts.length && failures.every(_neverConnected);
     throw e;
   }
@@ -306,11 +306,11 @@ export async function listCompleteProfiles(opts = {}) {
   let total;
   for (let pageNo = 1; pageNo <= 1000; pageNo++) {
     let data;
-    // OpenCode can bound the first offline lookup without shortening later pages of a reachable account.
+    // A caller can bound the first (possibly offline) lookup without shortening later pages of a reachable account.
     try { data = await request('/api/env/page', { pageNo, pageSize: 100 },
       pageNo === 1 && opts.firstPageTimeout ? { ...opts, timeout: opts.firstPageTimeout } : opts); }
     catch (error) {
-      // A partial live listing is unreadable, never evidence that MoreLogin was absent at pre-flight.
+      // A partial live listing is unreadable, never evidence that MoreLogin was absent.
       if (pageNo > 1) error.apiAnswered = true;
       throw error;
     }

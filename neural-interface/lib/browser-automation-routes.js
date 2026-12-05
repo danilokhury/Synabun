@@ -23,6 +23,8 @@ const ID = '[A-Za-z0-9_-]{1,128}';
 const POST_ACTIONS = Object.freeze([
   'navigate', 'back', 'forward', 'reload', 'click', 'fill', 'type', 'hover', 'select', 'press', 'scroll', 'upload',
   'snapshot', 'evaluate', 'extract', 'x-compose-state', 'semantic-context', 'wait', 'bluesky/upload-blob',
+  // browser_session "front": the caller's own tab only (getTargetPage), on request only.
+  'front',
 ]);
 /** Reads of a session the MCP tools get. */
 const GET_READS = Object.freeze(['snapshot', 'content', 'markdown', 'screenshot-base64', 'console']);

@@ -1055,7 +1055,7 @@ export function createAssistantDispatcher({
       permissionPolicy = 'auto';
     }
     if (usesComputer) {
-      if (!desktop || !desktop.isSupported?.()) throw new DispatchError('COMPUTER_UNAVAILABLE', 'Computer use is not available on this machine (macOS only).', { status: 409 });
+      if (!desktop || !desktop.isSupported?.()) throw new DispatchError('COMPUTER_UNAVAILABLE', 'Computer use requires macOS 14 or newer, or Windows 10 version 1809 or newer.', { status: 409 });
       if (!desktop.isReady?.()) throw new DispatchError('COMPUTER_UNAVAILABLE', `Computer use is not set up yet (${desktop.setupState?.() || 'setup required'}). Ask the user to finish the one-time setup in the assistant panel.`, { status: 409 });
       if (modelInfo && modelInfo.vision === false) throw new DispatchError('COMPUTER_NEEDS_VISION', `Model "${model}" cannot see images; computer use needs a vision-capable model.`, { status: 400, suggestions: (catalogValue?.models?.[provider] || []).filter((row) => row.vision).slice(0, 5).map((row) => row.id) });
     }
@@ -2238,11 +2238,8 @@ export function createAssistantDispatcher({
         entry.error = `${acq.error} Browser required by ${source}.`;
         releaseStartupClaim(entry);
         entry.state = 'failed'; entry.turnState = 'terminal'; entry.completionReason = 'browser_unavailable'; entry.finishedAt = iso(now()); entry.notes.push(entry.error);
-        // The native serve boundary's refusal keeps its own code and the serves it names, on the run and the error.
-        const boundary = acq.code === 'NATIVE_SERVE_UNVERIFIED' ? { browserCode: acq.code, offenders: Array.isArray(acq.offenders) ? acq.offenders : [] } : null;
-        if (boundary) entry.browserError = boundary;
         emit(entry, 'failed');
-        throw new DispatchError('PROVIDER_UNAVAILABLE', entry.error, { status: 500, ...(boundary || {}) });
+        throw new DispatchError('PROVIDER_UNAVAILABLE', entry.error, { status: 500 });
       }
       browserSessionId = acq.browserSessionId || null;
       browserTabId = acq.browserTabId || null;

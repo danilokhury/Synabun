@@ -20,10 +20,11 @@
 //           shape: origin at the top-left of the primary display, y down,
 //           other displays may sit at negative origins.
 //
-// No imports: the panel's tests and the MCP layer's twin (mcp-server/src/
-// services/computer-platform.ts) mirror the wording, and tests compare them.
+// The MCP descriptions in mcp-server/src/services/computer-platform.ts mirror
+// the platform wording. Tests compare the two.
 
-export const SUPPORTED_DESKTOP_PLATFORMS = Object.freeze(['darwin', 'win32']);
+import { SUPPORTED_DESKTOP_PLATFORMS } from '../../../lib/desktop-platforms.js';
+export { SUPPORTED_DESKTOP_PLATFORMS };
 
 /** Windows 10 1809: per-monitor DPI awareness v2 and the UI Automation the helper uses. */
 export const MIN_WINDOWS_BUILD = 17763;
@@ -93,8 +94,7 @@ const WIN32 = Object.freeze({
  * for messages, `supported: false`), so callers never branch on undefined.
  */
 export function desktopPlatform(platform = process.platform) {
-  if (platform === 'darwin') return DARWIN;
-  if (platform === 'win32') return WIN32;
+  if (SUPPORTED_DESKTOP_PLATFORMS.includes(platform)) return platform === 'win32' ? WIN32 : DARWIN;
   return Object.freeze({
     id: String(platform || 'unknown'), supported: false, label: String(platform || 'this platform'), machine: 'computer',
     thisMachine: 'this computer', minOs: Object.freeze({ label: '', version: '' }), osOk: () => false, permissions: 'none',

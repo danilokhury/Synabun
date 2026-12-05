@@ -26,8 +26,7 @@
  *     day's launch budget, and a new day has a new budget; a stale mark would otherwise hold a profile shut for good.
  * A new dispatched worker or a new assistant turn does NOT lift it: they are automatic too, and the point is that
  * the person who closed the profile wanted it closed.
- * A close SynaBun made itself (POST /api/morelogin/stop, its own teardown, the OpenCode serve boundary's revocation,
- * which keeps the window: "SynaBun let go of profile") is never recorded here.
+ * A close SynaBun made itself (POST /api/morelogin/stop, its own teardown) is never recorded here.
  *
  * `owners`: the runs the close orphaned (server.js finishBlockedLoop ends those loops after their turn; the status
  * route counts them). They no longer decide who is held: everybody is.

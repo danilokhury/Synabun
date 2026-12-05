@@ -71,7 +71,7 @@ export const RESTART_ATTACH_WAIT_MS = 90_000;
 // What a failed start says when the user has to act, or SynaBun chose not to start: never a reason to restart.
 const NEVER_RESTART_CODES = new Set([
   'MORELOGIN_START_REFUSED', 'MORELOGIN_CLOSED_OUTSIDE', 'MORELOGIN_PROFILE_WINDOWLESS', 'MORELOGIN_NOT_CHROMIUM',
-  'MORELOGIN_NOT_DEVTOOLS', 'MORELOGIN_PROFILE_NOT_ALLOWED', 'NATIVE_SERVE_UNVERIFIED', 'PROFILE_PINS_FULL',
+  'MORELOGIN_NOT_DEVTOOLS', 'MORELOGIN_PROFILE_NOT_ALLOWED', 'PROFILE_PINS_FULL',
   'MORELOGIN_PROFILE_RESTARTING', 'PROFILE_CHANGED_DURING_RESTART',
 ]);
 
@@ -92,7 +92,7 @@ export function restartingError(label, { since = null, owner = null, waitedMs = 
  * `failure`: { error, code } as server.js browserStartFailure gives it, or an Error.
  */
 export function launchFailureKind(failure) {
-  if (!failure || failure.sharedPreflight) return null;
+  if (!failure) return null;
   if (failure.code && NEVER_RESTART_CODES.has(String(failure.code))) return null;
   const text = String(failure.error || failure.message || '');
   if (!text) return null;

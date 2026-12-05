@@ -1,6 +1,6 @@
 {
   "name": "synabun",
-  "version": "2.4.10",
+  "version": "2.4.11",
   "mcpName": "io.github.danilokhury/synabun",
   "description": "Local-first persistent vector memory, MCP tooling, and multi-agent workflows for AI assistants",
   "license": "Apache-2.0",
@@ -79,6 +79,8 @@
     "lib/log-redact.js",
     "lib/desktop-pwa.js",
     "lib/desktop-app.js",
+    "lib/desktop-platforms.js",
+    "lib/desktop-platforms.d.ts",
     "lib/external-tools.js",
     "lib/paths.d.ts",
     "lib/data-home-migration.js",

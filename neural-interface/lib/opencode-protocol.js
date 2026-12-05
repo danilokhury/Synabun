@@ -10,10 +10,12 @@
 // remains for explicit callers/fixtures. Every other path is its web app, an HTML page with
 // status 200. SynaBun reads the version of the binary it is about to start
 // (the CLI resolver's cached `--version`, keyed by the file, so an upgrade in
-// place is read again), refuses an OpenCode it does not drive with one
-// sentence that says what was found and how to get OpenCode 2, and calls a
-// serve healthy only when OpenCode 2's API answers JSON: an HTML page never
-// passes.
+// place is read again), refuses an OpenCode it does not drive (OpenCode 0 and
+// 1, an OpenCode 2 older than OPENCODE_MIN_VERSION) with one sentence that
+// says what was found and how to get OpenCode 2, and calls a serve healthy
+// only when OpenCode 2's API answers JSON: an HTML page never passes. A major
+// SynaBun has not seen yet (OpenCode 3 and later) is started with a warning,
+// never refused: an update of OpenCode must not leave OpenCode unusable.
 //
 // OPENCODE_MIN_VERSION is the oldest OpenCode 2 SynaBun's OpenCode layer was
 // built and checked against (the recorded events of tests/fixtures/
@@ -64,8 +66,10 @@ export function opencodeInstallRoute(platform = process.platform) {
  * Whether SynaBun drives the OpenCode of a version string: `{ supported,
  * version, major, reason, code }`. `reason` is the one sentence a person reads
  * when it does not: what was found (`path`, when known) and how to get OpenCode
- * 2; `code` says which case it is ('unreadable' | 'opencode1' | 'newer' |
- * 'outdated'), for a page that words it in its own language.
+ * 2; `code` says which case it is ('unreadable' | 'opencode1' | 'outdated'),
+ * for a page that words it in its own language. An OpenCode 3 or later is
+ * `supported` with `code` 'newer' and a `warning` sentence instead of a
+ * `reason`: it is started, and the pages say that it was not checked.
  */
 export function opencodeSupportFor(version, { path = null, platform = process.platform } = {}) {
   const text = version ? String(version).trim() : '';
@@ -83,8 +87,11 @@ export function opencodeSupportFor(version, { path = null, platform = process.pl
   if (major <= 1) {
     return { supported: false, version: text, major, code: 'opencode1', reason: `SynaBun works with OpenCode 2 only, and the OpenCode it found${where} is version ${shown}: install OpenCode 2 (${opencodeInstallRoute(platform)}; npm's opencode-ai package is still OpenCode 1), or choose an OpenCode 2 under Settings → Executable paths.` };
   }
+  // A major SynaBun has not seen yet is started, with a warning: an update of OpenCode must never leave OpenCode
+  // unusable by itself (owner decision, 2026-12-04). What does not work then says so where it fails.
   if (major >= 3) {
-    return { supported: false, version: text, major, code: 'newer', reason: `OpenCode ${shown}${where} is newer than SynaBun supports: SynaBun works with OpenCode 2 only, so ${getOpencode2}.` };
+    return { supported: true, version: text, major, code: 'newer', reason: null,
+      warning: `OpenCode ${shown}${where} is newer than the versions SynaBun was built and checked against (OpenCode 2). SynaBun starts it as it does OpenCode 2; if something does not work, update SynaBun, or choose an OpenCode 2 under Settings → Executable paths.` };
   }
   if (olderThanMinimum(parsed)) {
     return { supported: false, version: text, major, code: 'outdated', reason: `SynaBun needs OpenCode ${OPENCODE_MIN_VERSION} or newer, and the OpenCode it found${where} is version ${shown}: update it (run: opencode upgrade).` };

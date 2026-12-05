@@ -64,7 +64,8 @@ Prefer navigating directly to tiktok.com/@user/video/ID to avoid CAPTCHA.`,
     snapshot: `Single video (For You): article. Search results: [data-e2e="search_top-item-list"]. Studio content list: [data-tt="components_PostTable_Container"].`,
   },
   whatsapp: {
-    click: `Open chat: click span[title="<Chat Name>"] in sidebar.
+    click: `VISIBLE TAB FIRST: your tab opens in the background, where WhatsApp Web draws almost no message rows (#main [role="row"] stays at 1) and a Send click can leave the media editor open and send nothing. In the owner's everyday browser (Browser Bridge 1.8.0+) SynaBun does this for you: before each click, fill, type, press, upload, evaluate, snapshot, content read or WhatsApp extractor on your own WhatsApp tab it checks the page and, when hidden, selects your tab and restores and focuses the browser window (the owner accepted that the browser comes forward for WhatsApp only). If an answer ends with "WhatsApp tab is hidden: …", that did not work: rows may be missing, so do not send; report it. Elsewhere, and to check by hand, call browser_session action "front" (your own tab; raise: true also restores a minimized or covered window in the owner's everyday browser) and check it answers visibilityState "visible". On a MoreLogin or other Playwright browser front also brings the browser window forward; in the owner's everyday browser without raise it only selects your tab inside its window. TAB_NOT_VISIBLE there means the window is minimized, covered or on another Space: do not send; report it. With an older Browser Bridge it answers EXTENSION_RELOAD_REQUIRED (UNSUPPORTED_IN_EXTENSION_MODE on an older SynaBun): take a browser_screenshot instead, which selects your tab there. Call front again right before Send if anything may have taken the tab's place meanwhile.
+Open chat: click span[title="<Chat Name>"] in sidebar.
 Send message: button[aria-label="Enviar"] (appears after typing).
 Attach: button[aria-label="Anexar"] → [role="menuitem"][aria-label="Documento" | "Fotos e vídeos" | "Câmera" | "Contato" | "Enquete"].
 Emoji: button[aria-label="Emojis, GIFs, figurinhas"]. Voice: button[aria-label="Mensagem de voz"]. Search in chat: button[aria-label="Pesquisar"].
@@ -74,7 +75,8 @@ Status — add text: button[aria-label="Add Status"] → [role="menuitem"][aria-
 Status text composer: .lexical-rich-text-input div[contenteditable="true"].`,
     fill: `Search: input[aria-label="Pesquisar ou começar uma nova conversa"].`,
     scroll: `Chat list: selector "[aria-label=\\"Lista de conversas\\"]". Message history: scroll "up" to load older messages.`,
-    snapshot: `Chat list: [aria-label="Lista de conversas"]. Open chat view: [role="application"].`,
+    snapshot: `Chat list: [aria-label="Lista de conversas"]. Open chat view: [role="application"].
+A chat that shows one row or none in a background tab is not empty: call browser_session action "front" first (see click).`,
   },
   instagram: {
     click: `Like: [role="button"]:has(svg[aria-label="Curtir"]) (PT) / :has(svg[aria-label="Like"]) (EN).

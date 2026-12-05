@@ -108,6 +108,21 @@ export function currentBrowserSignal(): AbortSignal | undefined {
   return browserCancellation.getStore()?.signal;
 }
 
+// What the server said about a tab's visibility during one browser tool call (Browser Bridge 1.8.0: a WhatsApp tab
+// that could not be brought forward, `visibilityNotice` on the action's answer). Collected for the whole call, batch
+// steps included, and shown once after the tool's own text (tools/browser.ts withBrowserCancellation), so no tool has
+// to know about it.
+const visibilityNotices = new AsyncLocalStorage<string[]>();
+export function runWithVisibilityNotices<T>(run: () => T): { result: T; notices: string[] } {
+  const notices: string[] = [];
+  return { result: visibilityNotices.run(notices, run), notices };
+}
+function noteVisibilityNotice(data: NiResponse | null | undefined): void {
+  const notice = typeof data?.visibilityNotice === 'string' ? data.visibilityNotice.trim().slice(0, 1000) : '';
+  const notices = visibilityNotices.getStore();
+  if (notice && notices && !notices.includes(notice)) notices.push(notice);
+}
+
 function browserMetric(record: Record<string, unknown>): void {
   if (process.env.SYNABUN_BROWSER_METRICS === '1') {
     console.error(JSON.stringify({ source: 'browser-client', ...record }));
@@ -254,6 +269,7 @@ async function requestOnce(
     noteBrowserDefault(res.headers?.get?.('X-Synabun-Browser-Default'));
     const responseText = await res.text();
     const data = JSON.parse(responseText) as NiResponse;
+    noteVisibilityNotice(data);
     if (process.env.SYNABUN_BROWSER_METRICS === '1') {
       responseBytes = Buffer.byteLength(responseText, 'utf8');
       // Approximation, not provider-billed usage; exclude base64 image fields.
@@ -1505,6 +1521,15 @@ export async function goForward(sessionId: string, tabId?: string): Promise<NiRe
 
 export async function reload(sessionId: string, tabId?: string): Promise<NiResponse> {
   return request('POST', `/api/browser/sessions/${sessionId}/reload`, { ...(isBrowserCompactMode() && { compact: true }), ...(tabId && { tabId }) }, LONG_TIMEOUT);
+}
+
+/**
+ * browser_session "front": make the caller's own tab the selected tab of its window (Page.bringToFront), answered with
+ * the page's visibilityState afterwards. A lost tab is answered as it is (`recover: false`): a blank replacement tab
+ * brought to the front would help nobody.
+ */
+export async function bringTabToFront(sessionId: string, tabId?: string, raise = false): Promise<NiResponse> {
+  return request('POST', `/api/browser/sessions/${sessionId}/front`, { ...(tabId && { tabId }), ...(raise && { raise: true }) }, LONG_TIMEOUT, { recover: false });
 }
 
 // ── Interaction (ref- or selector-based) ──

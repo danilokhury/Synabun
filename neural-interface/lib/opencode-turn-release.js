@@ -11,6 +11,7 @@
 //
 // The caller's stop is never held up for long: one read of the active sessions, one interrupt for each, and a short
 // wait for the serve to say they ended, all inside `budgetMs`. A serve that does not answer is stopped as before.
+import { realpathSync, statSync } from 'node:fs';
 import { basicAuthHeader } from './opencode-protocol.js';
 
 /** How long a stop waits for its serve's turns to end, at most. */
@@ -143,7 +144,22 @@ export function createServeEnds({ release = releaseOpencodeTurns, log = () => {}
 // OpenCode treats the same situation in its own client as a reason to replace the server ("Restarting background
 // server (version mismatch)").
 
-/** A file's identity (lib/opencode-serve-probe.js binaryIdentity) as one string, or null. */
+/**
+ * The file a serve is started from, as the file system has it now: `{ path, realpath, size, mtimeMs, ino, dev }`, or
+ * null when it cannot be read. A Homebrew update changes the real path (a new Cellar folder) and the times; an update
+ * in place changes the times and the size: any of them is another program than the one a running serve was started as.
+ */
+export function binaryIdentity(path, { realpath = realpathSync, stat = statSync } = {}) {
+  if (!path || typeof path !== 'string') return null;
+  try {
+    const real = realpath(path);
+    const st = stat(real);
+    if (!st.isFile()) return null;
+    return { path, realpath: real, size: st.size, mtimeMs: st.mtimeMs, ino: Number(st.ino) || 0, dev: Number(st.dev) || 0 };
+  } catch { return null; }
+}
+
+/** A file's identity (binaryIdentity) as one string, or null. */
 export function binaryFileKey(identity) {
   if (!identity?.realpath) return null;
   return [identity.realpath, identity.size, identity.mtimeMs, identity.ino, identity.dev].join('|');

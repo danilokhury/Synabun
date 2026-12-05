@@ -225,7 +225,7 @@ function abortError() {
  *   in its turn among every serve SynaBun starts (server.js oneOpencodeStartAtATime); by itself when not given
  * @param {number} [deps.exitWaitMs] how long a failed start waits for its process to exit after SIGTERM, and again
  *   after SIGKILL, before its turn ends
- * @param {(o: { port: number, proc: object, password: string | null }) => any} [deps.trackServe] told once something answers on the port (with the password the serve printed, which its runtime check proves it accepts)
+ * @param {(o: { port: number, proc: object, password: string | null }) => any} [deps.trackServe] told once something answers on the port (with the password the serve printed)
  *   (server.js keeps the serve on record from its spawn, so that a crash of SynaBun does not leave it running for
  *   good); 'foreign' (or a promise of it): what answers is not this start's process but another server that took
  *   the port, which is left running while the start ends its own process and tries another port

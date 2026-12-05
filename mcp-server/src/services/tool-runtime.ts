@@ -12,6 +12,7 @@
 import type { RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import { basename, dirname, join } from 'path';
+import { SUPPORTED_DESKTOP_PLATFORMS } from '../../../lib/desktop-platforms.js';
 import { config } from '../config.js';
 import { isHttpMode, sanitizeDesktopGrant, sanitizeRole, type CallerRole } from './identity.js';
 import { ALWAYS_ON_TOOLS, SELECTABLE_GROUP_IDS, TOOL_LIST_LIMITS, TOOL_GROUPS, isGatedGroup, isSelectableGroup, sortGroups } from './tool-catalog.js';
@@ -321,7 +322,7 @@ export class ToolRuntime {
     // sessions bind it later (setRole). The desktop grant the same way (setCapabilities).
     this.role = options.role !== undefined ? options.role : sanitizeRole(process.env.SYNABUN_ROLE);
     this.capabilities = new Set(options.capabilities ?? [
-      ...(sanitizeDesktopGrant(process.env.SYNABUN_DESKTOP_GRANT) ? ['computer' as const] : []),
+      ...(!isHttpMode() && sanitizeDesktopGrant(process.env.SYNABUN_DESKTOP_GRANT) ? ['computer' as const] : []),
       // agents-p4: a stdio child launched for a team slice (index.ts main() also asks the Neural Interface).
       ...(sanitizeTeamContext(process.env[TEAM_ENV]) ? ['team' as const] : []),
     ]);
@@ -408,7 +409,7 @@ export class ToolRuntime {
     const active = new Set(groups.filter(isSelectableGroup));
     for (const [group, role] of Object.entries(ROLE_GATED_GROUPS)) if (this.role === role) active.add(group);
     for (const [group, capability] of Object.entries(CAPABILITY_GATED_GROUPS)) {
-      if (this.capabilities.has(capability) && (capability !== 'computer' || this.platform === 'darwin')) active.add(group);
+      if (this.capabilities.has(capability) && (capability !== 'computer' || SUPPORTED_DESKTOP_PLATFORMS.includes(this.platform))) active.add(group);
     }
     // agents-p4: the team channel, for a run that works a slice of a team.
     for (const [group, capability] of Object.entries(CONTEXT_GATED_GROUPS)) if (this.capabilities.has(capability)) active.add(group);

@@ -1,3 +1,27 @@
+# SynaBun v.2.4.11
+
+Agents can now bring their own browser tab into view, so WhatsApp Web automations work even when the browser window is minimized or covered. Computer Use now works on Windows conversations, and newer OpenCode versions start with a warning instead of being refused.
+
+## ✨ New
+
+- **Agents can show their own browser tab.** An agent can now select its own tab inside its browser window without taking focus from what you are doing. With the SynaBun Browser Bridge 1.8.0, it can also restore and bring forward a minimized or covered window when a page has to be visible. SynaBun does this by itself only for an agent's WhatsApp Web tab, because WhatsApp shows just one message when its page is hidden. No other site brings the browser forward. Update and reload the extension under Settings → Browser to use it. This needs full control.
+
+## 🛠 Fixed
+
+- **Computer Use tools appear on Windows.** On Windows, conversations with Computer Use on and desktop access granted now get the tools that find and operate desktop apps. Before, these tools only appeared on macOS.
+- **Codex follows the Computer Use switch.** Turning Computer Use off in a local Codex conversation takes away desktop access right away. When you turn it back on, Codex gets access again on its next turn.
+
+## ⚙️ Changed
+
+- **Newer OpenCode versions start with a warning.** OpenCode 3 and later now starts like OpenCode 2 instead of being refused. If you update OpenCode, it keeps working, and Settings → OpenCode shows a note that this version is newer than the ones SynaBun was tested with. Only OpenCode 1 and OpenCode 2 versions older than 2.0.32 are still refused.
+- **OpenCode no longer holds up browser profiles.** SynaBun no longer checks every running OpenCode before it opens a MoreLogin browser profile, so a slow OpenCode can no longer keep a profile from opening.
+
+## Removed
+
+- **The "Verify OpenCode" panel in Settings.** It was only needed for the OpenCode check described above, which is gone.
+
+---
+
 # SynaBun v.2.4.10
 
 Discover in Skills Studio is now a store where you can browse and install skills and plugins from Claude, Codex, OpenAI and Antigravity catalogs. The Assistant can now suggest a new saved route for you to approve, in the panel or on WhatsApp, and computer use comes to Windows. This release also fixes models that switched themselves off and makes the skill and plugin scan harder to fool.
