@@ -31,6 +31,14 @@ function errorText(error) {
   return scrubTokenText(error?.message || String(error));
 }
 
+function pendingRetryErrorText(retry) {
+  if (!retry?.pending) return null;
+  const count = Math.max(1, Math.floor(Number(retry.count) || 1));
+  const attempt = Math.max(1, Math.floor(Number(retry.attempt) || count));
+  const message = scrubTokenText(String(retry.message || 'Retrying'));
+  return `OpenCode ended without a result while retrying (attempt ${attempt}, ${count} ${count === 1 ? 'retry' : 'retries'}): ${message}`;
+}
+
 function rawDescriptor(record) {
   return {
     runId: record.runId,
@@ -69,6 +77,7 @@ function rawDescriptor(record) {
     claimedAt: record.claimedAt || null,
     error: record.error || null,
     ...(record.errorCode ? { errorCode: record.errorCode } : {}),
+    ...(record.retry ? { retry: { ...record.retry } } : {}),
     // The commands its stop could not end (an OpenCode command in the background): they may still be running, and the
     // client keeps trying to end them (lib/opencode2-client.js abortSession force).
     ...(Array.isArray(record.abandonedCommands) && record.abandonedCommands.length ? { abandonedCommands: record.abandonedCommands } : {}),
@@ -455,6 +464,27 @@ export class NativeLoopRuntime {
     }
   }
 
+  _setRetry(record, retry) {
+    if (!record) return;
+    if (!retry || typeof retry !== 'object') {
+      if (record.retry) { record.retry = null; this._persistLedger(); }
+      return;
+    }
+    const count = Math.max(1, Math.floor(Number(retry.count) || 1));
+    const rawAttempt = Number(retry.attempt);
+    record.retry = {
+      attempt: Number.isFinite(rawAttempt) && rawAttempt > 0 ? Math.floor(rawAttempt) : count,
+      message: scrubTokenText(String(retry.message || 'Retrying')),
+      nextAt: typeof retry.nextAt === 'string' && retry.nextAt ? retry.nextAt : null,
+      count,
+      firstAt: typeof retry.firstAt === 'string' && retry.firstAt ? retry.firstAt : iso(this.now()),
+      lastAt: typeof retry.lastAt === 'string' && retry.lastAt ? retry.lastAt : iso(this.now()),
+      pending: retry.pending !== false,
+    };
+    record.updatedAt = iso(this.now());
+    this._persistLedger();
+  }
+
   async launch({
     runId, state, source = 'manual', focus = source === 'manual', title, scheduleId = null, claimedBy = null,
     // Task-mode overrides (assistant dispatch): a per-run prompt builder and an
@@ -519,6 +549,7 @@ export class NativeLoopRuntime {
       claimedBy: initialClaim || null,
       claimedAt: initialClaim ? iso(this.now()) : null,
       error: null,
+      retry: null,
       version: 0,
       adapter: null,
       timer: null,
@@ -570,6 +601,7 @@ export class NativeLoopRuntime {
         title: record.title,
         signal: startupSignal,
         onIdentity: (identity) => this._setIdentity(record, identity),
+        onRetry: (retry) => this._setRetry(record, retry),
         onEvent: (event) => this._emitProviderEvent(record, event),
       }));
     let startupTimer = null;
@@ -735,6 +767,7 @@ export class NativeLoopRuntime {
       stoppedReason: null,
       completedAt: null,
       error: null,
+      retry: null,
       adapter: null,
       timer: null,
       execution: null,
@@ -980,7 +1013,7 @@ export class NativeLoopRuntime {
     record.status = 'completed';
     record.completedAt = iso(this.now());
     record.stoppedReason = reason;
-    this._writeTerminalState(record, { active: false, pending: false, completedAt: record.completedAt, stoppedReason: reason });
+    this._writeTerminalState(record, { active: false, pending: false, completedAt: record.completedAt, stoppedReason: reason, ...(record.retry ? { retry: record.retry } : {}) });
     try { await record.adapter?.dispose?.({ preserveSession: true }); } catch {}
     this._releaseRuntimeRefs(record);
     this._emit('sidepanel:run-completed', record);
@@ -1000,7 +1033,7 @@ export class NativeLoopRuntime {
     if (record._resolveIdentity) { record._resolveIdentity(null); record._resolveIdentity = null; }
     try { record.startupAbortController?.abort(reason); } catch {}
     if (record._cancelStartup) { record._cancelStartup(reason); record._cancelStartup = null; }
-    this._writeTerminalState(record, { active: false, pending: false, completedAt: record.completedAt, stoppedReason: reason, error: record.error, errorCode: record.errorCode });
+    this._writeTerminalState(record, { active: false, pending: false, completedAt: record.completedAt, stoppedReason: reason, error: record.error, errorCode: record.errorCode, ...(record.retry ? { retry: record.retry } : {}) });
     await this._abortAdapter(record, reason);
     try { await record.adapter?.dispose?.({ preserveSession: true }); } catch {}
     this._releaseRuntimeRefs(record);
@@ -1030,7 +1063,8 @@ export class NativeLoopRuntime {
       record.status = 'stopped';
       record.stoppedReason = reason;
       record.completedAt = iso(this.now());
-      this._writeTerminalState(record, { active: false, pending: false, completedAt: record.completedAt, stoppedReason: reason });
+      if (!record.error && !record.outcome && record.retry?.pending) record.error = pendingRetryErrorText(record.retry);
+      this._writeTerminalState(record, { active: false, pending: false, completedAt: record.completedAt, stoppedReason: reason, ...(record.error ? { error: record.error } : {}), ...(record.retry ? { retry: record.retry } : {}) });
       this._releaseRuntimeRefs(record);
       this._emit('sidepanel:run-stopped', record);
       try { await this.onFinish(cleanDescriptor(record)); } catch {}
@@ -1047,6 +1081,12 @@ export class NativeLoopRuntime {
     this._writeTerminalState(record, { active: false, pending: false, completedAt: record.completedAt, stoppedReason: reason });
     await this._abortAdapter(record, reason);
     try { await record.adapter?.dispose?.({ preserveSession: true, ...(terminate ? { terminate: true } : {}) }); } catch {}
+    if (!record.error && !record.outcome && record.retry?.pending) {
+      record.error = pendingRetryErrorText(record.retry);
+      this._writeTerminalState(record, { error: record.error, retry: record.retry });
+    } else if (record.retry) {
+      this._writeTerminalState(record, { retry: record.retry });
+    }
     this._releaseRuntimeRefs(record);
     this._emit('sidepanel:run-stopped', record);
     try { await this.onFinish(cleanDescriptor(record)); } catch {}

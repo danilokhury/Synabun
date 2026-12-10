@@ -246,8 +246,11 @@ export const OPENCODE_EVAL_TOOLS_OFF = Object.freeze(['webfetch', 'websearch', '
  * biome.json: a test file would run as code) and no snapshot (OpenCode 2 snapshots a git project's files with git).
  */
 export const OPENCODE_EVAL_SETTINGS = Object.freeze({ formatter: false, snapshots: false });
+/** Exact bytes written to OPENCODE_EVAL_CONFIG_FILE (shared with lib/worker-sandbox.js when allowing that file back read-only). */
+export const OPENCODE_EVAL_CONFIG_TEXT = `${JSON.stringify(OPENCODE_EVAL_SETTINGS)}\n`;
 /** Where an evaluation serve's last configuration file goes: the trial's own folder, beside the job folder (no tool or
- *  shell step of the run writes there). */
+ *  shell step of the run writes there; lib/worker-sandbox.js allows back this one literal file read-only under the
+ *  data-home deny so a sandboxed OpenCode eval serve can read it without opening the trial folder). */
 export const OPENCODE_EVAL_CONFIG_FILE = 'opencode-eval.json';
 
 /**
@@ -266,7 +269,7 @@ export const OPENCODE_EVAL_CONFIG_FILE = 'opencode-eval.json';
 export function openCodeEvalEnv(confined) {
   const file = join(confined.trialDir || dirname(confined.root), OPENCODE_EVAL_CONFIG_FILE);
   rmSync(file, { force: true });
-  writeFileSync(file, `${JSON.stringify(OPENCODE_EVAL_SETTINGS)}\n`, { flag: 'wx', mode: 0o600 });
+  writeFileSync(file, OPENCODE_EVAL_CONFIG_TEXT, { flag: 'wx', mode: 0o600 });
   return {
     OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_CONFIG_PROJECT_DISABLE: '1', OPENCODE_DISABLE_CLAUDE_CODE: '1', OPENCODE_DISABLE_FILEWATCHER: '1',
     OPENCODE_CONFIG: file,

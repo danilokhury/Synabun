@@ -10,6 +10,12 @@
 //   integrate      takes a finished slice's commits onto the integration branch, in the team's integration
 //                  worktree, by cherry-pick; runs the team's test command on exactly that commit; and only then
 //                  calls the slice `integrated`. A slice is joined after the slices it depends on.
+//   integrateGroup takes several finished slices' commits onto the integration branch in dependency order and runs
+//                  the test command ONCE, on the commit that holds them all: every one of them is `integrated`, or
+//                  none is. For slices whose changes only pass together (one changes a file, the other the test
+//                  that asserts it).
+//   adoptCommitted a slice whose worker ended, but whose branch has commits: it is `done` at that committed head,
+//                  checked for ownership like any finished slice, without a commit and without a worker.
 //   resolveInSlice after a conflict: brings the integration branch into the slice's worktree and leaves the
 //                  conflicts there for the slice's owner. Finishing the slice again commits the result.
 //
@@ -18,7 +24,9 @@
 //     slice is `conflict`, and the answer is a report of the files and both sides (the commit and slice on the
 //     integration branch, the commit of the slice, the three versions' ids, the first conflict of each file);
 //   - failed tests take the integration branch back to the commit before the join (the last good one), the slice is
-//     `tests-failed`, and the answer has the end of the test output.
+//     `tests-failed`, and the answer has the gate verdict, named failures and a link to the complete log. What
+//     counts as failed is lib/teams/baseline.js: a failure the base has is excused, a failure is new only when it
+//     failed in two runs that executed it, and a test no second run executed is neither passed nor called new.
 //
 // Every step is written to the store's journal before and after it runs (`integrating` with what is under way), so
 // recover() can bring a team back from a crash in the middle of any of them (lib/teams/recovery.js).
@@ -27,7 +35,9 @@
 // carry `SynaBun-Team` and `SynaBun-Slice` trailers, are not signed, and run no hook.
 
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { getDataHome } from '../../../lib/paths.js';
+import { baselineFor, gateRun, judgeGate } from './baseline.js';
 import { EVENT_KINDS } from '../coordination/store.js';
 import { branchName, integrationBranchName, integrationOrder, integrationWorktreePath, pathOwner, worktreePath } from './schema.js';
 import { gitOutput, gitSaid, identityEnv, line, nulList, operationsUnderWay, parseIndexEntries } from './git.js';
@@ -39,6 +49,10 @@ const exists = (path) => existsSync(path);
 const realOf = (path) => { try { return realpathSync(path); } catch { return resolve(path); } };
 /** Slice states a slice can be finished from: a worker has been at it. */
 const FINISHABLE = new Set(['running', 'done', 'rejected', 'conflict', 'tests-failed']);
+/** Slice states whose committed head can be taken as the finished one (adoptCommitted). */
+const ADOPTABLE = new Set(['running', 'done', 'rejected', 'conflict', 'tests-failed']);
+/** How many slices one group join takes. */
+export const GROUP_JOIN_LIMITS = Object.freeze({ min: 2, max: 6 });
 const LIST_CAP = 120;
 const cap = (list, n = LIST_CAP) => (list.length > n ? [...list.slice(0, n), { more: list.length - n }] : list);
 const short = (text, n = 400) => String(text ?? '').slice(0, n);
@@ -77,11 +91,12 @@ function firstConflict(file, limit = 1500) {
  * @param {object} deps.claims    createTeamClaims(...)
  * @param {Function} deps.runTests  the test-command runner: `({ cwd, command, commit, teamId, sliceId, projectPath })
  *                                => Promise<{ ok, exitCode?, output?, durationMs? }>` (default: lib/teams/test-runner.js)
+ * @param {Function|null} [deps.setup]  prepare a baseline worktree with the same dependencies as the integration worktree
  * @param {{ name: string, email: string }|null} [deps.identity]  who SynaBun's commits are by (default: the repository's own)
  * @param {() => number} [deps.now]
  * @param {(tag: string, detail: any) => void} [deps.log]
  */
-export function createTeamIntegration({ store, state, git, locks, claims, runTests, identity = null, now = Date.now, log = () => {} } = {}) {
+export function createTeamIntegration({ store, state, git, locks, claims, runTests, setup = null, identity = null, now = Date.now, log = () => {} } = {}) {
   const teamKey = (teamId) => `team:${teamId}`;
   const sliceKey = (teamId, sliceId) => `slice:${teamId}/${sliceId}`;
   const isAncestor = async (cwd, older, newer) => (await git(['merge-base', '--is-ancestor', older, newer], { cwd })).ok;
@@ -266,7 +281,8 @@ export function createTeamIntegration({ store, state, git, locks, claims, runTes
         await state.writeSlice(teamId, sliceId, 'rejected', data, runId);
         return refuse('STRAY_CHANGES', `Slice "${sliceId}" changed files it does not own (${verdict.stray.slice(0, 5).map((entry) => entry.path).join(', ')}${verdict.stray.length > 5 ? '…' : ''}). They were left uncommitted in its worktree and the slice is rejected; its own files are committed.`, { sliceId, head: verdict.head, stray: verdict.stray, ignored, committed });
       }
-      await state.writeSlice(teamId, sliceId, 'done', { ...data, violations: [] }, runId);
+      // Finished by its worker's report: whatever an earlier adoption of its committed head noted is over.
+      await state.writeSlice(teamId, sliceId, 'done', { ...data, violations: [], ...(record.slices[sliceId]?.adopted ? { adopted: null } : {}) }, runId);
       await claims.release(teamId, sliceId);
       return { ok: true, sliceId, head: verdict.head, committed, changed: verdict.changed, stray: verdict.stray, warnings: verdict.warnings, ignored };
     });
@@ -295,8 +311,11 @@ export function createTeamIntegration({ store, state, git, locks, claims, runTes
     return head === commit && Array.isArray(left) && left.length === 0;
   }
 
-  /** What a join that stopped on a conflict looked like, read before it is aborted. */
-  async function conflictReport(record, sliceId, { place, before, sliceHead, method }) {
+  /**
+   * What a join that stopped on a conflict looked like, read before it is aborted. `onto`: the commit the slice was
+   * being applied on, when that is not `before` (a group join: the slices of the group joined ahead of it are there).
+   */
+  async function conflictReport(record, sliceId, { place, before, sliceHead, method, onto = before }) {
     const unmerged = await git(['ls-files', '-u', '-z'], { cwd: place });
     const files = new Map();
     for (const item of nulList(unmerged.stdout)) {
@@ -312,12 +331,12 @@ export function createTeamIntegration({ store, state, git, locks, claims, runTes
     for (const entry of [...files.values()].slice(0, LIST_CAP)) {
       // The side that is already on the integration branch: the last commit there that touched the file, and the
       // slice it came from (its trailer; the file's owner by the plan when the commit has none).
-      const last = await git(['log', '-1', '--format=%H%x00%s%x00%(trailers:key=SynaBun-Slice,valueonly,separator=%x2C)', `${record.baseCommit}..${before}`, '--', entry.path], { cwd: place, env: { GIT_LITERAL_PATHSPECS: '1' } });
+      const last = await git(['log', '-1', '--format=%H%x00%s%x00%(trailers:key=SynaBun-Slice,valueonly,separator=%x2C)', `${record.baseCommit}..${onto}`, '--', entry.path], { cwd: place, env: { GIT_LITERAL_PATHSPECS: '1' } });
       const [commit, subject, trailer] = (last.stdout || '').trim().split('\0');
       out.push({
         path: entry.path,
         owner: pathOwner(record.plan, entry.path),
-        ours: { side: 'integration', commit: commit || before, subject: subject || '', slice: (trailer || '').split(',')[0].trim() || null, blob: entry.ours },
+        ours: { side: 'integration', commit: commit || onto, subject: subject || '', slice: (trailer || '').split(',')[0].trim() || null, blob: entry.ours },
         theirs: { side: 'slice', commit: stopped, subject: await subjectOf(stopped), slice: sliceId, blob: entry.theirs },
         base: entry.base,
         excerpt: out.length < 12 ? firstConflict(join(place, entry.path)) : null,
@@ -331,27 +350,47 @@ export function createTeamIntegration({ store, state, git, locks, claims, runTes
     };
   }
 
-  /** Run the team's test command on a commit of the integration worktree, and leave the worktree on that commit. */
+  /** Both public entry points hold the team lock until the verdict and its journal entry are complete. */
   async function testsOn(record, place, commit, command, sliceId) {
-    const started = now();
-    const head = await commitOf(git, place, 'HEAD');
-    if (head !== commit) return { ok: false, commit, command, at: started, error: `the integration worktree is on ${head}, not on ${commit}` };
-    let result;
-    try {
-      result = await runTests({ cwd: place, command, commit, teamId: record.teamId, sliceId, projectPath: record.projectPath });
-    } catch (error) {
-      result = { ok: false, error: error?.message || String(error) };
+    const dataDir = store.path && store.path !== ':memory:' ? dirname(store.path) : join(getDataHome(), 'data');
+    const teamDir = join(dataDir, 'teams', record.teamId);
+    const dir = join(teamDir, 'logs');
+    async function run(cwd, revision, kind) {
+      const at = now();
+      const head = await commitOf(git, cwd, 'HEAD');
+      if (head !== revision) {
+        const result = { error: `The ${kind} worktree is on ${head}, expected ${revision}.` };
+        return gateRun({ result, commit: revision, command, at, dir, kind, durationMs: 0 });
+      }
+      let result;
+      try {
+        result = await runTests({
+          cwd, command, commit: revision, teamId: record.teamId, projectPath: record.projectPath,
+          sliceId: kind === 'baseline' ? null : sliceId, fullOutput: true,
+        });
+      } catch (error) {
+        result = { error: error?.message || String(error) };
+      }
+      const completed = gateRun({ result, commit: revision, command, at, dir, kind, durationMs: result?.durationMs ?? now() - at });
+      try {
+        const after = await commitOf(git, cwd, 'HEAD');
+        if (after !== revision) {
+          const where = kind === 'baseline' ? 'baseline worktree' : 'integration branch';
+          completed.error = `the test command moved the ${where}`;
+        }
+        if (kind !== 'baseline' && !await settle(cwd, revision)) {
+          completed.error = 'Could not restore the integration worktree after the tests.';
+        }
+      } catch (error) {
+        completed.error = `Could not verify the worktree after the tests: ${short(error.message)}`;
+      }
+      return completed;
     }
-    // What was tested is the commit: a test run that moved the branch did not test it.
-    const after = await commitOf(git, place, 'HEAD');
-    const moved = after !== commit;
-    await settle(place, commit);
-    return {
-      ok: result?.ok === true && !moved, commit, command, at: started, durationMs: Number(result?.durationMs) || now() - started,
-      exitCode: result?.exitCode ?? null, timedOut: result?.timedOut === true,
-      output: short(result?.output ?? '', 8000).slice(-8000),
-      ...(moved ? { error: 'the test command moved the integration branch' } : result?.error ? { error: short(result.error) } : {}),
-    };
+    const first = await run(place, commit, 'join');
+    // A confirming run is the same command on the same commit again: `rerun`, then `rerun-2` when the first one
+    // was cut short before the tests in question ran. Each keeps a log of its own.
+    const again = (n) => run(place, commit, n === 1 ? 'rerun' : `rerun-${n}`);
+    return judgeGate(first, () => baselineFor({ record, command, teamDir, sandbox: first.sandbox, git, state, setup, run, now }), again);
   }
 
   /**
@@ -375,7 +414,12 @@ export function createTeamIntegration({ store, state, git, locks, claims, runTes
       if (record.state === 'integrating') return refuse('TEAM_NEEDS_RECOVERY', `Team "${teamId}" is recorded in the middle of a join: run recover() first.`, { state: record.state });
       const current = sliceState(record, sliceId);
       const own = record.slices[sliceId] || {};
-      if (current === 'integrated') return { ok: true, sliceId, already: true, method: own.method || null, commit: own.integrationCommit || record.integration.head, before: record.integration.head, tests: record.integration.tests, ready: record.state === 'ready' };
+      if (current === 'integrated') {
+        const commit = own.integrationCommit || record.integration.head;
+        const saved = own.tests?.commit === commit ? own.tests : record.integration.tests;
+        return { ok: true, sliceId, already: true, method: own.method || null, commit,
+          before: record.integration.head, tests: saved?.commit === commit ? saved : null, ready: record.state === 'ready' };
+      }
       if (current !== 'done') return refuse('SLICE_NOT_DONE', `Slice "${sliceId}" is ${current}: only a finished slice (finishSlice) is joined.`, { state: current });
       const waiting = slice.dependsOn.filter((dep) => sliceState(record, dep) !== 'integrated');
       if (waiting.length) return refuse('DEPENDENCIES_NOT_INTEGRATED', `Slice "${sliceId}" is joined after ${waiting.join(', ')}.`, { waiting });
@@ -450,17 +494,19 @@ export function createTeamIntegration({ store, state, git, locks, claims, runTes
         if (!tests.ok) {
           const clean = await settle(place, before);
           if (!isCurrent()) return superseded(clean);
-          await state.writeSlice(teamId, sliceId, 'tests-failed', { tests: { ...tests, output: short(tests.output, 6000).slice(-6000) }, candidate, testsFailedAt: now() }, own.runId || null);
+          // `testedHead`: the slice's own commit this verdict is about (a later commit of the slice is not judged yet);
+          // `testedOn`: the integration commit it was joined onto (a verdict says nothing once that branch moved on).
+          await state.writeSlice(teamId, sliceId, 'tests-failed', { tests, candidate, testedHead: sliceHead, testedOn: before, group: null, testsFailedAt: now() }, own.runId || null);
           await state.writeTeam(teamId, 'running', { integrating: null });
-          return refuse('TESTS_FAILED', `The tests failed on ${candidate.slice(0, 12)} (slice "${sliceId}" joined on ${branch}). The integration branch is back at ${before.slice(0, 12)}, the last good commit.`, { sliceId, report: { teamId, sliceId, candidate, before, tests, clean } });
+          return refuse('TESTS_FAILED', `The tests failed on ${candidate.slice(0, 12)} (slice "${sliceId}" joined on ${branch}). The integration branch is back at ${before.slice(0, 12)}, the last good commit.${tests.error ? ` ${tests.error}` : ''}`, { sliceId, report: { teamId, sliceId, candidate, before, tests, clean } });
         }
         lastGood = candidate;
       }
       if (!isCurrent()) return superseded(await settle(place, before));
-      await state.writeSlice(teamId, sliceId, 'integrated', { integrationCommit: candidate, integratedHead: sliceHead, method, integratedAt: now() }, own.runId || null);
+      await state.writeSlice(teamId, sliceId, 'integrated', { integrationCommit: candidate, integratedHead: sliceHead, method, integratedAt: now(), tests: tests?.commit === candidate ? tests : null, group: null }, own.runId || null);
       const after = await state.record(teamId);
       const ready = after.plan.slices.every((each) => ['integrated', 'cancelled'].includes(sliceState(after, each.id)));
-      await state.writeTeam(teamId, ready ? 'ready' : 'running', { integrating: null, integration: { head: candidate, lastGood, tests: tests && tests.commit === candidate ? { ...tests, output: short(tests.output, 2000).slice(-2000) } : tests } });
+      await state.writeTeam(teamId, ready ? 'ready' : 'running', { integrating: null, integration: { head: candidate, lastGood, tests } });
       await claims.release(teamId, sliceId);
       if (ready) await announce(EVENT_KINDS.INTEGRATION_READY, teamId, { teamId, integrationBranch: branch, head: candidate, tested: !!tests && tests.commit === candidate && tests.ok === true });
       return { ok: true, sliceId, method, commit: candidate, before, tests: tests && tests.commit === candidate ? tests : null, ready };
@@ -491,6 +537,258 @@ export function createTeamIntegration({ store, state, git, locks, claims, runTes
     return { ok: results.every((each) => each.ok), ready: last.state === 'ready', results };
   }
 
+  /** A slice's branch as git has it: its head, where its own work starts, and how many commits it has beyond that. */
+  async function committedWork(record, sliceId) {
+    const cwd = record.projectPath;
+    const own = record.slices[sliceId] || {};
+    const head = await commitOf(git, cwd, `refs/heads/${branchName(record.teamId, sliceId)}`);
+    const from = own.integratedHead || own.startCommit || record.baseCommit;
+    if (!head) return { head: null, from, ahead: 0 };
+    const ahead = Number(line(await git(['rev-list', '--count', `${from}..${head}`], { cwd })) || 0);
+    return { head, from, ahead };
+  }
+
+  /**
+   * What of a slice could be joined now without a worker: its branch's head, the commits it has beyond where its
+   * own work starts (`ahead`), the head it was last finished at, and what is uncommitted in its worktree (never
+   * joined). Read only.
+   * @returns {Promise<{ ok: true, sliceId: string, state: string, head: string|null, from: string, ahead: number,
+   *   finishedHead: string|null, uncommitted: string[] } | { ok: false, code: string }>}
+   */
+  async function joinable(teamId, sliceId) {
+    const record = await state.record(teamId);
+    if (!record) return refuse('TEAM_NOT_FOUND', `No team named "${teamId}" is recorded.`);
+    if (!planSlice(record, sliceId)) return refuse('SLICE_NOT_FOUND', `Team "${teamId}" has no slice "${sliceId}".`);
+    const work = await committedWork(record, sliceId);
+    const worktree = worktreePath(record.projectPath, teamId, sliceId);
+    let uncommitted = [];
+    if (isDirectory(worktree) && await branchAt(git, worktree) === branchName(teamId, sliceId)) {
+      const changes = await changesOf(git, worktree);
+      uncommitted = [...new Set((changes || []).flatMap((change) => [change.path, change.from].filter(Boolean)))];
+    }
+    return { ok: true, sliceId, state: sliceState(record, sliceId), ...work, finishedHead: record.slices[sliceId]?.head || null, uncommitted };
+  }
+
+  /**
+   * A slice whose worker ended, but whose branch has commits beyond where its work starts: the slice is `done` at
+   * that committed head, so it can be joined, with no commit made and no worker started. The head is checked for
+   * ownership as a finished slice's is (a commit that touches a file the slice does not own is refused, and the
+   * slice stays as it is). What is uncommitted in its worktree stays there and is never joined: it is listed.
+   * A slice that is `done` at that very head already is left as it is.
+   *
+   * @returns {Promise<{ ok: true, sliceId: string, head: string, ahead: number, adopted: boolean, from?: string,
+   *   uncommitted: { path: string, owner: string|null }[] }
+   *   | { ok: false, code: 'SLICE_NOTHING_TO_JOIN'|'SLICE_ALREADY_JOINED'|'OWNERSHIP_VIOLATION'|string, message: string }>}
+   */
+  async function adoptCommitted(teamId, sliceId, { runId = null } = {}) {
+    const loaded = await load(teamId, sliceId);
+    if (!loaded.ok) return loaded;
+    const { record } = loaded;
+    if (record.state === 'integrating') return refuse('TEAM_NEEDS_RECOVERY', `Team "${teamId}" is recorded in the middle of a join: run recover() first.`, { state: record.state });
+    const current = sliceState(record, sliceId);
+    if (current === 'integrated') return refuse('SLICE_ALREADY_JOINED', `Slice "${sliceId}" is joined already.`, { sliceId, state: current });
+    if (!ADOPTABLE.has(current)) return refuse('SLICE_NOTHING_TO_JOIN', `Slice "${sliceId}" is ${current}: no worker has been at it, so it has nothing to join.`, { sliceId, state: current });
+    const own = record.slices[sliceId] || {};
+    return locks.run(sliceKey(teamId, sliceId), async () => {
+      const work = await committedWork(record, sliceId);
+      if (!work.head) return refuse('SLICE_BRANCH_MISSING', `The branch of slice "${sliceId}" is not there.`, { sliceId });
+      if (current === 'done' && own.head === work.head) return { ok: true, sliceId, head: work.head, ahead: work.ahead, adopted: false, uncommitted: [] };
+      if (work.ahead === 0) return refuse('SLICE_NOTHING_TO_JOIN', `The branch of slice "${sliceId}" has no commit beyond ${String(work.from).slice(0, 12)}, where its work starts: there is nothing to join.`, { sliceId, state: current, head: work.head, from: work.from });
+      const verdict = await claims.verifyOwnership(teamId, sliceId);
+      if (verdict.ok === false && verdict.code) return verdict;
+      if (verdict.violations.length) {
+        const violations = verdict.violations.map((entry) => ({ path: entry.path, status: entry.status, owner: entry.owner }));
+        return refuse('OWNERSHIP_VIOLATION', `The committed head of slice "${sliceId}" changes files the slice does not own (${violations.slice(0, 5).map((entry) => entry.path).join(', ')}${violations.length > 5 ? '…' : ''}): it is not joined.`, { sliceId, head: verdict.head, violations });
+      }
+      const uncommitted = verdict.uncommitted.map((entry) => ({ path: entry.path, owner: entry.owner ?? null }));
+      await state.writeSlice(teamId, sliceId, 'done', {
+        head: verdict.head, reference: verdict.reference, finishedAt: now(),
+        changed: cap(verdict.changed.map((entry) => ({ path: short(entry.path), status: entry.status }))),
+        stray: cap(verdict.stray.map((entry) => ({ path: short(entry.path), owner: entry.owner, status: entry.status }))),
+        warnings: cap(verdict.warnings.map((entry) => ({ code: entry.code, path: short(entry.path) })), 40),
+        violations: [],
+        // Taken from the branch as it was, not from a worker's report: what was uncommitted stayed out.
+        adopted: { at: now(), from: current, uncommitted: cap(uncommitted.map((entry) => ({ ...entry, path: short(entry.path) })), 40) },
+      }, runId || own.runId || null);
+      await claims.release(teamId, sliceId);
+      return { ok: true, sliceId, head: verdict.head, ahead: work.ahead, adopted: true, from: current, uncommitted };
+    });
+  }
+
+  /** How a slice's commits get onto `onto`, the integration branch as it stands (a group join moves it as it goes). */
+  async function joinPlan(record, sliceId, sliceHead, onto) {
+    const cwd = record.projectPath;
+    const own = record.slices[sliceId] || {};
+    const from = own.integratedHead || own.startCommit || record.baseCommit;
+    const fresh = Number(line(await git(['rev-list', '--count', `${from}..${sliceHead}`], { cwd })) || 0);
+    const nothingNew = fresh === 0 || await isAncestor(cwd, sliceHead, onto);
+    const merges = nothingNew ? 0 : Number(line(await git(['rev-list', '--count', '--merges', `${from}..${sliceHead}`], { cwd })) || 0);
+    const method = nothingNew ? 'none' : merges === 0 ? 'cherry-pick' : (await isAncestor(cwd, onto, sliceHead)) ? 'fast-forward' : 'merge';
+    return { from, method };
+  }
+
+  /**
+   * Join several finished slices at once: their commits go onto the integration branch in dependency order, the
+   * test command runs ONCE on the commit that holds all of them (the same gate as a single join: the base
+   * comparison, the confirming reruns), and the slices are `integrated` together or not at all.
+   *
+   *   - all of it went well: every listed slice is `integrated` on the same commit with the same test result, and
+   *     the integration branch is at that commit;
+   *   - a conflict: the join is aborted, the integration branch is exactly where it was, the slice that conflicted
+   *     is `conflict` (with the report) and the others are `done` again, as before;
+   *   - failed tests: the integration branch is back at the commit before the join (the last good one) and every
+   *     listed slice is `tests-failed` with the one verdict and the group it was judged in.
+   *
+   * Listed slices may depend on each other (the one depended on is joined first); a listed slice that depends on a
+   * slice that is neither listed nor joined is refused. Nothing is changed by a refusal.
+   *
+   * @param {string} teamId
+   * @param {string[]} sliceIds  2 to 6 distinct slices of the team, each `done` (finishSlice, adoptCommitted)
+   * @param {object} [options]
+   * @param {boolean} [options.test]  run the team's test command (default true)
+   * @param {string|string[]} [options.testCommand]  a command for this join instead of the team's
+   * @param {(sliceId: string) => boolean} [options.isCurrent]  false once a slice's worker took a new turn: the join
+   *                                  is rolled back, that slice is `running` again and the others `done`
+   * @returns {Promise<{ ok: true, sliceIds: string[], slices: { sliceId: string, method: string, head: string }[],
+   *   heads: Record<string, string>, commit: string, before: string, tests: object|null, ready: boolean }
+   *   | { ok: false, code: 'INVALID_SLICE_IDS'|'SLICE_IDS_UNKNOWN'|'SLICE_ALREADY_JOINED'|'SLICE_NOT_DONE'|'CONFLICT'|'TESTS_FAILED'|string,
+   *       message: string, sliceIds?: string[], sliceId?: string, heads?: object, report?: object }>}
+   */
+  async function integrateGroup(teamId, sliceIds, { test = true, testCommand = undefined, isCurrent = () => true } = {}) {
+    return locks.run(teamKey(teamId), async () => {
+      const record = await state.record(teamId);
+      if (!record) return refuse('TEAM_NOT_FOUND', `No team named "${teamId}" is recorded.`);
+      if (record.plan.readOnly) return refuse('TEAM_READ_ONLY', 'Read-only teams never commit, integrate or land.');
+      if (TERMINAL_TEAM_STATES.includes(record.state) || record.removed) return refuse('TEAM_NOT_ACTIVE', `Team "${teamId}" is ${record.removed ? 'removed' : record.state}.`, { state: record.state });
+      if (record.state === 'creating' || record.state === 'landing') return refuse('TEAM_NEEDS_RECOVERY', `Team "${teamId}" is recorded as ${record.state}: run recover() first.`, { state: record.state });
+      const given = Array.isArray(sliceIds) ? sliceIds.map((id) => (typeof id === 'string' ? id.trim() : '')) : [];
+      if (!Array.isArray(sliceIds) || given.some((id) => !id) || new Set(given).size !== given.length || given.length < GROUP_JOIN_LIMITS.min || given.length > GROUP_JOIN_LIMITS.max) {
+        return refuse('INVALID_SLICE_IDS', `A group join names ${GROUP_JOIN_LIMITS.min} to ${GROUP_JOIN_LIMITS.max} different slices of the team.`, { sliceIds: given });
+      }
+      const unknown = given.filter((id) => !planSlice(record, id));
+      if (unknown.length) return refuse('SLICE_IDS_UNKNOWN', `Team "${teamId}" has no slice ${unknown.map((id) => `"${id}"`).join(', ')}. Its slices: ${record.plan.slices.map((slice) => slice.id).join(', ')}.`, { unknown, slices: record.plan.slices.map((slice) => slice.id) });
+      if (record.state === 'integrating') return refuse('TEAM_NEEDS_RECOVERY', `Team "${teamId}" is recorded in the middle of a join: run recover() first.`, { state: record.state });
+      const joined = given.filter((id) => sliceState(record, id) === 'integrated');
+      if (joined.length) return refuse('SLICE_ALREADY_JOINED', `${joined.length === 1 ? `Slice "${joined[0]}" is` : `Slices ${joined.join(', ')} are`} joined already: name only slices that are not on ${integrationBranchName(teamId)} yet (a joined slice takes more work through a reopen).`, { sliceIds: joined });
+      const unfinished = given.filter((id) => sliceState(record, id) !== 'done');
+      if (unfinished.length) return refuse('SLICE_NOT_DONE', `${unfinished.map((id) => `Slice "${id}" is ${sliceState(record, id)}`).join('; ')}: only finished slices (finishSlice, adoptCommitted) are joined.`, { sliceIds: unfinished, states: Object.fromEntries(unfinished.map((id) => [id, sliceState(record, id)])) });
+      const waiting = [...new Set(given.flatMap((id) => planSlice(record, id).dependsOn.filter((dep) => !given.includes(dep) && sliceState(record, dep) !== 'integrated')))];
+      if (waiting.length) return refuse('DEPENDENCIES_NOT_INTEGRATED', `The group is joined after ${waiting.join(', ')}: join ${waiting.length === 1 ? 'it' : 'them'} first, or name ${waiting.length === 1 ? 'it' : 'them'} in the group.`, { waiting });
+      // Dependency order: a listed slice another listed slice depends on goes first.
+      const order = integrationOrder(record.plan).filter((id) => given.includes(id));
+
+      const cwd = record.projectPath;
+      const place = integrationWorktreePath(cwd, teamId);
+      const branch = integrationBranchName(teamId);
+      if (!isDirectory(place)) return refuse('INTEGRATION_WORKTREE_MISSING', `The integration worktree of team "${teamId}" is not there (${place}). Run recover() first.`, { path: place });
+      const on = await branchAt(git, place);
+      if (on !== branch) return refuse('INTEGRATION_MOVED', `The integration worktree is on ${on || 'no branch'}, not on ${branch}.`, { path: place });
+      const before = await commitOf(git, place, 'HEAD');
+      if (before !== record.integration.head) return refuse('INTEGRATION_MOVED', `${branch} is at ${before}, not at the commit SynaBun left it on (${record.integration.head}): somebody moved it. Run recover() to take it from here.`, { head: before, recorded: record.integration.head });
+      if (!await settle(place, before)) return refuse('INTEGRATION_WORKTREE_DIRTY', `The integration worktree of team "${teamId}" could not be cleaned.`, { path: place });
+      const heads = {};
+      for (const id of order) {
+        const own = record.slices[id] || {};
+        const sliceHead = await commitOf(git, cwd, `refs/heads/${branchName(teamId, id)}`);
+        if (!sliceHead) return refuse('SLICE_BRANCH_MISSING', `The branch of slice "${id}" is not there.`, { sliceId: id });
+        if (sliceHead !== own.head) return refuse('SLICE_MOVED', `The branch of slice "${id}" moved since the slice was finished: finish it again.`, { sliceId: id, head: sliceHead, finished: own.head || null });
+        heads[id] = sliceHead;
+      }
+      const runOf = (id) => record.slices[id]?.runId || null;
+      const names = order.join(' + ');
+
+      const under = { sliceId: null, sliceIds: order, group: order.map((id) => ({ sliceId: id, sliceHead: heads[id] })), before, startedAt: now() };
+      await state.writeTeam(teamId, 'integrating', { integrating: { ...under, phase: 'applying' } });
+      for (const id of order) await state.writeSlice(teamId, id, 'integrating', {}, runOf(id));
+
+      /** Every listed slice in a state again (`states(id)` → [state, data]) and the team out of the join. */
+      async function leave(states) {
+        for (const id of order) {
+          const [next, data = {}] = states(id);
+          await state.writeSlice(teamId, id, next, data, runOf(id));
+        }
+        await state.writeTeam(teamId, 'running', { integrating: null });
+      }
+      // A worker of one of them took a new turn while git or the tests ran: its slice is its again (the candidate is
+      // gone with the rollback); the others are finished as before. Nothing is joined.
+      async function superseded(clean, stale) {
+        if (!clean) return refuse('TEAM_NEEDS_RECOVERY', 'The superseded candidate could not be rolled back. Inspect the integration worktree before retrying.', { sliceIds: order });
+        await leave((id) => [stale.includes(id) ? 'running' : 'done']);
+        for (const id of stale) {
+          const assigned = await claims.assign(teamId, id, runOf(id));
+          if (!assigned.ok) return assigned;
+        }
+        return { ok: false, sliceIds: order, skipped: 'new-turn', superseded: stale };
+      }
+      const staleNow = () => order.filter((id) => !isCurrent(id));
+
+      const methods = {};
+      const env = await identityEnv(git, place, identity);
+      for (const id of order) {
+        const sliceHead = heads[id];
+        const onto = await commitOf(git, place, 'HEAD');
+        const { from, method } = await joinPlan(record, id, sliceHead, onto);
+        methods[id] = method;
+        if (method === 'none') continue;
+        const applied = method === 'cherry-pick'
+          ? await git(['cherry-pick', '--allow-empty', '--keep-redundant-commits', `${from}..${sliceHead}`], { cwd: place, env })
+          : method === 'fast-forward'
+            ? await git(['merge', '--ff-only', '-q', sliceHead], { cwd: place, env })
+            : await git(['merge', '--no-ff', '--no-edit', '-q', '-m', `Join slice ${id} of team ${teamId}\n\nSynaBun-Team: ${teamId}\nSynaBun-Slice: ${id}`, sliceHead], { cwd: place, env });
+        if (applied.ok) continue;
+        const report = await conflictReport(record, id, { place, before, sliceHead, method, onto });
+        const clean = await settle(place, before);
+        const stale = staleNow();
+        if (stale.length) return superseded(clean, stale);
+        if (!clean) log('teams:integration-not-clean', { teamId, sliceIds: order });
+        const ahead = order.slice(0, order.indexOf(id));
+        if (!report.files.length) {
+          // Not a conflict: git could not apply the commits for another reason. Every slice is still finished.
+          await leave((each) => ['done', each === id ? { lastJoinError: short(gitSaid(applied)) } : {}]);
+          return refuse('INTEGRATION_FAILED', `Slice "${id}" of the group ${names} could not be joined: ${gitSaid(applied)}. Nothing of the group was joined; the integration branch is unchanged.`, { sliceIds: order, sliceId: id, heads, before });
+        }
+        Object.assign(report, { clean, group: order, joinedAhead: ahead, heads });
+        const stored = { ...report, files: cap(report.files.map((file) => ({ ...file, path: short(file.path), excerpt: file.excerpt ? short(file.excerpt, 1500) : null })), 40) };
+        await leave((each) => (each === id ? ['conflict', { conflict: stored, conflictAt: now(), group: order }] : ['done']));
+        await announce(EVENT_KINDS.INTEGRATION_CONFLICT, teamId, { teamId, sliceId: id, sliceIds: order, files: report.files.map((file) => file.path).slice(0, 50), integrationHead: before, sliceHead });
+        return refuse('CONFLICT', `Slice "${id}" of the group ${names} conflicts with ${ahead.length ? `what is on ${branch} or was joined ahead of it in the group (${ahead.join(', ')})` : `what is already on ${branch}`} in ${report.files.slice(0, 5).map((file) => file.path).join(', ')}${report.files.length > 5 ? '…' : ''}. The join was aborted, nothing of the group was joined and the integration branch is unchanged; nothing was resolved.`, { sliceIds: order, sliceId: id, heads, report });
+      }
+
+      const candidate = await commitOf(git, place, 'HEAD');
+      const anythingNew = order.some((id) => methods[id] !== 'none');
+      const command = testCommand === undefined ? record.testCommand : testCommand;
+      let tests = record.integration.tests;
+      let lastGood = record.integration.lastGood;
+      if (anythingNew && test !== false && command) {
+        await state.writeTeam(teamId, 'integrating', { integrating: { ...under, candidate, phase: 'testing' } });
+        // One run of the gate for the whole group, on the commit that holds every listed slice.
+        tests = await testsOn(record, place, candidate, command, order.join('+'));
+        if (!tests.ok) {
+          const clean = await settle(place, before);
+          const stale = staleNow();
+          if (stale.length) return superseded(clean, stale);
+          const at = now();
+          await leave((id) => ['tests-failed', { tests, candidate, testedHead: heads[id], testedOn: before, group: order, testsFailedAt: at }]);
+          return refuse('TESTS_FAILED', `The tests failed on ${candidate.slice(0, 12)} (slices ${names} joined together on ${branch}). Nothing of the group was joined: the integration branch is back at ${before.slice(0, 12)}, the last good commit.${tests.error ? ` ${tests.error}` : ''}`, { sliceIds: order, heads, report: { teamId, sliceIds: order, heads, candidate, before, tests, clean } });
+        }
+        lastGood = candidate;
+      }
+      const stale = staleNow();
+      if (stale.length) return superseded(await settle(place, before), stale);
+      const shared = tests?.commit === candidate ? tests : null;
+      const at = now();
+      for (const id of order) {
+        await state.writeSlice(teamId, id, 'integrated', { integrationCommit: candidate, integratedHead: heads[id], method: methods[id], integratedAt: at, tests: shared, group: order }, runOf(id));
+      }
+      const after = await state.record(teamId);
+      const ready = after.plan.slices.every((each) => ['integrated', 'cancelled'].includes(sliceState(after, each.id)));
+      await state.writeTeam(teamId, ready ? 'ready' : 'running', { integrating: null, integration: { head: candidate, lastGood, tests } });
+      for (const id of order) await claims.release(teamId, id);
+      if (ready) await announce(EVENT_KINDS.INTEGRATION_READY, teamId, { teamId, integrationBranch: branch, head: candidate, tested: !!tests && tests.commit === candidate && tests.ok === true });
+      return { ok: true, sliceIds: order, slices: order.map((id) => ({ sliceId: id, method: methods[id], head: heads[id] })), heads, commit: candidate, before, tests: shared, ready };
+    });
+  }
+
   /**
    * Run the test command on the integration branch as it is now, and record the answer for that commit. Nothing is
    * taken back when they fail: the commit simply does not count as tested.
@@ -511,8 +809,8 @@ export function createTeamIntegration({ store, state, git, locks, claims, runTes
       const previous = record.state;
       await state.writeTeam(teamId, 'integrating', { integrating: { sliceId: null, before: head, candidate: head, phase: 'testing', startedAt: now() } });
       const tests = await testsOn(record, place, head, command, null);
-      await state.writeTeam(teamId, previous, { integrating: null, integration: { head, lastGood: tests.ok ? head : record.integration.lastGood, tests: { ...tests, output: short(tests.output, 2000).slice(-2000) } } });
-      return tests.ok ? { ok: true, commit: head, tests } : refuse('TESTS_FAILED', `The tests failed on ${head.slice(0, 12)}.`, { report: { teamId, candidate: head, tests } });
+      await state.writeTeam(teamId, previous, { integrating: null, integration: { head, lastGood: tests.ok ? head : record.integration.lastGood, tests } });
+      return tests.ok ? { ok: true, commit: head, tests } : refuse('TESTS_FAILED', `The tests failed on ${head.slice(0, 12)}.${tests.error ? ` ${tests.error}` : ''}`, { report: { teamId, candidate: head, tests } });
     });
   }
 
@@ -548,6 +846,60 @@ export function createTeamIntegration({ store, state, git, locks, claims, runTes
   }
 
   /**
+   * Reopen a joined slice for more work (the lead's `reopen`): its branch is brought to the integration branch's head
+   * (everything joined so far, its own earlier work included), its claims are taken again in the new run's name and
+   * the slice is `running` again. The earlier work stays on the integration branch, where it was joined; the slice's
+   * old head is kept in the journal (`reopened.previousHead`). Only the slice's own worktree is touched, after it is
+   * checked to be a worktree of its own on the slice's branch; `git reset --keep` refuses rather than lose an
+   * uncommitted change. Once the worker is done, the slice is finished and joined again like any other: only what
+   * it changed since the integration head (`integratedHead`) is taken onto the integration branch.
+   * @returns {Promise<{ ok: true, sliceId: string, worktree: string, branch: string, startCommit: string,
+   *   integrationHead: string, previousHead: string, rework: true, reopened: object } | { ok: false, code: string }>}
+   */
+  async function reopenSlice(teamId, sliceId, { runId = null } = {}) {
+    return locks.run(teamKey(teamId), async () => {
+      const loaded = await load(teamId, sliceId);
+      if (!loaded.ok) return loaded;
+      const { record } = loaded;
+      if (record.state === 'integrating') return refuse('TEAM_NEEDS_RECOVERY', `Team "${teamId}" is recorded in the middle of a join: run recover() first.`, { state: record.state });
+      const current = sliceState(record, sliceId);
+      if (current !== 'integrated') return refuse('SLICE_NOT_INTEGRATED', `Slice "${sliceId}" is ${current}: only a joined (integrated) slice is reopened.`, { state: current });
+      const own = record.slices[sliceId] || {};
+      const worktree = worktreePath(record.projectPath, teamId, sliceId);
+      const branch = branchName(teamId, sliceId);
+      return locks.run(sliceKey(teamId, sliceId), async () => {
+        if (!isDirectory(worktree)) return refuse('SLICE_WORKTREE_MISSING', `The worktree of slice "${sliceId}" is not there (${worktree}).`, { path: worktree });
+        const on = await branchAt(git, worktree);
+        if (on !== branch) return refuse('SLICE_BRANCH_MOVED', `The worktree of slice "${sliceId}" is on ${on || 'no branch'}, not on ${branch}.`, { path: worktree, branch, on: on || null });
+        if ((await operationsUnderWay(git, worktree, { exists })).any) return refuse('SLICE_WORKTREE_BUSY', `The worktree of slice "${sliceId}" is in the middle of another git operation.`, { path: worktree });
+        const integration = await commitOf(git, record.projectPath, `refs/heads/${integrationBranchName(teamId)}`);
+        if (!integration) return refuse('INTEGRATION_BRANCH_MISSING', `${integrationBranchName(teamId)} is not there. Run recover() first.`);
+        if (integration !== record.integration.head) return refuse('INTEGRATION_MOVED', `${integrationBranchName(teamId)} is at ${integration}, not at the commit SynaBun left it on (${record.integration.head}).`, { head: integration, recorded: record.integration.head });
+        const previous = await commitOf(git, worktree, 'HEAD');
+        if (previous !== integration) {
+          // --keep: the branch moves and the files follow, but an uncommitted change git would have to overwrite
+          // stops it, with nothing changed.
+          const moved = await git(['reset', '--keep', '-q', integration], { cwd: worktree });
+          if (!moved.ok) return refuse('SLICE_NOT_REOPENABLE', `Slice "${sliceId}" could not be brought to the integration branch (${integration.slice(0, 12)}): ${gitSaid(moved)}`, { path: worktree });
+        }
+        const claimed = await claims.assign(teamId, sliceId, runId);
+        if (!claimed.ok) {
+          if (previous && previous !== integration) await git(['reset', '--keep', '-q', previous], { cwd: worktree });
+          return claimed;
+        }
+        const reopened = { at: now(), previousHead: previous || null, integrationHead: integration, count: (Number(own.reopened?.count) || 0) + 1 };
+        await state.writeSlice(teamId, sliceId, 'running', {
+          startCommit: integration, integratedHead: integration, startedAt: now(), rework: true, reopened,
+          // What the earlier join recorded is not this round's: the new round is judged on its own.
+          tests: null, candidate: null, testedHead: null, testedOn: null, group: null, adopted: null, conflict: null, resolving: null, violations: [], stray: [], lastJoinError: null,
+        }, runId);
+        if (record.state === 'ready' || record.state === 'planned') await state.writeTeam(teamId, 'running', {});
+        return { ok: true, sliceId, worktree, branch, startCommit: integration, integrationHead: integration, previousHead: previous || null, rework: true, reopened };
+      });
+    });
+  }
+
+  /**
    * Somebody committed on the integration branch itself, in its worktree (an integrator worker fixing what the
    * slices together broke, the owner): take its head as the team's. Only a move forward from the commit SynaBun
    * left it on is taken, and only a worktree with nothing uncommitted. The new head counts as untested.
@@ -576,5 +928,5 @@ export function createTeamIntegration({ store, state, git, locks, claims, runTes
     });
   }
 
-  return { finishSlice, integrate, integrateAll, testIntegration, resolveInSlice, acceptIntegrationHead, settle, conflictReport };
+  return { finishSlice, integrate, integrateAll, integrateGroup, joinable, adoptCommitted, testIntegration, resolveInSlice, reopenSlice, acceptIntegrationHead, settle, conflictReport };
 }

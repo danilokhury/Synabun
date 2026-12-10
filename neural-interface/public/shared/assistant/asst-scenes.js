@@ -26,7 +26,7 @@ import { isSteering, steerTranslator } from './asst-state.js'; // steer's boot p
 const steerT = (t) => steerTranslator((key, params) => t(key, '', params) || key, typeof document === 'object' ? document.documentElement?.lang : 'en');
 
 /** The scenes: one per task class SynaBun dispatches, and the generic one. */
-export const SCENES = Object.freeze(['quick', 'code', 'complex', 'review', 'research', 'browser', 'computer', 'automation', 'design', 'image_gen', 'video_gen', 'generic']);
+export const SCENES = Object.freeze(['quick', 'code', 'complex', 'review', 'research', 'browser', 'computer', 'automation', 'design', 'image_gen', 'video_gen', 'shopping', 'generic']);
 
 /**
  * Per scene: its words (an i18n key and the English), the mascot's pose
@@ -39,6 +39,7 @@ export const SCENE_SPECS = Object.freeze({
   complex: { label: ['assistant.stage.scene.complex', 'Complex task'], pose: 'think' },
   review: { label: ['assistant.stage.scene.review', 'Reviewing'], pose: 'read' },
   research: { label: ['assistant.stage.scene.research', 'Researching'], pose: 'search' },
+  shopping: { label: ['assistant.stage.scene.shopping', 'Shopping'], pose: 'shopping' },
   browser: { label: ['assistant.stage.scene.browser', 'Browsing'], pose: 'web' },
   computer: { label: ['assistant.stage.scene.computer', 'Using the computer'], pose: 'computer', gaze: 'pointer' },
   automation: { label: ['assistant.stage.scene.automation', 'Automating'], pose: 'plan', pop: true },
@@ -301,6 +302,7 @@ function obj(v) {
 /** The scene a tool call implies on its own, or null (the class decides). */
 export function activityScene(activity, taskClass = '') {
   if (!activity?.kind) return null;
+  if (activity.kind === 'shop') return 'shopping';
   const id = activity.kind === 'think' ? 'thinking' : activity.kind;
   return SCENE_ASSET_KEYS.includes(id) ? id : null;
 }

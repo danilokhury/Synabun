@@ -64,7 +64,7 @@ export type ToolListParse = ParsedToolList | ToolListFailure;
 export type CustomPresets = Readonly<Record<string, { groups?: unknown } | readonly unknown[] | null | undefined>>;
 
 export type ToolListSource = 'dispatch' | 'launch' | 'runtime';
-export type AddedReason = 'browser-group' | 'uses-browser' | 'design';
+export type AddedReason = 'browser-group' | 'uses-browser' | 'design' | 'shopping';
 export interface AddedGroup { id: string; why: AddedReason }
 
 export interface ResolveToolListContext {
@@ -381,6 +381,7 @@ export function resolveToolList(requested: readonly string[] | string | null | u
     groups.add(id);
     added.push({ id, why });
   };
+  if (context.taskClass === 'shopping') add('shopping', 'shopping');
   if ([...groups].some((id) => id !== 'browser' && isBrowserGroup(id))) add('browser', 'browser-group');
   if (context.usesBrowser === true) add('browser', 'uses-browser');
   const design = context.taskClass === 'design';

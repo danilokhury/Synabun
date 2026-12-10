@@ -28,8 +28,9 @@
 // `cloneNodeModules()` is one: a copy-on-write clone of the project's ignored node_modules folders, where the file
 // system can clone. Changing dependencies (lockfiles, and with them the manifests) is the lockfile-owner slice's.
 
+import { ensureExcluded } from '../git-exclude.js';
 import { execFile } from 'node:child_process';
-import { appendFileSync, constants as FS, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, statfsSync } from 'node:fs';
+import { constants as FS, lstatSync, mkdirSync, readdirSync, realpathSync, rmdirSync, statfsSync } from 'node:fs';
 import { copyFile, cp, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join, posix, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -108,21 +109,21 @@ async function commitsOnlyIn(git, cwd, upstream, head, limit) {
  * Is `branch` merged into `target`, for a guarded cleanup? SynaBun joins slices on the integration branch by
  * cherry-pick, so a slice branch's own commits are usually not ancestors of the target, only copies of them are.
  *
- * - `via: 'ancestor'`: the branch's head is an ancestor of the target (deleted with `git branch -d`).
+ * - `via: 'ancestor'`: the branch's head is an ancestor of the target.
  * - `via: 'patch-equivalent'`: every commit the branch has beyond `base` that the target cannot reach has a
  *   patch-equivalent commit the target reaches (`git cherry <target> <branch> <base>` prints no `+` line), and none of
- *   them is a merge commit (deleted by compare-and-swap on `head`, never by `branch -D`).
+ *   them is a merge commit.
  * - Otherwise `ok: false`, with the commits that have no equivalent in `commits`. A merge commit the target cannot
  *   reach is always one of them: it has no single patch to compare, and `git cherry` passes over merges in silence.
  *
  * @returns {Promise<{ ok: boolean, branch: string, head: string|null, via: 'ancestor'|'patch-equivalent'|null,
  *   commits: string[], detail: string }>}
  */
-export async function mergedInto(git, cwd, branch, target, base) {
+export async function mergedInto(git, cwd, branch, target, base, targetHead) {
   const out = (ok, head, via, commits, detail) => ({ ok, branch, head, via, commits, detail: `${branch}: ${detail}` });
   if (!target) return out(false, null, null, [], 'no landing target is recorded');
   const head = await commitOf(git, cwd, `refs/heads/${branch}`);
-  const targetHead = await commitOf(git, cwd, `refs/heads/${target}`);
+  if (targetHead === undefined) targetHead = await commitOf(git, cwd, `refs/heads/${target}`);
   if (!head) return out(false, null, null, [], 'the branch is not there');
   if (!targetHead) return out(false, head, null, [], `the landing target ${target} is not there`);
   if ((await git(['merge-base', '--is-ancestor', head, targetHead], { cwd })).ok) return out(true, head, 'ancestor', [], `ancestor of ${target}`);
@@ -162,13 +163,7 @@ export async function repositoryOf(git, projectPath) {
 export async function ensureWorktreesExcluded(git, projectPath) {
   const probe = await git(['check-ignore', '-q', '--no-index', '--', `${WORKTREES_DIR}/probe`], { cwd: projectPath });
   if (probe.status === 0) return { added: false };
-  const where = line(await git(['rev-parse', '--git-path', 'info/exclude'], { cwd: projectPath }));
-  if (!where) return { added: false, error: 'the repository\'s exclude file could not be found' };
-  const file = isAbsolute(where) ? where : resolve(projectPath, where);
-  mkdirSync(dirname(file), { recursive: true });
-  const before = existsSync(file) ? readFileSync(file, 'utf8') : '';
-  appendFileSync(file, `${before && !before.endsWith('\n') ? '\n' : ''}${WORKTREES_DIR}/\n`);
-  return { added: true, file };
+  return ensureExcluded(projectPath, `${WORKTREES_DIR}/`);
 }
 
 // ── dependency setup ─────────────────────────────────────────────────────────
@@ -550,16 +545,17 @@ export function createTeamWorktrees({ state, git, locks, setup: defaultSetup = n
 
   /**
    * The checks of a guarded removal, read only: every worktree is a linked worktree of its own on its branch, clean
-   * (nothing uncommitted, untracked files included), and every branch is merged into `target` (mergedInto), with
-   * `git branch -d`'s own criterion met for the ancestors it deletes. The same checks answer "could this go now"
-   * for a list (`onTarget`) and run again, under the repository's lock, right before anything is removed.
-   * → { items: [{ sliceId, path, branch, head, via }], checks: [{ name: 'clean'|'merged', ok, detail, sliceId, … }] }
+   * (nothing uncommitted, untracked files included), and every branch is merged into the same target commit.
+   * The same checks answer "could this go now" for a list (`onTarget`) and run again under the repository
+   * lock right before removal.
+   * → { targetHead, items: [{ sliceId, path, branch, head }], checks: [{ name: 'clean'|'merged', ok, detail, sliceId, … }] }
    */
   async function guardedChecks(record, target) {
     const teamId = record.teamId;
     const checks = [];
     const items = piecesOf(record.plan).map(sliceId => ({ sliceId, path: worktreePath(record.projectPath, teamId, sliceId), branch: sliceId === INTEGRATION_SLICE_ID ? integrationBranchName(teamId) : branchName(teamId, sliceId) }));
     const registered = await listWorktrees(git, record.projectPath);
+    const targetHead = target ? await commitOf(git, record.projectPath, `refs/heads/${target}`) : null;
     for (const item of items) {
       let linked = false;
       try { linked = lstatSync(join(item.path, '.git')).isFile() && !lstatSync(item.path).isSymbolicLink(); } catch {}
@@ -571,20 +567,11 @@ export function createTeamWorktrees({ state, git, locks, setup: defaultSetup = n
       }
       // Merged: an ancestor of the target, or every commit beyond the base patch-equivalent to one in it
       // (mergedInto). The head it checked is the one the deletion compares against.
-      const merged = await mergedInto(git, record.projectPath, item.branch, target, record.baseCommit);
+      const merged = await mergedInto(git, record.projectPath, item.branch, target, record.baseCommit, targetHead);
       item.head = merged.head;
-      item.via = merged.via;
       checks.push({ name: 'merged', ok: merged.ok, detail: merged.detail, branch: item.branch, head: merged.head, via: merged.via, commits: merged.commits, sliceId: item.sliceId });
     }
-    // branch -d checks the configured upstream, or HEAD when none exists.
-    // Verify that criterion too for the ancestors it deletes, so a different target checkout cannot cause
-    // partial removal. A patch-equivalent branch is deleted by compare-and-swap, which asks neither.
-    for (const item of items.filter((each) => each.via === 'ancestor')) {
-      const upstream = line(await git(['rev-parse', '--abbrev-ref', `${item.branch}@{upstream}`], { cwd: record.projectPath })) || 'HEAD';
-      const safe = (await git(['merge-base', '--is-ancestor', item.head, upstream], { cwd: record.projectPath })).ok;
-      checks.push({ name: 'merged', ok: safe, detail: `${item.branch}: safe branch -d against ${upstream}`, branch: item.branch, sliceId: item.sliceId });
-    }
-    return { items, checks };
+    return { targetHead, items, checks };
   }
 
   /**
@@ -682,7 +669,7 @@ export function createTeamWorktrees({ state, git, locks, setup: defaultSetup = n
           checks.push({ name: 'on-target', ok: on.ok, detail: on.detail });
           if (!on.ok) return refuse('NOT_ON_TARGET', on.detail, { checks });
         }
-        const { items, checks: guardedList } = await guardedChecks(subject, target);
+        const { targetHead, items, checks: guardedList } = await guardedChecks(subject, target);
         checks.push(...guardedList);
         const failed = checks.find(c => !c.ok);
         if (failed) return refuse(failed.name === 'merged' ? 'BRANCH_NOT_MERGED' : 'WORKTREE_DIRTY', failed.detail, { checks });
@@ -699,13 +686,9 @@ export function createTeamWorktrees({ state, git, locks, setup: defaultSetup = n
           };
           await state.writeTeam(teamId, 'merged', { landing: null, landed: landedOutside });
         }
-        // All checks precede all mutations. The branches are settled first, in one atomic ref transaction: every
-        // ancestor is verified at the head that was checked, and every patch-equivalent branch is deleted only if it
-        // is still at that head (`git branch -d` refuses those, and `-D` is never used). Such a branch is checked
-        // out in its worktree, so that worktree's HEAD is detached at the same commit first (no file or index
-        // changes); a failed transaction puts every HEAD back and removes nothing.
+        // Detach each verified worktree at its checked commit. The transaction below deletes the team's refs
+        // together only if they and the landing target still match the commits used in the merge checks.
         const cwd = record.projectPath;
-        const equivalent = items.filter((each) => each.via === 'patch-equivalent');
         const detached = [];
         const reattach = async () => {
           const failures = [];
@@ -715,7 +698,7 @@ export function createTeamWorktrees({ state, git, locks, setup: defaultSetup = n
           }
           return failures;
         };
-        for (const item of equivalent) {
+        for (const item of items) {
           const detach = await git(['update-ref', '--no-deref', '-m', 'SynaBun cleanup', 'HEAD', item.head], { cwd: item.path });
           if (!detach.ok) {
             const failures = await reattach();
@@ -725,28 +708,24 @@ export function createTeamWorktrees({ state, git, locks, setup: defaultSetup = n
           detached.push(item);
         }
         const transaction = [
-          ...items.filter((each) => each.via === 'ancestor').map((each) => `verify refs/heads/${each.branch} ${each.head}`),
-          ...equivalent.map((each) => `delete refs/heads/${each.branch} ${each.head}`),
-        ].join('\n') + '\n';
-        const settled = await git(['update-ref', '-m', 'SynaBun cleanup', '--stdin'], { cwd, input: transaction });
+          `verify refs/heads/${target}\0${targetHead}\0`,
+          ...items.map((each) => `delete refs/heads/${each.branch}\0${each.head}\0`),
+        ].join('');
+        const settled = await git(['update-ref', '--no-deref', '-m', 'SynaBun cleanup', '--stdin', '-z'], { cwd, input: transaction });
         if (!settled.ok) {
           const failures = await reattach();
           if (failures.length) throw new Error(`Cleanup interrupted: ${gitSaid(settled)}; ${failures.join('; ')}`);
           const moved = [];
-          for (const item of items) {
+          for (const item of [{ branch: target, head: targetHead }, ...items]) {
             const current = await commitOf(git, cwd, `refs/heads/${item.branch}`);
             if (current !== item.head) moved.push(`${item.branch} (checked at ${item.head}, now ${current || 'gone'})`);
           }
-          return refuse('BRANCH_MOVED', `${moved.length ? `${moved.join(', ')} moved` : 'A team branch changed'} between the merged check and the deletion (${gitSaid(settled)}). Nothing was removed.`, { checks, moved });
+          return refuse('BRANCH_MOVED', `${moved.length ? `${moved.join(', ')} moved` : 'Could not verify the checked branches'} between the merged check and the deletion (${gitSaid(settled)}). Nothing was removed.`, { checks, moved });
         }
         const removed = [];
         for (const item of items) {
           const gone = await git(['worktree', 'remove', item.path], { cwd });
           if (!gone.ok) throw new Error(`Cleanup interrupted: ${gitSaid(gone)}`);
-          if (item.via === 'ancestor') {
-            const deleted = await git(['branch', '-d', item.branch], { cwd });
-            if (!deleted.ok) throw new Error(`Cleanup interrupted: ${gitSaid(deleted)}`);
-          }
           removed.push({ sliceId: item.sliceId, path: item.path, branch: item.branch });
         }
         const pruned = await git(['worktree', 'prune'], { cwd: record.projectPath });

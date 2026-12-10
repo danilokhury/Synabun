@@ -130,6 +130,7 @@ export function isNeverBackedUpDir(relativePath) {
 // data/<folder>/… by group. Anything not named here is `settings`.
 const DATA_DIR_GROUPS = new Map([
   ['scratch', 'scratch'],
+  ['video-studio', 'media'], ['video-studio-work', 'caches'],
   ['media', 'media'], ['x-media', 'media'], ['x-showcase', 'media'], ['images', 'media'], ['extension-uploads', 'media'],
   ['assistant', 'conversations'], ['assistant-usage', 'conversations'], ['run-tails', 'conversations'],
   // Made again by what uses them: a tab's OpenCode configuration folder (with its node_modules), the editor's

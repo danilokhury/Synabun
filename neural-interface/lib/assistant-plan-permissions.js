@@ -61,6 +61,16 @@ const SYNABUN_READ_TOOLS = new Set([
 const SYNABUN_REPLY_TOOLS = new Set(REPLY_TOOLS);
 // Multiplexed SynaBun tools: read-only for these actions only.
 const SYNABUN_READ_ACTIONS = {
+  video_project: new Set(['get', 'list', 'ledger', 'job']),
+  video_surface: new Set(['list', 'probe', 'quota', 'map']),
+  video_storyboard: new Set(['show']),
+  video_frames: new Set(['list']),
+  video_clips: new Set(['list']),
+  video_segments: new Set(['list']),
+  video_audio: new Set(['show']),
+  video_edit: new Set(['show']),
+  video_render: new Set(['list']),
+  video_review: new Set(['gate_status']),
   memories: new Set(['recent', 'stats', 'by-category', 'by-project', 'get', 'get-batch', 'history', 'context', 'triage']),
   category: new Set(['list']),
   tool_groups: new Set(['get']),

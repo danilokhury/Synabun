@@ -21,7 +21,7 @@
 // No DOM.
 
 import { EVALS_SCHEMA, EVAL_SPLITS, normalizedCaseText, validateEvals } from './ss-evals.js';
-import { stats } from './ss-eval-grade.js';
+import { graderFailedNote, isTrialUngraded, stats, ungradedPairExclusions } from './ss-eval-grade.js';
 
 export const IMPORT_DIALECTS = Object.freeze(['synabun-evals/1', 'skill-creator-tasks', 'agent-skills-tasks', 'skill-creator-triggers']);
 export const SPLIT_SHARES = Object.freeze({ validation: 0.2, test: 0.2 });
@@ -188,55 +188,81 @@ export function configurationName(trial, run) {
 /** A stable id of a trial in the skill-creator's layout: never two the same (the trial id is part of it). */
 export const exportRunId = (trial, run) => `eval-${trial.caseId}-${configurationName(trial, run)}-run-${trial.repetition}-${trial.trialId}`;
 
+const trialGradeMeta = (trial) => ({
+  ungraded: typeof trial?.grade?.ungraded === 'number' && trial.grade.ungraded > 0 ? trial.grade.ungraded : 0,
+  complete: !isTrialUngraded(trial),
+  graderError: typeof trial?.grade?.graderError === 'string' && trial.grade.graderError.trim() ? trial.grade.graderError : null,
+});
+
 /** A trial's grading.json in the skill-creator's shape (unverifiable exported as not passed, said in the evidence). */
 export function exportGrading(trial) {
   const rows = (trial?.grade?.assertions || []).filter((a) => a.status !== 'error');
   const expectations = rows.map((a) => ({ text: a.text, passed: a.status === 'passed', evidence: a.status === 'unverifiable' ? `unverifiable: ${a.evidence || ''}`.trim() : (a.evidence || '') }));
   const passed = expectations.filter((e) => e.passed).length;
-  return { expectations, summary: { passed, failed: expectations.length - passed, total: expectations.length, pass_rate: expectations.length ? passed / expectations.length : null } };
+  return {
+    expectations,
+    summary: { passed, failed: expectations.length - passed, total: expectations.length, pass_rate: expectations.length ? passed / expectations.length : null },
+    ...trialGradeMeta(trial),
+  };
 }
 
 const signed = (x, digits) => (x === null || x === undefined ? null : `${x >= 0 ? '+' : ''}${x.toFixed(digits)}`);
 const statBlock = (s) => (s ? { mean: s.mean, stddev: s.sd, min: s.min, max: s.max } : null);
 
 /**
- * A run in the skill-creator's benchmark.json shape: one entry per graded task trial, the actual repetitions and
+ * A run in the skill-creator's benchmark.json shape: one entry per completed task trial, the actual repetitions and
  * models, run_summary per configuration and the delta (with_skill minus the baseline configuration) as signed text.
- * Tokens are not measured as tokens here, so they are null (never characters); a run without a baseline has no delta.
+ * Ungraded trials (and the paired counterpart of any ungraded trial) are excluded from pass_rate summary/delta, and
+ * a grader-failed note is added to `notes`. Tokens are not measured as tokens here, so they are null (never characters);
+ * a run without a baseline has no delta.
  */
 export function exportBenchmark(run) {
   const trials = (run?.trials || []).filter((t) => t.kind === 'task' && t.status === 'completed');
-  const runs = trials.map((t) => {
+  const { excluded, ungradedPairs } = ungradedPairExclusions(trials);
+  const entries = trials.map((t) => {
     const g = exportGrading(t);
+    const notes = g.complete ? [] : [g.graderError ? `Grader failed: ${g.graderError}` : (g.ungraded > 0 ? `${g.ungraded} model-graded assertion(s) ungraded.` : 'Incomplete grading.')];
     return {
-      eval_id: t.caseId, configuration: configurationName(t, run), run_number: t.repetition, run_id: exportRunId(t, run),
-      result: { pass_rate: g.summary.pass_rate, passed: g.summary.passed, failed: g.summary.failed, total: g.summary.total, time_seconds: Number.isFinite(t.durationMs) ? t.durationMs / 1000 : null, tokens: null, tool_calls: Array.isArray(t.toolCalls) ? t.toolCalls.length : null, errors: t.grade?.counts?.error ?? null, cost_usd: Number.isFinite(t.costUsd) ? t.costUsd : null },
-      expectations: g.expectations, notes: [],
+      trial: t,
+      row: {
+        eval_id: t.caseId, configuration: configurationName(t, run), run_number: t.repetition, run_id: exportRunId(t, run),
+        result: { pass_rate: g.summary.pass_rate, passed: g.summary.passed, failed: g.summary.failed, total: g.summary.total, ungraded: g.ungraded, complete: g.complete, graderError: g.graderError, time_seconds: Number.isFinite(t.durationMs) ? t.durationMs / 1000 : null, tokens: null, tool_calls: Array.isArray(t.toolCalls) ? t.toolCalls.length : null, errors: t.grade?.counts?.error ?? null, cost_usd: Number.isFinite(t.costUsd) ? t.costUsd : null },
+        expectations: g.expectations, notes,
+      },
     };
   });
+  const runs = entries.map((e) => e.row);
   const configs = [...new Set(runs.map((r) => r.configuration))];
   const summary = {};
+  let gradedTrials = 0;
+  let ungradedTrials = 0;
   for (const c of configs) {
-    const mine = runs.filter((r) => r.configuration === c);
-    summary[c] = { pass_rate: statBlock(stats(mine.map((r) => r.result.pass_rate))), time_seconds: statBlock(stats(mine.map((r) => r.result.time_seconds))), tokens: null };
+    const mine = entries.filter((e) => e.row.configuration === c);
+    const cGraded = mine.filter((e) => e.row.result.complete && e.row.result.pass_rate !== null).length;
+    const cUngraded = mine.filter((e) => !e.row.result.complete).length;
+    gradedTrials += cGraded;
+    ungradedTrials += cUngraded;
+    const passRates = mine.filter((e) => !excluded.has(e.trial)).map((e) => e.row.result.pass_rate);
+    summary[c] = { pass_rate: statBlock(stats(passRates)), time_seconds: statBlock(stats(mine.map((e) => e.row.result.time_seconds))), tokens: null, gradedTrials: cGraded, ungradedTrials: cUngraded };
   }
   const base = configs.find((c) => c !== 'with_skill') || null;
   if (summary.with_skill && base && summary[base]) {
     const d = (k) => (summary.with_skill[k]?.mean !== undefined && summary[base][k]?.mean !== undefined ? summary.with_skill[k].mean - summary[base][k].mean : null);
-    summary.delta = { pass_rate: signed(d('pass_rate'), 2), time_seconds: signed(d('time_seconds'), 1), tokens: null, against: base };
+    summary.delta = { pass_rate: signed(d('pass_rate'), 2), time_seconds: signed(d('time_seconds'), 1), tokens: null, against: base, ungradedPairs };
   }
   const reps = [...new Set(trials.map((t) => t.repetition))].length || null;
+  const gf = graderFailedNote(run);
   return {
     metadata: {
       skill_name: run?.skill?.name || '', skill_path: null,
       executor_model: [...new Set(trials.map((t) => { const r = t.actualRuntime || t.runtime; return `${r.provider}${r.model ? `/${r.model}` : ''}`; }))].join(', ') || null,
-      analyzer_model: [...new Set(trials.map((t) => t.grade?.grader).filter((r) => r?.provider).map((r) => `${r.provider}${r.model ? `/${r.model}` : ''}`))].join(', ') || null,
+      analyzer_model: [...new Set(trials.filter((t) => !t.grade?.graderError).map((t) => t.grade?.grader).filter((r) => r?.provider).map((r) => `${r.provider}${r.model ? `/${r.model}` : ''}`))].join(', ') || null,
       timestamp: run?.finishedAt || run?.createdAt || null,
       evals_run: [...new Set(trials.map((t) => t.caseId))],
       runs_per_configuration: reps,
-      synabun: { evalRunId: run?.evalRunId || null, revisionId: run?.skill?.revisionId || null, suiteDigest: run?.suite?.digest || null, experiment: run?.experiment?.digest || null, orientation: 'with_skill-minus-baseline' },
+      synabun: { evalRunId: run?.evalRunId || null, revisionId: run?.skill?.revisionId || null, suiteDigest: run?.suite?.digest || null, experiment: run?.experiment?.digest || null, orientation: 'with_skill-minus-baseline', gradedTrials, ungradedTrials, ungradedPairs },
     },
-    runs, run_summary: summary, notes: [],
+    runs, run_summary: summary, notes: gf ? [gf] : [],
   };
 }
 
@@ -251,18 +277,28 @@ export function exportFeedback(run) {
 /** A run in the Agent Skills evaluation guide's shape: assertion_results per run, numeric deltas. */
 export function exportAgentSkills(run) {
   const trials = (run?.trials || []).filter((t) => t.kind === 'task' && t.status === 'completed');
-  const runs = trials.map((t) => ({
-    eval_id: t.caseId, configuration: configurationName(t, run), run: t.repetition,
-    assertion_results: (t.grade?.assertions || []).filter((a) => a.status !== 'error').map((a) => ({ assertion: a.text, passed: a.status === 'passed', evidence: a.evidence || '' })),
-    pass_rate: t.grade?.passRate ?? null,
+  const { excluded, ungradedPairs } = ungradedPairExclusions(trials);
+  const entries = trials.map((t) => ({
+    trial: t,
+    row: {
+      eval_id: t.caseId, configuration: configurationName(t, run), run: t.repetition,
+      assertion_results: (t.grade?.assertions || []).filter((a) => a.status !== 'error').map((a) => ({ assertion: a.text, passed: a.status === 'passed', evidence: a.evidence || '' })),
+      pass_rate: t.grade?.passRate ?? null,
+      ...trialGradeMeta(t),
+    },
   }));
-  const rate = (c) => stats(runs.filter((r) => r.configuration === c).map((r) => r.pass_rate));
+  const runs = entries.map((e) => e.row);
+  const rate = (c) => stats(entries.filter((e) => e.row.configuration === c && !excluded.has(e.trial)).map((e) => e.row.pass_rate));
   const w = rate('with_skill');
   const baseName = runs.some((r) => r.configuration === 'old_skill') ? 'old_skill' : 'without_skill';
   const b = rate(baseName);
+  const gradedTrials = runs.filter((r) => r.complete && typeof r.pass_rate === 'number' && Number.isFinite(r.pass_rate)).length;
+  const ungradedTrials = runs.filter((r) => !r.complete).length;
+  const gf = graderFailedNote(run);
   return {
     skill_name: run?.skill?.name || '', runs,
-    benchmark: { with_skill: { pass_rate: w?.mean ?? null, n: w?.n ?? 0 }, [baseName]: { pass_rate: b?.mean ?? null, n: b?.n ?? 0 }, delta: { pass_rate: w && b ? w.mean - b.mean : null } },
+    benchmark: { with_skill: { pass_rate: w?.mean ?? null, n: w?.n ?? 0 }, [baseName]: { pass_rate: b?.mean ?? null, n: b?.n ?? 0 }, delta: { pass_rate: w && b ? w.mean - b.mean : null }, gradedTrials, ungradedTrials, ungradedPairs },
+    notes: gf ? [gf] : [],
   };
 }
 

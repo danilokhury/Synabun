@@ -7986,6 +7986,8 @@
         "warning": "O Codex pode ler arquivos neste Mac enquanto testa; use-o só em skills em que você confia.",
         "ask": "O Codex só roda esta versão depois que você permitir.",
         "askBoth": "O Codex só roda esta versão, e a anterior com que ela é comparada, depois que você permitir.",
+        "askGrader": "O Codex só avalia esta versão depois que você permitir.",
+        "askGraderBoth": "O Codex só avalia esta versão, e a anterior com que ela é comparada, depois que você permitir.",
         "confirm": "Permitir o Codex nesta versão",
         "confirmed": "O Codex está permitido nesta versão.",
         "confirmedAt": "O Codex foi permitido nesta versão {when}.",
@@ -8048,10 +8050,15 @@
           "trigger": "Acionamentos"
         },
         "runtime": "Runtime",
+        "pickRuntime": "Escolha o provedor e o modelo…",
+        "runtimeHint": "Escolha o provedor e o modelo que vão responder antes de rodar. Nenhum modelo vem pré-selecionado.",
+        "noModelSummary": "Nenhum modelo escolhido",
+        "loadingModels": "Carregando modelos…",
+        "noModels": "Nenhum modelo disponível",
+        "catalogError": "Não foi possível carregar os modelos",
+        "catalogErrorHint": "Não foi possível carregar o catálogo de modelos. Recarregue a página para escolher um provedor e um modelo.",
         "addRuntime": "Comparar em outro runtime",
         "removeRuntime": "Remover este runtime",
-        "providerDefault": "{provider} · modelo mais barato",
-        "providerDefaultModel": "{provider} · {model} (mais barato)",
         "providerOff": "{provider} · {reason}",
         "baseline": "Comparar com",
         "baselines": {
@@ -8067,16 +8074,30 @@
         "minutes": "Limite de tempo",
         "minutesN": "{n} min",
         "more": "Mais opções",
-        "moreHelp": "Repetições deixam a leitura mais estável (um acionamento passa com taxa de metade ou mais). O avaliador é outro provedor, não o que escreveu a skill, quando há um disponível.",
+        "moreHelp": "Repetições deixam a leitura mais estável (um acionamento passa com taxa de metade ou mais). A avaliação usa sua rota de Revisão salva, a menos que você escolha outro modelo.",
         "taskReps": "Repetições de tarefa",
         "triggerReps": "Repetições de acionamento",
         "grader": "Avaliado por",
-        "graderAuto": "Automático (independente)",
+        "graderReviewRoute": "Rota de Revisão · {grader}",
+        "graderReviewLoading": "Rota de Revisão (verificando…)",
+        "graderReviewMissing": "Rota de Revisão (não definida — escolha um modelo)",
+        "graderReviewMissingModel": "Rota de Revisão (sem modelo — escolha um)",
+        "graderReviewUnsupported": "Rota de Revisão ({provider} não avalia — escolha um modelo)",
+        "graderReviewUnavailable": "Rota de Revisão ({provider} indisponível — escolha um modelo)",
+        "graderFromRoute": "Da sua rota de Revisão salva ({grader}). Escolha outro modelo para substituir.",
+        "graderOverride": "Usando o modelo avaliador escolhido manualmente.",
+        "graderOverrideOf": "Substituição manual (rota de Revisão salva: {grader}).",
+        "graderNotNeeded": "Nenhuma avaliação por modelo é necessária para os casos selecionados.",
+        "graderHintMissing": "Nenhuma rota de Revisão está salva. Escolha um modelo avaliador aqui ou salve uma rota de Revisão primeiro.",
+        "graderHintMissingModel": "Sua rota de Revisão salva não tem modelo definido. Escolha um modelo avaliador aqui ou defina um modelo na rota de Revisão.",
+        "graderHintUnsupported": "Sua rota de Revisão salva ({route}) não pode avaliar execuções. Escolha outro modelo avaliador.",
+        "graderHintUnavailable": "Sua rota de Revisão salva ({route}) não pode iniciar aqui agora. Escolha outro modelo avaliador.",
         "judge": "Comparar respostas lado a lado quando um caso pedir"
       },
       "estimate": {
         "working": "Estimando…",
         "none": "A estimativa aparece aqui.",
+        "pickModel": "Escolha um provedor e um modelo acima para ver a estimativa.",
         "runs": {
           "one": "{count} execução",
           "other": "{count} execuções"
@@ -8088,8 +8109,10 @@
         "minutes": "cerca de {low}–{high} min",
         "minutesOne": "cerca de {n} min",
         "grader": "Avaliado por {grader}.",
+        "graderReviewRoute": "Avaliado por {grader} (rota de Revisão).",
+        "graderOverride": "Avaliado por {grader} (substituição).",
         "graderSame": "não independente: o mesmo provedor escreveu a skill",
-        "notIndependent": "Nenhum outro provedor pode avaliar aqui, então {provider} avalia a própria skill: as notas ficam marcadas como não independentes.",
+        "notIndependent": "O {provider} também escreveu esta skill, então as notas ficam marcadas como não independentes.",
         "contamination": "{provider} também encontra uma skill com este nome fora do teste ({paths}): a base pode vê-la.",
         "skipped": {
           "shell": "{caseId} precisa de um shell, que este runtime só tem sob o sandbox do macOS: ele é pulado.",
@@ -8110,13 +8133,16 @@
         "fixFirst": "Corrija os prompts de teste primeiro.",
         "onlyHeld": "Todos os casos estão reservados: adicione casos de treino ou validação para rodar avaliações.",
         "noRuntime": "Nenhum runtime pode rodar aqui: instale o Claude Code, o Codex ou o OpenCode.",
+        "pickModel": "Escolha um provedor e um modelo primeiro — nenhum modelo vem pré-selecionado.",
+        "pickGrader": "Escolha um modelo avaliador ou salve uma rota de Revisão antes de rodar.",
         "raiseCeiling": "Aumente o limite para rodar isto.",
         "final": "Verificação final",
         "finalHelp": "Roda só os casos reservados, uma vez, para confirmar uma versão antes de publicá-la. Usá-los para escolher edições os desgasta.",
         "optimise": "Melhorar descrição",
         "optimiseHelp": "Reescreve a descrição no máximo quatro vezes com os acionamentos de treino, mantém a melhor na validação e a confere uma vez no conjunto reservado. O resultado é uma versão candidata: nada muda sozinho.",
         "guest": "Rodar testes é do dono.",
-        "codexFirst": "Permita o Codex nesta versão primeiro, ou escolha outro runtime."
+        "codexFirst": "Permita o Codex nesta versão primeiro, ou escolha outro runtime.",
+        "codexGraderFirst": "Permita o Codex nesta versão primeiro ou escolha outro modelo avaliador."
       },
       "state": {
         "queued": "Aguardando",
@@ -8164,8 +8190,10 @@
           "final": "Verificação final (reservados)",
           "optimise": "Otimização da descrição"
         },
-        "none": "Nenhuma avaliação rodou para esta skill ainda. Pressione Rodar avaliações: os padrões são baratos.",
+        "none": "Nenhuma avaliação rodou para esta skill ainda. Escolha um modelo de runtime, confira o avaliador e pressione Rodar avaliações.",
         "facts": "Em {runtimes}, {when}",
+        "gradedBy": "avaliado por {grader}",
+        "gradedByRoute": "avaliado por {grader} (rota de Revisão)",
         "queued": {
           "one": "Aguardando: {count} avaliação na frente",
           "other": "Aguardando: {count} avaliações na frente"
@@ -8204,6 +8232,19 @@
         "pairs": {
           "one": "{count} par",
           "other": "{count} pares"
+        },
+        "ungraded": "Sem nota",
+        "ungradedCount": {
+          "one": "{count} sem nota",
+          "other": "{count} sem nota"
+        },
+        "graderFailedFallback": {
+          "one": "O avaliador falhou em {count} execução: as asserções avaliadas por modelo ficaram fora das notas.",
+          "other": "O avaliador falhou em {count} execuções: as asserções avaliadas por modelo ficaram fora das notas."
+        },
+        "badge": {
+          "partial": "parcial",
+          "ungraded": "sem nota"
         },
         "queriesRight": "consultas lidas certo",
         "polarity": "devem escolher: {pos} · quase-acertos: {neg}",
@@ -8328,6 +8369,8 @@
         "others": "citou outras skills: {names}",
         "grades": "Asserções: {passed} de {total} passaram",
         "gradedBy": "avaliado por {grader}",
+        "gradedByRoute": "avaliado por {grader} (rota de Revisão)",
+        "graderError": "O avaliador falhou: {error}",
         "previous": "A resposta da execução anterior",
         "previousNote": "Sua observação nela: {note}",
         "contamination": "uma skill com o mesmo nome estava ao alcance",
@@ -8383,7 +8426,16 @@
         "cancel": "Não foi possível cancelar: {error}",
         "compare": "Não foi possível comparar as execuções: {error}",
         "sealed": "Os casos reservados só rodam numa verificação final.",
-        "codex": "O Codex só roda uma versão depois que você a permitir aqui."
+        "codex": "O Codex só roda uma versão depois que você a permitir aqui.",
+        "runtimeModelRequired": "Escolha um provedor e um modelo para cada runtime antes de rodar. Nenhum modelo é escolhido automaticamente.",
+        "graderCodexNotAllowed": "O Codex não pode avaliar esta versão enquanto você não permitir. Use “Permitir o Codex nesta versão” acima ou escolha outro modelo avaliador.",
+        "allowCodexAction": "Ir para “Permitir o Codex nesta versão”",
+        "graderChoiceRequired": "Nenhum avaliador utilizável está definido na sua rota de Revisão. Escolha um modelo avaliador em Configuração da execução ou salve uma rota de Revisão primeiro.",
+        "graderModelRequired": "Escolha um modelo explícito para o avaliador antes de rodar. Nenhum modelo é escolhido automaticamente.",
+        "graderRouteMissing": "Nenhuma rota de Revisão está salva para avaliar esta execução. Escolha um modelo avaliador em Configuração da execução ou salve uma rota de Revisão primeiro.",
+        "graderRouteModelMissing": "Sua rota de Revisão salva não tem modelo definido. Escolha um modelo avaliador em Configuração da execução ou adicione um modelo à rota de Revisão.",
+        "graderRouteUnsupported": "Sua rota de Revisão salva não pode avaliar execuções aqui. Escolha um modelo avaliador compatível em Configuração da execução.",
+        "graderRouteUnavailable": "O runtime da sua rota de Revisão salva não está disponível agora. Escolha outro modelo avaliador em Configuração da execução."
       }
     },
     "edit": {
@@ -9987,6 +10039,7 @@
       "review": "Revisão",
       "research": "Pesquisa",
       "browser": "Navegador",
+      "shopping": "Compras",
       "computer": "Computador",
       "automation": "Automação",
       "design": "Design",
@@ -11252,6 +11305,7 @@
         "plan": "Plano",
         "memory": "Memória",
         "runs": "Execuções",
+        "shop": "Compras",
         "computer": "Computador",
         "mcp": "Ferramentas"
       },
@@ -11665,6 +11719,8 @@
       "templateComputer": "Usar meu Mac para {caret}",
       "suggestWeb": "Buscar … na web",
       "templateWeb": "Buscar {caret} na web",
+      "suggestShopping": "Eu quero comprar…",
+      "templateShopping": "Eu quero comprar {caret}",
       "suggestFix": "Corrigir … em {project}",
       "templateFix": "Corrigir {caret} em {project}",
       "suggestSkill": "Criar Skill",
@@ -11990,6 +12046,7 @@
         "review": "Revisando",
         "research": "Pesquisando",
         "browser": "Navegando",
+        "shopping": "Compras",
         "computer": "Usando o computador",
         "automation": "Automatizando",
         "design": "Criando o design",
@@ -12096,6 +12153,8 @@
       "computer": "Controlar seu Mac?",
       "computerBody": "Pedido no celular do dono, a partir de uma conversa do WhatsApp. Só um sim desse celular permite que o assistente use o mouse e o teclado, até esta tarefa terminar. Você pode negar aqui.",
       "route_change": "Mudança de rota",
+      "video_gate": "Revisão de vídeo",
+      "videoGateLoadFailed": "Não foi possível carregar a revisão de vídeo. Recarregue a página para tentar novamente.",
       "assuming": "Caso contrário, vou assumir: {list}",
       "skipNote": "Algo que o assistente deva saber (opcional)…",
       "relayed": "da execução {id}",
@@ -12317,6 +12376,56 @@
       "conversation": "Esta conversa",
       "label": "Controles do Assistente"
     },
+    "videoGate": {
+      "storyboard": "Aprovar o storyboard e o orçamento de cota?",
+      "frames": "Quais quadros devem ser usados nos clipes?",
+      "clips": "Quais versões dos clipes e trechos devem entrar na edição?",
+      "cut": "Aprovar esta prévia para a renderização final?",
+      "sheet": "Folha de contato",
+      "noSheet": "Folha de contato indisponível",
+      "proxy": "Prévia da edição",
+      "noProxy": "Prévia da edição indisponível",
+      "picture": "{row} · opção {candidate}",
+      "modelPick": "Escolha do modelo",
+      "noRows": "Ainda não há opções prontas para revisão.",
+      "waitingPick": "Aguardando o modelo registrar uma escolha para cada linha.",
+      "note": "Observação para {row}",
+      "repeat": "Incluir {row} em outra rodada",
+      "anotherRound": "Outra rodada",
+      "requested": "Outra rodada solicitada",
+      "approve": "Aprovar",
+      "approved": "Aprovado",
+      "saving": "Salvando…",
+      "failed": "Não foi possível salvar a revisão. {reason}",
+      "stale": "O projeto mudou. Confira a versão mais recente antes de responder.",
+      "refresh": "Atualizar revisão",
+      "refreshFailed": "Não foi possível atualizar a revisão. {reason}",
+      "wholeStoryboard": "Storyboard",
+      "concept": "Conceito",
+      "framePrompt": "Prompt do quadro",
+      "motionPrompt": "Prompt de movimento",
+      "shots": "Lista de planos",
+      "shot": "{id} · {scene} · batidas {start}–{end}",
+      "segment": "{id} · {start}–{end} s",
+      "budget": "Estimativa de cota",
+      "reviseBudget": "Revisar o orçamento para outra rodada",
+      "maxWindows": "Máximo de janelas de cota do Gemini",
+      "maxCredits": "Máximo de créditos do Flow",
+      "cost": "{surface} · estimativa {expected} · disponível {left}",
+      "upperBound": "até {value}",
+      "unknown": "desconhecido",
+      "credits": "{value} créditos",
+      "count": "{value} gerações",
+      "percent": "{value}%",
+      "windows": "Janelas de cota: {count}",
+      "skipped": "Superfícies ignoradas",
+      "gaveUp": "Ajustes do plano",
+      "replan": "Gere um novo plano para revisar a estimativa de cota.",
+      "mode": "Modo do projeto após a aprovação",
+      "manual": "Manual",
+      "assisted": "Assistido",
+      "auto": "Automático"
+    },
     "routeChange": {
       "phone": {
         "identify": "Use Responder no cartão de rota ou inclua o ID completo na resposta.",
@@ -12426,6 +12535,50 @@
         "jev_incomplete": "O Jev retornou uma divisão incompleta",
         "nothing_left": "Sem saldo no orçamento"
       }
+    },
+    "shopping": {
+      "ledger": "Comparação de ofertas",
+      "loading": "Carregando a comparação de ofertas…",
+      "missing": "Esta pesquisa de compras não está mais disponível.",
+      "loadError": "Não foi possível carregar a comparação de ofertas.",
+      "progress": "Etapas da pesquisa",
+      "stage": {
+        "country": "País",
+        "sources": "Fontes",
+        "search": "Busca",
+        "stores": "Lojas",
+        "ranking": "Ranking",
+        "done": "Pronto"
+      },
+      "status": {
+        "researching": "Pesquisando fontes",
+        "searching": "Buscando ofertas",
+        "checking": "Verificando lojas",
+        "ranking": "Classificando ofertas",
+        "done": "Concluído",
+        "failed": "Falhou",
+        "cancelled": "Cancelado"
+      },
+      "best": "Melhor oferta",
+      "noPick": "Nenhuma oferta foi recomendada.",
+      "alternatives": "Alternativas",
+      "risky": "Mais barato, mas arriscado",
+      "stores": "Lojas verificadas",
+      "evidence": "Fontes consultadas",
+      "score": "Pontuação {score}/100",
+      "verdict": {
+        "trusted": "Confiável",
+        "caution": "Atenção",
+        "avoid": "Evitar",
+        "unknown": "Sem avaliação"
+      },
+      "captured": "Coleta em {time}",
+      "pricesChange": "Os preços e a disponibilidade podem mudar.",
+      "total": "Total {price}",
+      "shippingUnknown": "Frete desconhecido",
+      "pix": "{price} no Pix",
+      "interestFree": "{count} × {price} sem juros",
+      "installments": "{count} × {price}"
     },
     "routes": {
       "budgetDecision": "redirecionado pelo orçamento",
@@ -12544,6 +12697,7 @@
         "review": "Revisão",
         "research": "Pesquisa",
         "browser": "Navegador",
+        "shopping": "Compras",
         "computer": "Uso do computador",
         "automation": "Automação",
         "design": "Design",
@@ -12558,6 +12712,7 @@
         "review": "Usar esta escolha em revisões",
         "research": "Usar esta escolha em pesquisas",
         "browser": "Usar esta escolha em tarefas de navegador",
+        "shopping": "Usar esta escolha em tarefas de compras",
         "computer": "Usar esta escolha em tarefas de uso do computador",
         "automation": "Usar esta escolha em automações",
         "design": "Usar esta escolha em tarefas de design",
@@ -12571,6 +12726,8 @@
       "cancelling": "Cancelando…",
       "expiresIn": "Expira em {time}",
       "invalid": "Essa rota está indisponível. Escolha outra opção.",
+      "useBrowserRoute": "Usar a rota de navegação",
+      "needsBrowser": "Requer o navegador",
       "brainDecides": "O assistente escolhe",
       "resetAll": "Redefinir tudo",
       "whenToAsk": "Quando perguntar",
@@ -12802,6 +12959,10 @@
         "browser": {
           "label": "Navegador",
           "desc": "Tarefas na web pelo navegador do SynaBun"
+        },
+        "shopping": {
+          "label": "Compras",
+          "desc": "Encontrar a melhor oferta e verificar se a loja é confiável"
         },
         "computer": {
           "label": "Uso do computador",
@@ -14796,6 +14957,14 @@
     "youtube": {
       "label": "YouTube",
       "purpose": "YouTube Studio no navegador: encontre e baixe trailers, envie, edite, agende, gerencie playlists e veja análises"
+    },
+    "shopping": {
+      "label": "Compras",
+      "purpose": "Compara ofertas e verifica lojas com evidências públicas de cada país"
+    },
+    "video_studio": {
+      "label": "Video Studio",
+      "purpose": "Planeje o storyboard, gere quadros e clipes, edite no ritmo da música e renderize vídeos"
     },
     "discord": {
       "label": "Discord",

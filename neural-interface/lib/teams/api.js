@@ -6,7 +6,7 @@
 // callers:
 //
 //   /api/assistant/teams/*          the Assistant's `agent_team` tool (and the owner's page): plan, start, status,
-//                                   assign, set_test_command, integrate, land, cleanup, discard, list. Behind the Assistant API's orchestration guard:
+//                                   assign, reopen, set_test_command, integrate, land, cleanup, discard, list. Behind the Assistant API's orchestration guard:
 //                                   a brain by its launch credential, or the owner's page. Never a worker.
 //   /api/assistant/team/*           a worker's `team` tool: context, post, read, wait, ack, claims, request. Only a
 //                                   run that proves its pin (its terminal token) AND works a team slice now. The
@@ -29,9 +29,10 @@ import { CLOSED_TEAM_STATUSES } from './scheduler.js';
 const STATUS_BY_CODE = Object.freeze({
   INVALID_PLAN: 400, INVALID_TEST_COMMAND: 400, INVALID_MODE: 400, TEAM_SESSION_REQUIRED: 400, TEAM_PROVIDER_REQUIRED: 400,
   TEAM_KIND_INVALID: 400, TEAM_TEXT_REQUIRED: 400, TEAM_TEXT_TOO_LONG: 400, TEAM_PATH_REQUIRED: 400, TEAM_OWN_FILE: 400,
-  TEAM_SELF: 400, TEAM_ACK_EMPTY: 400, TARGET_REQUIRED: 400,
+  TEAM_SELF: 400, TEAM_ACK_EMPTY: 400, TARGET_REQUIRED: 400, REOPEN_TASK_REQUIRED: 400, REOPEN_TASK_TOO_LONG: 400,
+  INVALID_SLICE_IDS: 400,
   TEAM_CONTEXT_REQUIRED: 403, TEAM_FORBIDDEN: 403,
-  TEAM_NOT_FOUND: 404, SLICE_NOT_FOUND: 404, TEAM_SLICE_UNKNOWN: 404, TEAM_ROUTE_UNKNOWN: 404, TARGET_NOT_FOUND: 404,
+  TEAM_NOT_FOUND: 404, SLICE_NOT_FOUND: 404, SLICE_IDS_UNKNOWN: 404, TEAM_SLICE_UNKNOWN: 404, TEAM_ROUTE_UNKNOWN: 404, TARGET_NOT_FOUND: 404, TEAM_MESSAGE_NOT_FOUND: 404,
   TEAM_RATE_LIMITED: 429,
   TEAMS_UNAVAILABLE: 503, DISPATCH_UNAVAILABLE: 503,
 });
@@ -141,12 +142,26 @@ export function registerAssistantTeamRoutes(router, { scheduler, orchestrationGu
     if (refuseOthers(req, res, teams, req.params.id)) return;
     if (refusePlanning(req, res, 'send the team back to work')) return;
     const body = req.body || {};
-    send(res, await teams.integrate(req.params.id, { sliceId: body.sliceId || body.slice_id || body.slice || null, by: by(req) }));
+    // `slice_ids` (2 to 6 slices): joined together and tested once, all of them or none. It is used instead of
+    // `slice_id`; whatever was sent under that name is the scheduler's to check (INVALID_SLICE_IDS, SLICE_IDS_UNKNOWN).
+    const sliceIds = body.sliceIds ?? body.slice_ids ?? null;
+    send(res, await teams.integrate(req.params.id, {
+      ...(sliceIds !== null ? { sliceIds } : { sliceId: body.sliceId || body.slice_id || body.slice || null }), by: by(req),
+    }));
   }));
   router.post('/teams/:id/assign', orchestrationGuard, run(async (req, res, teams) => {
     if (refuseOthers(req, res, teams, req.params.id) || refusePlanning(req, res, 'assign paths to a slice')) return;
     const body = req.body || {};
     send(res, await teams.assign(req.params.id, { sliceId: body.sliceId ?? body.slice_id, paths: body.paths }));
+  }));
+  // A joined slice to a new worker (agent_team reopen): { sliceId, task, fromMessage? } (the tool: slice_id, task,
+  // from_message). Only the session that runs the team; never in plan mode.
+  router.post('/teams/:id/reopen', orchestrationGuard, run(async (req, res, teams) => {
+    if (refuseOthers(req, res, teams, req.params.id) || refusePlanning(req, res, 'reopen a slice')) return;
+    const body = req.body || {};
+    send(res, await teams.reopen(req.params.id, {
+      sliceId: body.sliceId ?? body.slice_id, task: body.task, fromMessage: body.fromMessage ?? body.from_message ?? null, by: by(req),
+    }));
   }));
   router.post('/teams/:id/set_test_command', orchestrationGuard, run(async (req, res, teams) => {
     if (refuseOthers(req, res, teams, req.params.id) || refusePlanning(req, res, 'change the team test command')) return;
@@ -280,8 +295,11 @@ export function teamDetail(answer) {
       worktree: slice.worktree, branch: slice.branch, ownedPaths: slice.ownedPaths, dependsOn: slice.dependsOn,
       lockfileOwner: slice.lockfileOwner, agentRef: slice.agentRef, ahead: slice.ahead, behind: slice.behind,
       integration: slice.integration, dirty: slice.dirty, cleanup: slice.cleanup || null, attempts: slice.attempts, lastReport: slice.lastReport,
+      // A group join it is part of, a head taken from its branch after its worker ended, and its join as recorded.
+      group: slice.group || null, adopted: slice.adopted || null, joined: slice.joined || null,
     })),
     claims: answer.claims || [],
+    // `integration.groups`: the group joins asked for (integrate with slice_ids), their failed attempts and last report.
     integration: answer.integration || null,
     landing: answer.landing || null,
     events: answer.events || [],

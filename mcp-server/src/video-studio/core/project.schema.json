@@ -1,0 +1,543 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://synabun.ai/schemas/video-studio/project.schema.json",
+  "title": "Video Studio project manifest (project.json)",
+  "description": "The manifest of one Video Studio project, schemaVersion 1. Mirrors VideoProject in ../contracts.ts; docs/video-studio/PLAN.md → Contracts → Manifest schema. Written whole and atomically with expectedRevision; originals in assets/ are never replaced.",
+  "type": "object",
+  "required": [
+    "schema", "schemaVersion", "id", "revision", "title", "createdAt", "updatedAt", "home", "brief", "settings",
+    "styleBible", "scenes", "clips", "shots", "assets", "audio", "overlays", "reviews", "gates", "renders"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "synabun.video-studio.project" },
+    "schemaVersion": { "const": 1 },
+    "id": { "$ref": "#/$defs/projectId" },
+    "revision": { "type": "integer", "minimum": 0 },
+    "title": { "type": "string" },
+    "createdAt": { "$ref": "#/$defs/timestamp" },
+    "updatedAt": { "$ref": "#/$defs/timestamp" },
+    "home": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "projectPath"],
+          "additionalProperties": false,
+          "properties": { "kind": { "const": "project" }, "projectPath": { "type": "string", "minLength": 1 } }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": { "kind": { "const": "data-home" } }
+        }
+      ]
+    },
+    "brief": {
+      "type": "object",
+      "required": ["text"],
+      "additionalProperties": false,
+      "properties": {
+        "text": { "type": "string" },
+        "concept": { "type": "string" },
+        "whyItWorks": { "type": "string" },
+        "audience": { "type": "string" },
+        "mustInclude": { "type": "array", "items": { "type": "string" } },
+        "avoid": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "settings": { "$ref": "#/$defs/settings" },
+    "styleBible": { "$ref": "#/$defs/styleBible" },
+    "scenes": { "type": "array", "items": { "$ref": "#/$defs/scene" } },
+    "clips": { "type": "array", "items": { "$ref": "#/$defs/clip" } },
+    "shots": { "type": "array", "items": { "$ref": "#/$defs/shot" } },
+    "assets": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/assetId" },
+      "additionalProperties": { "$ref": "#/$defs/asset" }
+    },
+    "audio": { "$ref": "#/$defs/audio" },
+    "overlays": { "type": "array", "items": { "$ref": "#/$defs/overlay" } },
+    "endCard": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["text", "beats", "fadeToBlack"],
+          "additionalProperties": false,
+          "properties": {
+            "text": { "type": "string" },
+            "beats": { "type": "integer", "minimum": 1 },
+            "fadeToBlack": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "plan": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/plan" }] },
+    "reviews": { "type": "array", "items": { "$ref": "#/$defs/review" } },
+    "gates": { "type": "array", "items": { "$ref": "#/$defs/gate" } },
+    "renders": { "type": "array", "items": { "$ref": "#/$defs/render" } }
+  },
+  "$defs": {
+    "timestamp": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$" },
+    "projectId": { "type": "string", "pattern": "^vsp_[0-9a-f]{16}$" },
+    "assetId": { "type": "string", "pattern": "^vsa_[0-9a-f]{16}$" },
+    "jobId": { "type": "string", "pattern": "^vsj_[0-9a-f]{16}$" },
+    "nullableAssetId": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/assetId" }] },
+    "sceneId": { "type": "string", "pattern": "^sc_[0-9a-z]{1,32}$" },
+    "clipId": { "type": "string", "pattern": "^cl_[0-9a-z]{1,32}$" },
+    "segmentId": { "type": "string", "pattern": "^sg_[0-9a-z]{1,32}$" },
+    "shotId": { "type": "string", "pattern": "^sh_[0-9a-z]{1,32}$" },
+    "coverageId": { "type": "string", "pattern": "^cv_[0-9a-z]{1,32}$" },
+    "referenceId": { "type": "string", "pattern": "^ref_[0-9a-z_-]{1,48}$" },
+    "overlayId": { "type": "string", "pattern": "^ov_[0-9a-z]{1,32}$" },
+    "sheetId": { "type": "string", "pattern": "^(sht_[0-9a-z]{1,32}|sheet-([0-9]+|[a-f0-9-]{36}))$" },
+    "surfaceId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,47}$" },
+    "mapVersion": { "type": "string", "pattern": "^\\d{4}\\.\\d{2}\\.\\d{2}-\\d+$" },
+    "aspect": { "type": "string", "pattern": "^[1-9]\\d?:[1-9]\\d?$" },
+    "size": {
+      "type": "object",
+      "required": ["width", "height"],
+      "additionalProperties": false,
+      "properties": { "width": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 1 } }
+    },
+    "surfaceCode": {
+      "enum": [
+        "NOT_SIGNED_IN", "QUOTA_EXHAUSTED", "UI_CHANGED", "GENERATION_BLOCKED", "DOWNLOAD_FAILED",
+        "ONBOARDING_REQUIRED", "NEEDS_TRUSTED_INPUT", "NOT_AVAILABLE", "NOT_IMPLEMENTED"
+      ]
+    },
+    "studioCode": { "enum": ["BUDGET_DOES_NOT_FIT", "GATE_OPEN", "FFMPEG_MISSING", "FFMPEG_LACKS", "revision_conflict"] },
+    "anyCode": { "anyOf": [{ "$ref": "#/$defs/surfaceCode" }, { "$ref": "#/$defs/studioCode" }] },
+    "quotaUnit": { "enum": ["percent", "credits", "count", "unknown"] },
+    "costSource": { "enum": ["measured", "documented", "unknown"] },
+    "locator": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["url", "responseIndex"],
+          "additionalProperties": false,
+          "properties": { "url": { "type": "string", "pattern": "^https://" }, "responseIndex": { "type": "integer", "minimum": 0 } }
+        },
+        {
+          "type": "object",
+          "required": ["cli"],
+          "additionalProperties": false,
+          "properties": {
+            "cli": {
+              "type": "object",
+              "required": ["outputDir"],
+              "additionalProperties": false,
+              "properties": { "outputDir": { "type": "string", "minLength": 1 } }
+            }
+          }
+        }
+      ]
+    },
+    "budget": {
+      "type": "object",
+      "required": ["maxPercentOfWindow", "maxWindows", "maxCredits", "maxAttemptsPerClip"],
+      "additionalProperties": false,
+      "properties": {
+        "maxPercentOfWindow": { "type": "number", "minimum": 0, "maximum": 100 },
+        "maxWindows": { "type": "integer", "minimum": 0 },
+        "maxCredits": { "type": "integer", "minimum": 0 },
+        "maxAttemptsPerClip": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "settings": {
+      "type": "object",
+      "required": ["mode", "aspect", "fps", "targetSeconds", "final", "proxy", "shotSeconds", "budget", "surfaces", "mapVersion"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "enum": ["manual", "assisted", "auto"] },
+        "aspect": { "$ref": "#/$defs/aspect" },
+        "fps": { "type": "number", "exclusiveMinimum": 0 },
+        "targetSeconds": { "type": "number", "exclusiveMinimum": 0 },
+        "final": { "$ref": "#/$defs/size" },
+        "proxy": { "$ref": "#/$defs/size" },
+        "shotSeconds": {
+          "type": "object",
+          "required": ["min", "max"],
+          "additionalProperties": false,
+          "properties": { "min": { "type": "number", "exclusiveMinimum": 0 }, "max": { "type": "number", "exclusiveMinimum": 0 } }
+        },
+        "budget": { "$ref": "#/$defs/budget" },
+        "surfaces": {
+          "type": "object",
+          "required": ["image", "video"],
+          "additionalProperties": false,
+          "properties": {
+            "image": { "type": "array", "items": { "$ref": "#/$defs/surfaceId" }, "uniqueItems": true },
+            "video": { "type": "array", "items": { "$ref": "#/$defs/surfaceId" }, "uniqueItems": true }
+          }
+        },
+        "mapVersion": { "$ref": "#/$defs/mapVersion" },
+        "gateSource": { "enum": ["owner", "any"] }
+      }
+    },
+    "styleBible": {
+      "type": "object",
+      "required": ["styleText", "references"],
+      "additionalProperties": false,
+      "properties": {
+        "styleText": { "type": "string" },
+        "anchorAssetId": { "$ref": "#/$defs/nullableAssetId" },
+        "references": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "role", "name", "description"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "$ref": "#/$defs/referenceId" },
+              "role": { "enum": ["character", "object", "style"] },
+              "name": { "type": "string" },
+              "candidates": { "type": "array", "items": { "$ref": "#/$defs/assetId" }, "uniqueItems": true },
+              "description": { "type": "string" },
+              "assetId": { "$ref": "#/$defs/nullableAssetId" }
+            }
+          }
+        },
+        "styleGuide": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["projectPath"],
+              "additionalProperties": false,
+              "properties": {
+                "projectPath": { "type": "string" },
+                "font": { "type": "string" },
+                "colors": { "type": "object", "additionalProperties": { "type": "string" } },
+                "revision": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "scene": {
+      "type": "object",
+      "required": ["id", "title", "description", "kind", "references", "framePrompt", "motionPrompt", "candidates", "hero", "coverage"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/sceneId" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "kind": { "enum": ["establishing", "close-up-front", "close-up-behind", "product", "action", "reveal", "other"] },
+        "references": { "type": "array", "items": { "$ref": "#/$defs/referenceId" } },
+        "framePrompt": { "type": "string" },
+        "motionPrompt": { "type": ["string", "null"] },
+        "weight": { "type": "number", "exclusiveMinimum": 0 },
+        "candidates": { "type": "array", "items": { "$ref": "#/$defs/assetId" } },
+        "frameAssetId": { "$ref": "#/$defs/nullableAssetId" },
+        "hero": { "type": "boolean" },
+        "coverage": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "prompt"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "$ref": "#/$defs/coverageId" },
+              "prompt": { "type": "string" },
+              "assetId": { "$ref": "#/$defs/nullableAssetId" }
+            }
+          }
+        }
+      }
+    },
+    "segment": {
+      "type": "object",
+      "required": ["id", "in", "out"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/segmentId" },
+        "in": { "type": "number", "minimum": 0 },
+        "out": { "type": "number", "exclusiveMinimum": 0 },
+        "score": { "type": "number", "minimum": 0, "maximum": 1 },
+        "reason": { "type": "string" },
+        "approved": { "type": "boolean" }
+      }
+    },
+    "clip": {
+      "type": "object",
+      "required": ["id", "sceneId", "attempts", "segments"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/clipId" },
+        "sceneId": { "$ref": "#/$defs/sceneId" },
+        "attempts": { "type": "array", "items": { "$ref": "#/$defs/assetId" } },
+        "segmentsByAttempt": { "type": "object", "propertyNames": { "$ref": "#/$defs/assetId" }, "additionalProperties": { "type": "array", "items": { "$ref": "#/$defs/segment" } } },
+        "assetId": { "$ref": "#/$defs/nullableAssetId" },
+        "segments": { "type": "array", "items": { "$ref": "#/$defs/segment" } }
+      }
+    },
+    "motion": {
+      "type": "object",
+      "required": ["preset", "amount", "crop"],
+      "additionalProperties": false,
+      "properties": {
+        "preset": { "enum": ["push-in", "pull-out", "pan-left", "pan-right", "tilt-up", "tilt-down", "hold"] },
+        "amount": { "type": "number", "minimum": 0, "maximum": 1 },
+        "crop": { "enum": ["wide", "punched-in"] }
+      }
+    },
+    "stillSource": {
+      "type": "object",
+      "required": ["kind", "assetId"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "still" },
+        "assetId": { "$ref": "#/$defs/assetId" },
+        "motion": { "$ref": "#/$defs/motion" }
+      }
+    },
+    "shotSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "clipId", "segmentId"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "segment" },
+            "clipId": { "$ref": "#/$defs/clipId" },
+            "segmentId": { "$ref": "#/$defs/segmentId" }
+          }
+        },
+        { "$ref": "#/$defs/stillSource" }
+      ]
+    },
+    "shot": {
+      "type": "object",
+      "required": ["id", "sceneId", "beats", "startBeat", "source", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/shotId" },
+        "sceneId": { "$ref": "#/$defs/sceneId" },
+        "beats": { "type": "integer", "minimum": 1 },
+        "startBeat": { "type": "integer", "minimum": 0 },
+        "source": { "$ref": "#/$defs/shotSource" },
+        "fallback": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/stillSource" }] },
+        "status": { "enum": ["planned", "ready", "fallback", "missing"] }
+      }
+    },
+    "asset": {
+      "type": "object",
+      "required": ["kind", "file", "bytes", "sha256", "origin", "createdAt"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "enum": ["image", "video", "audio"] },
+        "file": { "type": "string", "pattern": "^assets/vsa_[0-9a-f]{16}\\.[a-z0-9]{1,5}$" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "contentType": { "type": "string" },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "durationSeconds": { "type": "number", "minimum": 0 },
+        "origin": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["type", "surface", "jobId", "locator", "prompt", "references", "modelReported", "method"],
+              "additionalProperties": false,
+              "properties": {
+                "type": { "const": "generated" },
+                "surface": { "$ref": "#/$defs/surfaceId" },
+                "jobId": { "$ref": "#/$defs/jobId" },
+                "locator": { "$ref": "#/$defs/locator" },
+                "prompt": { "type": "string" },
+                "references": { "type": "array", "items": { "$ref": "#/$defs/assetId" } },
+                "modelReported": { "type": ["string", "null"] },
+                "method": { "enum": ["video-src-range-fetch", "fetch-tee", "downloads-folder-matched", "cli-file"] }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["type"],
+              "additionalProperties": false,
+              "properties": {
+                "type": { "const": "imported" },
+                "originalName": { "type": "string" },
+                "importedBy": { "enum": ["owner", "agent"] }
+              }
+            }
+          ]
+        },
+        "provenance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "c2pa": { "type": "boolean" }, "visibleWatermark": { "type": "boolean" } }
+        },
+        "createdAt": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "audio": {
+      "type": "object",
+      "required": ["clipAudio"],
+      "additionalProperties": false,
+      "properties": {
+        "musicAssetId": { "$ref": "#/$defs/nullableAssetId" },
+        "beatMap": { "type": ["string", "null"] },
+        "bpm": { "oneOf": [{ "type": "null" }, { "type": "number", "exclusiveMinimum": 0 }] },
+        "gridOffset": { "type": "number", "minimum": 0 },
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "narrationAssetId": { "$ref": "#/$defs/nullableAssetId" },
+        "clipAudio": { "enum": ["mute", "under"] }
+      }
+    },
+    "overlay": {
+      "type": "object",
+      "required": ["id", "text", "style", "startBeat", "beats", "position"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/overlayId" },
+        "text": { "type": "string" },
+        "style": { "enum": ["title", "lower-third", "caption", "end-card"] },
+        "startBeat": { "type": "integer", "minimum": 0 },
+        "beats": { "type": "integer", "minimum": 1 },
+        "position": { "enum": ["center", "top", "bottom", "lower-third"] }
+      }
+    },
+    "surfaceCost": {
+      "type": "object",
+      "required": ["surface", "unit", "expected", "source"],
+      "additionalProperties": false,
+      "properties": {
+        "surface": { "$ref": "#/$defs/surfaceId" },
+        "unit": { "$ref": "#/$defs/quotaUnit" },
+        "images": { "type": "integer", "minimum": 0 },
+        "clipAttempts": { "type": "integer", "minimum": 0 },
+        "expected": { "type": ["number", "null"] },
+        "upperBound": { "type": ["number", "null"] },
+        "left": { "type": ["number", "null"] },
+        "windows": { "type": "integer", "minimum": 0 },
+        "source": { "$ref": "#/$defs/costSource" }
+      }
+    },
+    "plan": {
+      "type": "object",
+      "required": ["computedAt", "shots", "heroes", "images", "clipAttempts", "windows", "cost", "skippedSurfaces", "gaveUp"],
+      "additionalProperties": false,
+      "properties": {
+        "computedAt": { "$ref": "#/$defs/timestamp" },
+        "shots": { "type": "integer", "minimum": 0 },
+        "heroes": { "type": "integer", "minimum": 0 },
+        "images": { "type": "integer", "minimum": 0 },
+        "clipAttempts": { "type": "integer", "minimum": 0 },
+        "windows": { "type": "integer", "minimum": 0 },
+        "cost": { "type": "object", "additionalProperties": { "$ref": "#/$defs/surfaceCost" } },
+        "skippedSurfaces": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["surface", "code"],
+            "additionalProperties": false,
+            "properties": {
+              "surface": { "$ref": "#/$defs/surfaceId" },
+              "stage": { "enum": ["image", "video"] },
+              "code": { "$ref": "#/$defs/anyCode" },
+              "reason": { "type": "string" }
+            }
+          }
+        },
+        "gaveUp": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["step", "detail"],
+            "additionalProperties": false,
+            "properties": {
+              "step": { "enum": ["fewer-frame-candidates", "fewer-heroes", "more-windows", "stop"] },
+              "detail": { "type": "string" }
+            }
+          }
+        },
+        "stillsOnly": { "type": "boolean" }
+      }
+    },
+    "review": {
+      "type": "object",
+      "required": ["at", "by", "subject", "candidate", "scores", "reason", "pick"],
+      "additionalProperties": false,
+      "properties": {
+        "at": { "$ref": "#/$defs/timestamp" },
+        "by": { "enum": ["model", "owner"] },
+        "model": { "type": "string" },
+        "subject": { "type": "string" },
+        "candidate": { "type": "string" },
+        "scores": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "style": { "type": "number", "minimum": 0, "maximum": 1 },
+            "continuity": { "type": "number", "minimum": 0, "maximum": 1 },
+            "brief": { "type": "number", "minimum": 0, "maximum": 1 }
+          }
+        },
+        "reason": { "type": "string" },
+        "pick": { "type": "boolean" }
+      }
+    },
+    "gate": {
+      "type": "object",
+      "required": ["id", "state"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "enum": ["storyboard", "frames", "clips", "cut"] },
+        "state": { "enum": ["open", "approved", "another-round"] },
+        "filmstrips": { "type": "object", "propertyNames": { "$ref": "#/$defs/assetId" }, "additionalProperties": { "$ref": "#/$defs/sheetId" } },
+        "sheetId": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/sheetId" }] },
+        "round": {
+          "type": "object", "required": ["rows", "previous", "kept"], "additionalProperties": false,
+          "properties": {
+            "rows": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+            "pending": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+            "attempts": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } },
+            "previous": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
+            "kept": { "type": "object", "additionalProperties": { "type": "string" } }
+          }
+        },
+        "openedAt": { "$ref": "#/$defs/timestamp" },
+        "decidedAt": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/timestamp" }] },
+        "decidedBy": { "enum": ["owner-page", "whatsapp", "agent-relayed", "auto-mode", null] },
+        "answer": {
+          "type": ["object", "null"],
+          "properties": {
+            "answers": { "type": "object", "additionalProperties": { "type": "string" } },
+            "notes": { "type": "object", "additionalProperties": { "type": "string" } },
+            "rows": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+            "mode": { "enum": ["manual", "assisted", "auto"] },
+            "edlRevision": { "type": "integer", "minimum": 0 },
+            "proxyId": { "type": "string", "pattern": "^proxy-[0-9]+$" }
+          }
+        }
+      }
+    },
+    "render": {
+      "type": "object",
+      "required": ["id", "kind", "file", "edlRevision", "seconds", "createdAt"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^(proxy|final)-\\d+$" },
+        "kind": { "enum": ["proxy", "final"] },
+        "file": { "type": "string", "pattern": "^renders/(proxy|final)-\\d+\\.mp4$" },
+        "inputKey": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "edlRevision": { "type": "integer", "minimum": 0 },
+        "seconds": { "type": "number", "minimum": 0 },
+        "size": { "enum": ["1080p", "4k", "proxy"] },
+        "upscaled": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["shotId", "factor"],
+            "additionalProperties": false,
+            "properties": { "shotId": { "$ref": "#/$defs/shotId" }, "factor": { "type": "number", "exclusiveMinimum": 0 } }
+          }
+        },
+        "createdAt": { "$ref": "#/$defs/timestamp" }
+      }
+    }
+  }
+}

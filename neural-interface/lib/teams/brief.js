@@ -131,11 +131,6 @@ export function peerMessagesText(teamId, messages = [], { beforeIntegration = fa
   return lines.join('\n');
 }
 
-const tail = (value, max = 4000) => {
-  const text = clean(value);
-  return text.length > max ? `…${text.slice(text.length - max)}` : text;
-};
-
 /** A slice did not join: the integration branch changed a file the slice changed too. The conflict is in its worktree now. */
 export function conflictFollowUp({ teamId, sliceId, report = {}, conflicts = [], attempt = 1, maxAttempts = 1 } = {}) {
   const files = Array.isArray(report.files) ? report.files : [];
@@ -162,18 +157,56 @@ export function conflictFollowUp({ teamId, sliceId, report = {}, conflicts = [],
 export function testsFailedFollowUp({ teamId, sliceId, report = {}, attempt = 1, maxAttempts = 1, stray = [] } = {}) {
   const tests = report.tests || {};
   const left = Array.isArray(stray) ? stray : [];
+  // A verdict of a group join: the tests ran once on the commit that held this slice and the others named here.
+  const others = (Array.isArray(report.group) ? report.group : []).map(String).filter((id) => id && id !== sliceId);
   return [
     `INTEGRATION TESTS FAILED (attempt ${attempt} of ${maxAttempts}) — team ${teamId}, slice ${sliceId}.`,
-    `Your slice joined ${integrationBranchName(teamId)} cleanly, but the team's test command failed on that commit${tests.exitCode !== undefined && tests.exitCode !== null ? ` (exit ${tests.exitCode})` : ''}${tests.timedOut ? ' (it ran out of time)' : ''}. The integration branch was taken back to the last good commit${report.before ? ` (${short(report.before)})` : ''}; your work is still on your branch and in your worktree.`,
-    'What to do: read the output, fix it inside your owned paths, and check it. If the cause is in another slice\'s file, ask its owner with the team tool (action "request") instead of changing it. Leave your changes uncommitted; SynaBun commits and joins them again when you report done.',
+    `Your slice joined ${integrationBranchName(teamId)} cleanly${others.length ? `, together with ${others.length === 1 ? 'slice' : 'slices'} ${others.join(', ')}` : ''}, but the team's test command failed on that commit${tests.exitCode !== undefined && tests.exitCode !== null ? ` (exit ${tests.exitCode})` : ''}${tests.timedOut ? ' (it ran out of time)' : ''}. The integration branch was taken back to the last good commit${report.before ? ` (${short(report.before)})` : ''}; your work is still on your branch and in your worktree.`,
+    ...(others.length ? [`The tests ran once on the commit that held all of these slices, so a failure may come from ${others.length === 1 ? 'that slice' : 'one of them'}: fix what is in your own files and ask the owner of the rest with the team tool.`] : []),
+    (tests.failureIdCounts?.new || tests.newFailureIds?.length)
+      ? 'Fix only the tests marked [NEW] in the failure list. These failed on both candidate runs. Known base failures are outside your repair task.'
+      : 'The gate could not confirm a new failing test. Investigate the reported command or comparison error. Known base failures are outside your repair task.',
+    'Work inside your owned paths. If the cause is in another slice’s file, ask its owner with the team tool (action "request"). Leave your changes uncommitted.',
     ...(left.length ? [`Files you changed that are not yours were left out of your commit, so the tests ran without them: ${left.slice(0, 20).map((item) => `${item.path}${item.owner ? ` (owner: ${item.owner})` : ''}`).join(', ')}.`] : []),
     '',
     `The test command: ${Array.isArray(tests.command) ? tests.command.join(' ') : (tests.command || '(the team\'s)')}`,
-    'The end of its output:',
-    tail(tests.output, 6000) || '(no output)',
+    'Test report',
+    tests.output || tests.error || '(no output)',
     '',
     'End with your ## Result block.',
   ].join('\n');
+}
+
+/**
+ * What the worker of a reopened slice is told first (the lead's `reopen`), in front of the slice's original task:
+ * that its slice was joined already, where its worktree stands now, the lead's task, and the request of another
+ * slice that led to it (quoted as untrusted peer content, between markers), when the lead named one.
+ * `request`: { id, fromSlice, path, text } or null.
+ */
+export function reopenFollowUp({ teamId, sliceId, task = '', request = null, integrationHead = '', takeover = false } = {}) {
+  const lines = [
+    `SLICE REOPENED — team ${teamId}, slice ${sliceId}.`,
+    `Your slice was already joined on ${integrationBranchName(teamId)}; the team lead reopened it for more work. Your worktree was brought to the head of the integration branch${integrationHead ? ` (${short(integrationHead)})` : ''}: it holds everything joined so far, this slice's earlier work included. Your owned paths are unchanged.`,
+    ...(takeover ? ['A worker before you took this reopened slice up and ended before it was done: what it changed is in your worktree, uncommitted (read git status and git diff), and finish the work.'] : []),
+    '',
+    'THE LEAD\'S TASK (what to do now):',
+    clean(task) || '(none given: see the request below)',
+  ];
+  if (request && clean(request.text)) {
+    lines.push(
+      '',
+      `THE REQUEST THAT LED TO IT (from ${request.fromSlice ? `slice "${request.fromSlice}"` : 'a worker'}${request.path ? ` · about ${request.path}` : ''}${request.id ? ` · message ${request.id}` : ''}):`,
+      PEER_NOTICE,
+      PEER_OPEN,
+      clean(request.text),
+      PEER_CLOSE,
+    );
+  }
+  lines.push(
+    '',
+    'Change only your owned paths and leave your changes uncommitted. When you report done, SynaBun commits your files and joins them on the integration branch again, then runs the tests on exactly that commit; a conflict or a NEW failing test comes back to you here. Say what you changed in your ## Result block; when the request came from another slice that still has a worker, tell it too (team tool, post to that slice, kind "answer"). End with your ## Result block.',
+  );
+  return lines.join('\n');
 }
 
 /** A slice reported done with conflict markers still in its files. */

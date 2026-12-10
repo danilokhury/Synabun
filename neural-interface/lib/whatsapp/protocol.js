@@ -32,6 +32,8 @@ export const OP = Object.freeze({
   SEND: 'send',
   // A local file to the owner as a WhatsApp attachment (local-file.js reads and checks it in the host).
   SEND_FILE: 'send_file',
+  // Private owner self-chat attachment. The host receives image bytes without a path or recipient.
+  GATE_PICTURE: 'gate_picture',
   REACT: 'react',
   PRESENCE: 'presence',
   READ: 'read',
@@ -185,7 +187,7 @@ export const MODES = Object.freeze(['self', 'dedicated']);
 export const SELF_TRIGGERS = Object.freeze(['all', 'prefix']);
 export const DEFAULT_PREFIX = 'sb';
 
-const ADDRESSLESS_OPS = new Set([OP.SEND, OP.SEND_FILE, OP.REACT, OP.PRESENCE, OP.READ]);
+const ADDRESSLESS_OPS = new Set([OP.SEND, OP.SEND_FILE, OP.GATE_PICTURE, OP.REACT, OP.PRESENCE, OP.READ]);
 const MSG_ID_RE = /^[A-Za-z0-9._:+/=-]{1,128}$/;
 const PREFIX_RE = /^[^\s]{1,16}$/;
 
@@ -271,7 +273,13 @@ const LINK_SPEC = {
   phone: t.optStr(32),
 };
 
+const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex');
 const OP_SPECS = {
+  [OP.GATE_PICTURE]: {
+    png: (v) => Buffer.isBuffer(v) && v.length <= LIMITS.MAX_FILE_MEDIA_BYTES &&
+      v.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE) ? null : 'must be PNG bytes (up to 16 MiB)',
+    caption: t.str(LIMITS.MAX_FILE_CAPTION),
+  },
   [OP.CONFIGURE]: { prefs: t.obj(PREFS_SPEC) },
   [OP.CONNECT]: { purpose: t.oneOf(['run', 'link']), mode: t.optOneOf(MODES), link: t.optObj(LINK_SPEC) },
   [OP.DISCONNECT]: {},

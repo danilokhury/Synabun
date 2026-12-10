@@ -1,7 +1,7 @@
 // ═══════════════════════════════════════════
 // SynaBun Assistant — tool kinds (the activity rack's vocabulary)
 // ═══════════════════════════════════════════
-// Pure helpers, no DOM and no imports: node:test covers them
+// Pure helpers, no DOM: node:test covers them
 // (tests/assistant-tool-kinds.test.mjs). asst-render.js groups every burst of
 // agent work into one rack with one ledger row per kind; this module decides
 // the kind of a call, what the stage bubble says about it, the row's
@@ -11,7 +11,9 @@
 // (asst-render.js passes its localized t); the fallback is the English text.
 // Keys ending in a plural base resolve `${key}.one` / `${key}.other`.
 
-export const KIND_IDS = Object.freeze(['shell', 'read', 'edit', 'search', 'web', 'subagent', 'plan', 'memory', 'runs', 'computer', 'think', 'mcp']);
+import { isSynabunServer, synabunToolSummary } from '../synabun-tools.js';
+
+export const KIND_IDS = Object.freeze(['shell', 'read', 'edit', 'search', 'web', 'shop', 'subagent', 'plan', 'memory', 'runs', 'computer', 'think', 'mcp']);
 
 // Tool names after lowercasing and stripping `mcp__<server>__` / `<server>_`. Antigravity's own tools keep their
 // snake_case names (run_command, read_file, write_to_file, grep_search, search_web …).
@@ -63,15 +65,15 @@ export function parseToolName(name) {
   const raw = String(name ?? '').trim();
   let server = null;
   let rawTool = raw;
-  const mcp = /^mcp__(.+?)__(.+)$/i.exec(raw);
+  const mcp = /^(?:functions\.)?mcp__(.+?)__(.+)$/i.exec(raw) || /^(?:mcp_)?(synabun)[_.:/-]+(.+)$/i.exec(raw);
   if (mcp) { server = mcp[1]; rawTool = mcp[2]; }
-  else if (/^synabun_./i.test(raw)) { server = raw.slice(0, 7); rawTool = raw.slice(8); }
   return { raw, server, serverKey: server ? server.toLowerCase() : null, rawTool, tool: rawTool.toLowerCase() };
 }
 
 function matchKind(tool, synabun) {
   for (const [kind, list] of Object.entries(KIND_TOOLS)) if (list.includes(tool)) return kind;
   if (!synabun) return null;
+  if (tool === 'shopping' || tool === 'shopping_extract') return 'shop';
   if (MEMORY_TOOLS.includes(tool)) return 'memory';
   if (COMPUTER_TOOLS.includes(tool)) return 'computer';
   if (tool.startsWith('browser_')) return 'web';
@@ -82,7 +84,7 @@ function matchKind(tool, synabun) {
 /** The kind id of a tool call (one of KIND_IDS; thinking blocks are 'think' by construction). */
 export function kindOf(name, input) { // eslint-disable-line no-unused-vars
   const p = parseToolName(name);
-  const synabun = p.serverKey == null || p.serverKey === 'synabun';
+  const synabun = p.serverKey == null || isSynabunServer(p.serverKey);
   const kind = matchKind(p.tool, synabun);
   if (kind) return kind;
   // OpenCode names other servers' tools `<server>_<tool>`.
@@ -123,6 +125,7 @@ export const KIND_SPECS = Object.freeze({
   edit: { id: 'edit', label: ['assistant.rack.kind.edit', 'Editing'], glyph: 'E', verb: 'edit' },
   search: { id: 'search', label: ['assistant.rack.kind.search', 'Searching'], glyph: '?', verb: 'search' },
   web: { id: 'web', label: ['assistant.rack.kind.web', 'Web'], glyph: 'W', verb: 'open' },
+  shop: { id: 'shop', label: ['assistant.rack.kind.shop', 'Shopping'], glyph: '🏷︎', verb: 'use' },
   subagent: { id: 'subagent', label: ['assistant.rack.kind.subagent', 'Subagents'], glyph: 'A', verb: 'delegate' },
   plan: { id: 'plan', label: ['assistant.rack.kind.plan', 'Plan'], glyph: '✓', verb: 'plan' },
   memory: { id: 'memory', label: ['assistant.rack.kind.memory', 'Memory'], glyph: 'M', verb: 'recall' },
@@ -838,6 +841,10 @@ export function sayCall(call, ctx = {}) {
       }
       break;
     }
+    case 'shop':
+      out.text = t(...KIND_SPECS.shop.label);
+      out.detail = synabunToolSummary(p.tool, input) || undefined;
+      break;
     case 'web': {
       const tool = p.tool.replace(/^browser_/, '');
       // What a click lands on may be its visible text; a field is named by its label or ref, never by the value typed into it.
@@ -1095,6 +1102,9 @@ export function receiptPhrases(kind, calls, ctx = {}) {
       if (s.pages) out.push(plural(t, 'assistant.rack.receipt.webPages', s.pages, 'visited 1 page', 'visited {count} pages'));
       if (s.searches) out.push(plural(t, 'assistant.rack.receipt.webSearches', s.searches, 'searched the web once', 'searched the web {count} times'));
       if (s.actions) out.push(plural(t, 'assistant.rack.receipt.webActions', s.actions, 'used the browser once', 'used the browser {count} times'));
+      break;
+    case 'shop':
+      out.push(plural(t, 'assistant.rack.receipt.mcp', s.count, 'used {server} once', 'used {server} {count} times', { server: t(...KIND_SPECS.shop.label) }));
       break;
     case 'subagent': out.push(plural(t, 'assistant.rack.receipt.subagent', s.count, 'ran 1 agent', 'ran {count} agents')); break;
     case 'plan':

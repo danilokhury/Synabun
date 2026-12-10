@@ -46,7 +46,7 @@ export function createTeams({ store, git = createGitRunner(), runTests = createT
   const locks = createLocks();
   const worktrees = createTeamWorktrees({ state, git, locks, setup, now, log });
   const claims = createTeamClaims({ store, state, git, log, ...(isIgnored ? { isIgnored } : {}), ...(registry ? { registry } : {}) });
-  const integration = createTeamIntegration({ store, state, git, locks, claims, runTests, identity, now, log });
+  const integration = createTeamIntegration({ store, state, git, locks, claims, runTests, setup, identity, now, log });
   const landing = createTeamLanding({ state, git, locks, claims, identity, now });
   const recovery = createTeamRecovery({ state, git, locks, worktrees, claims, integration, now, log });
 
@@ -100,8 +100,19 @@ export function createTeams({ store, git = createGitRunner(), runTests = createT
     },
     integrate: integration.integrate,
     integrateAll: integration.integrateAll,
+    /** Several finished slices joined together, tested once on the commit that holds them all: all of them or none. */
+    integrateGroup: integration.integrateGroup,
+    /** What of a slice could be joined now without a worker (its branch's head, the commits beyond its start). Read only. */
+    joinable: integration.joinable,
+    /** A slice whose worker ended, `done` at its branch's committed head: no commit is made and no worker started. */
+    adoptCommitted: integration.adoptCommitted,
     testIntegration: integration.testIntegration,
     resolveInSlice: integration.resolveInSlice,
+    /** A joined slice to work again: its branch at the integration head, its claims in the new run's name, `running`. */
+    reopenSlice: async (teamId, sliceId, options = {}) => {
+      const out = await integration.reopenSlice(teamId, sliceId, options);
+      return out.ok ? { ...out, context: claims.context(teamId, sliceId) } : out;
+    },
     acceptIntegrationHead: integration.acceptIntegrationHead,
     land: landing.land,
     /** What a landing sent now would be told, without moving anything: the checks of `land` itself. Read only. */
@@ -121,6 +132,6 @@ export { createTestRunner } from './test-runner.js';
 export { createTeamState, TeamError } from './state.js';
 export { createTeamWorktrees, cloneNodeModules } from './worktrees.js';
 export { createTeamClaims } from './claims.js';
-export { createTeamIntegration } from './integration.js';
+export { createTeamIntegration, GROUP_JOIN_LIMITS } from './integration.js';
 export { createTeamLanding, LANDING_MODES } from './landing.js';
 export { createTeamRecovery } from './recovery.js';

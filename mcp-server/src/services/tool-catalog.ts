@@ -158,11 +158,27 @@ const DEFINITIONS: readonly ToolGroupDefinition[] = [
     id: 'youtube', label: 'YouTube', section: 'browser', browser: true, gate: null,
     purpose: 'YouTube Studio in the browser: find and download trailers, upload, edit, schedule, playlists and analytics',
     instructions: '- YouTube (Studio, browser-based): youtube_source, youtube_download, youtube_navigate, youtube_upload, youtube_metadata, youtube_thumbnail, youtube_schedule, youtube_playlist, youtube_endscreen, youtube_analytics, youtube_channel (open Studio with youtube_navigate before the other browser tools)',
-    deferredGuidance: '- YouTube: trailer sourcing and downloads, Studio uploads, metadata, thumbnails, schedules, playlists, end screens, analytics and channel reads',
+    // Shortened when Shopping and Video Studio both landed: the focus text has to stay under its 35 percent bound
+    // (tests/server-instructions.test.ts). End screens and channel reads are still named in the strict line above.
+    deferredGuidance: '- YouTube: trailer sourcing and downloads, Studio uploads, metadata, thumbnails, schedules, playlists, stats',
     tools: [
       'youtube_source', 'youtube_download', 'youtube_navigate', 'youtube_upload', 'youtube_metadata', 'youtube_thumbnail',
       'youtube_schedule', 'youtube_playlist', 'youtube_endscreen', 'youtube_analytics', 'youtube_channel',
     ],
+  },
+  {
+    id: 'shopping', label: 'Shopping', section: 'browser', browser: true, gate: null,
+    purpose: 'Compare offers and check retailers using country-specific public evidence',
+    instructions: '- Shopping: shopping tracks offers, country profiles and store assessments. shopping_extract reads product and reputation evidence from your browser tab. Recommend only.',
+    deferredGuidance: '- Shopping: deals and store trust',
+    tools: ['shopping', 'shopping_extract'],
+  },
+  {
+    id: 'video_studio', label: 'Video Studio', section: 'browser', browser: true, gate: null,
+    purpose: 'Plan storyboards, generate frames and clips, edit on the beat and render videos',
+    instructions: '- Video Studio: video_project, video_surface, video_storyboard, video_frames, video_clips, video_segments, video_audio, video_edit, video_render, video_review. Poll jobs with video_project.',
+    deferredGuidance: '- Video Studio: plan, make, cut',
+    tools: ['video_project', 'video_surface', 'video_storyboard', 'video_frames', 'video_clips', 'video_segments', 'video_audio', 'video_edit', 'video_render', 'video_review'],
   },
   {
     id: 'discord', label: 'Discord', section: 'other', browser: false, gate: null,

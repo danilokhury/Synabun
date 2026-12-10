@@ -133,6 +133,7 @@ export const ERROR_CODES = Object.freeze({
   INTERNAL: 'INTERNAL',
   HELPER_UNAVAILABLE: 'HELPER_UNAVAILABLE',
   TARGET_CHANGED: 'TARGET_CHANGED', // ax_action verify: details.field names the first check that failed
+  CAPTURE_FAILED: 'CAPTURE_FAILED', // screenshot / capture_rect: the screen could not be read ("screen capture failed: …")
 });
 
 export const DEFAULT_MAX_LINE_BYTES = 32 * 1024 * 1024;

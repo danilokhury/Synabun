@@ -12,7 +12,7 @@
 // so is anything that would aim git at another repository.
 //
 // It answers, never throws: `{ ok, exitCode, signal, timedOut, output, durationMs }`. `output` is the end of what
-// the command wrote (both streams), bounded.
+// the command wrote (both streams), or all of it when the integration gate requests a full log.
 
 import { spawn } from 'node:child_process';
 
@@ -33,11 +33,11 @@ export function testEnv(env = process.env) {
  * @param {number} [options.timeoutMs]    how long one run may take (default 30 minutes)
  * @param {number} [options.outputBytes]  how much of the output's end is kept (default 16,000 characters)
  * @returns {(run: { cwd: string, command: string|string[], commit?: string, teamId?: string, sliceId?: string,
- *   signal?: AbortSignal, timeoutMs?: number }) => Promise<{ ok: boolean, exitCode: number|null, signal: string|null,
+ *   signal?: AbortSignal, timeoutMs?: number, fullOutput?: boolean }) => Promise<{ ok: boolean, exitCode: number|null, signal: string|null,
  *   timedOut: boolean, output: string, durationMs: number, error?: string }>}
  */
 export function createTestRunner({ env = process.env, timeoutMs = TEAM_TEST_TIMEOUT_MS, outputBytes = 16_000 } = {}) {
-  return function runTests({ cwd, command, signal = null, timeoutMs: limit = timeoutMs } = {}) {
+  return function runTests({ cwd, command, signal = null, timeoutMs: limit = timeoutMs, fullOutput = false } = {}) {
     const started = Date.now();
     return new Promise((done) => {
       const text = typeof command === 'string';
@@ -46,16 +46,20 @@ export function createTestRunner({ env = process.env, timeoutMs = TEAM_TEST_TIME
         return;
       }
       let child;
+      const chunks = fullOutput ? [] : null;
       let tail = '';
       let timedOut = false;
       let settled = false;
-      const keep = (chunk) => { tail = (tail + String(chunk)).slice(-outputBytes); };
+      const keep = (chunk) => {
+        if (chunks) chunks.push(chunk);
+        else tail = (tail + chunk).slice(-outputBytes);
+      };
       const finish = (result) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         signal?.removeEventListener?.('abort', stop);
-        done({ timedOut, output: tail, durationMs: Date.now() - started, ...result });
+        done({ timedOut, output: chunks ? chunks.join('') : tail, durationMs: Date.now() - started, ...result });
       };
       // The command and what it started: its own process group where the platform has one.
       const stop = () => {
@@ -74,8 +78,8 @@ export function createTestRunner({ env = process.env, timeoutMs = TEAM_TEST_TIME
         finish({ ok: false, exitCode: null, signal: null, error: error?.message || String(error) });
         return;
       }
-      child.stdout?.on('data', keep);
-      child.stderr?.on('data', keep);
+      child.stdout?.setEncoding('utf8').on('data', keep);
+      child.stderr?.setEncoding('utf8').on('data', keep);
       child.on('error', (error) => finish({ ok: false, exitCode: null, signal: null, error: error?.message || String(error) }));
       child.on('close', (code, sig) => finish({ ok: code === 0 && !timedOut, exitCode: code, signal: sig || null }));
       if (signal) {

@@ -53,6 +53,17 @@ const READ_TOOLS = new Set([
 // action nobody listed included. `''` is the tool's own default action.
 // (`tool_groups`: `add` / `set` write the runtime list, to a file and to the server.)
 const READ_ACTIONS = Object.freeze({
+  // All other studio actions can persist a project, an original, an edit or a job.
+  video_project: new Set(['get', 'list', 'ledger', 'job']),
+  video_surface: new Set(['list', 'probe', 'quota', 'map']),
+  video_storyboard: new Set(['show']),
+  video_frames: new Set(['list']),
+  video_clips: new Set(['list']),
+  video_segments: new Set(['list']),
+  video_audio: new Set(['show']),
+  video_edit: new Set(['show']),
+  video_render: new Set(['list']),
+  video_review: new Set(['gate_status']),
   memories: new Set(['recent', 'stats', 'by-category', 'by-project', 'get', 'get-batch', 'history', 'context']),
   category: new Set(['list']),
   style_guide: new Set(['', 'get', 'summary', 'tokens', 'contrast', 'proposals', 'list']),

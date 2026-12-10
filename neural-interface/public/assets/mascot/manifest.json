@@ -250,5 +250,25 @@
     "height": 480,
     "frames": 8,
     "bytes": 16953
+  },
+  "shopping": {
+    "source": "gifs/shopping.gif",
+    "duration": 2020,
+    "once": false,
+    "width": 480,
+    "height": 480,
+    "frames": 8,
+    "bytes": 27155,
+    "sourceCollection": "mascot-shopping"
+  },
+  "shopping-found": {
+    "source": "gifs/shopping-found.gif",
+    "duration": 1200,
+    "once": true,
+    "width": 480,
+    "height": 480,
+    "frames": 8,
+    "bytes": 22418,
+    "sourceCollection": "mascot-shopping"
   }
 }

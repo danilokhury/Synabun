@@ -29,6 +29,7 @@ import { existsSync, lstatSync, realpathSync, rmdirSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { INTEGRATION_SLICE_ID, branchName, integrationBranchName, integrationWorktreePath, worktreesRoot } from './schema.js';
+import { removeBaselineWorktree } from './baseline.js';
 import { gitSaid, operationsUnderWay } from './git.js';
 import { SETTLED_SLICE_STATES, TERMINAL_TEAM_STATES, sliceState } from './state.js';
 import { branchAt, changesOf, commitOf, listWorktrees, repoLockKey, repositoryOf } from './worktrees.js';
@@ -100,6 +101,16 @@ export function createTeamRecovery({ state, git, locks, worktrees, claims, integ
     const before = under.before || record.integration.head;
     const place = integrationWorktreePath(cwd, teamId);
     const branch = integrationBranchName(teamId);
+    // The slices of the join: one, or the several of a group join (all of them joined together or none).
+    const members = Array.isArray(under.sliceIds) && under.sliceIds.length ? under.sliceIds.map(String) : (under.sliceId ? [under.sliceId] : []);
+    /** Every slice the join had taken is finished again, as before it: its commits are on its own branch. */
+    const readyAgain = async (said = false) => {
+      for (const sliceId of members) {
+        if (sliceState(record, sliceId) !== 'integrating') continue;
+        await state.writeSlice(teamId, sliceId, 'done', { recovered: true });
+        if (said) report.actions.push({ action: 'slice_ready_again', sliceId });
+      }
+    };
     if (!isDirectory(place)) {
       // The folder is gone: put it back from the branch first, then carry on as for one that is there.
       await git(['worktree', 'prune'], { cwd });
@@ -111,31 +122,67 @@ export function createTeamRecovery({ state, git, locks, worktrees, claims, integ
       // Not the integration worktree as SynaBun left it (a plain folder, another branch): nothing is reset.
       report.attention.push({ code: 'integration_worktree_not_on_its_branch', path: place, branch });
       await state.writeTeam(teamId, 'running', { integrating: null, recoveredAt: now() });
-      if (under.sliceId && sliceState(record, under.sliceId) === 'integrating') await state.writeSlice(teamId, under.sliceId, 'done', { recovered: true });
+      await readyAgain();
       return;
     }
     const head = await commitOf(git, place, 'HEAD');
+    // A group join is all of its slices or none. The stop can come after the tests passed, between the entries
+    // that say so slice by slice: then one slice is `integrated` on the commit the branch is at, and the others
+    // are written as joined too (same commit, same test result) instead of the branch being taken back.
+    const through = members.length > 1 && head !== before
+      ? members.find((sliceId) => sliceState(record, sliceId) === 'integrated' && record.slices[sliceId]?.integrationCommit === head)
+      : null;
+    if (through) {
+      const first = record.slices[through];
+      const heads = new Map((Array.isArray(under.group) ? under.group : []).map((each) => [String(each?.sliceId), each?.sliceHead || null]));
+      for (const sliceId of members) {
+        if (sliceState(record, sliceId) !== 'integrating') continue;
+        await state.writeSlice(teamId, sliceId, 'integrated', {
+          integrationCommit: head, integratedHead: heads.get(sliceId) || record.slices[sliceId]?.head || null, method: null,
+          integratedAt: now(), tests: first.tests || null, group: members, recovered: true,
+        });
+        await claims.release(teamId, sliceId);
+      }
+      const after = await state.record(teamId);
+      const ready = after.plan.slices.every((slice) => ['integrated', 'cancelled'].includes(sliceState(after, slice.id)));
+      const tests = first.tests || record.integration.tests;
+      await state.writeTeam(teamId, ready ? 'ready' : 'running', {
+        integrating: null, recoveredAt: now(),
+        integration: { head, lastGood: first.tests?.ok === true ? head : record.integration.lastGood, tests },
+      });
+      report.actions.push({ action: 'group_join_completed', sliceIds: members, head });
+      return;
+    }
     if (head !== before) {
-      // What is on the branch after `before` must be the slice's own commits again (a cherry-pick's copies, or a
-      // merge of the slice): only then is going back to `before` no loss.
-      const sliceHead = under.sliceHead || (under.sliceId ? await commitOf(git, cwd, `refs/heads/${branchName(teamId, under.sliceId)}`) : null);
+      // What is on the branch after `before` must be the joined slices' own commits again (a cherry-pick's copies,
+      // or a merge of a slice): only then is going back to `before` no loss. In a group join a commit is a copy of
+      // one slice's and unknown to the others, so it is foreign only when no slice of the group has it.
+      const recorded = new Map((Array.isArray(under.group) ? under.group : []).map((each) => [String(each?.sliceId), each?.sliceHead || null]));
+      const sliceHeads = [];
+      for (const sliceId of members) {
+        const sliceHead = (members.length === 1 && under.sliceHead) || recorded.get(sliceId) || await commitOf(git, cwd, `refs/heads/${branchName(teamId, sliceId)}`);
+        if (sliceHead) sliceHeads.push(sliceHead);
+      }
       const descends = (await git(['merge-base', '--is-ancestor', before, head], { cwd })).ok;
-      const foreign = descends && sliceHead
-        ? (await git(['cherry', sliceHead, head, before], { cwd })).stdout.split('\n').filter((each) => each.startsWith('+ ')).length
-        : descends && !under.sliceId ? 0 : -1;
+      let foreign = -1;
+      if (descends && members.length && sliceHeads.length === members.length) {
+        let unknown = null;
+        for (const sliceHead of sliceHeads) {
+          const own = new Set((await git(['cherry', sliceHead, head, before], { cwd })).stdout.split('\n').filter((each) => each.startsWith('+ ')).map((each) => each.slice(2).trim()));
+          unknown = unknown === null ? own : new Set([...unknown].filter((commit) => own.has(commit)));
+        }
+        foreign = unknown.size;
+      } else if (descends && !members.length) foreign = 0;
       if (foreign !== 0) {
         report.attention.push({ code: 'integration_has_other_commits', head, before, branch });
         await state.writeTeam(teamId, 'running', { integrating: null, recoveredAt: now() });
-        if (under.sliceId && sliceState(record, under.sliceId) === 'integrating') await state.writeSlice(teamId, under.sliceId, 'done', { recovered: true });
+        await readyAgain();
         return;
       }
     }
     const clean = await integration.settle(place, before);
-    report.actions.push({ action: 'integration_reset', to: before, from: head, clean, phase: under.phase || null });
-    if (under.sliceId && sliceState(record, under.sliceId) === 'integrating') {
-      await state.writeSlice(teamId, under.sliceId, 'done', { recovered: true });
-      report.actions.push({ action: 'slice_ready_again', sliceId: under.sliceId });
-    }
+    report.actions.push({ action: 'integration_reset', to: before, from: head, clean, phase: under.phase || null, ...(members.length > 1 ? { sliceIds: members } : {}) });
+    await readyAgain(true);
     await state.writeTeam(teamId, 'running', { integrating: null, recoveredAt: now() });
   }
 
@@ -303,6 +350,11 @@ export function createTeamRecovery({ state, git, locks, worktrees, claims, integ
       try {
         await locks.run(repoLockKey(first.projectPath), () => locks.run(`team:${first.teamId}`, async () => {
           const record = await state.record(first.teamId);
+          if (record.baselineWorktreeId) {
+            await removeBaselineWorktree(record, git, record.baselineWorktreeId);
+            await state.writeTeam(record.teamId, record.state, { baselineWorktreeId: null });
+            report.actions.push({ action: 'baseline_worktree_removed' });
+          }
           if (record.state === 'creating') await recoverCreation(record, report);
           else if (record.state === 'integrating') await recoverIntegration(record, report);
           else if (record.state === 'landing') await recoverLanding(record, report);

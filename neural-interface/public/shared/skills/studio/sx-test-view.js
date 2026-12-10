@@ -2,9 +2,9 @@
 // SynaBun Neural Interface — Skills Studio 2.0: the Test tab (P4)
 // ═══════════════════════════════════════════
 //
-// A library skill's evaluations (lib/skills/evals.js over /api/skills-studio/v2/evals): one obvious action, Run evals
-// (⌘/Ctrl+Enter), with defaults that are cheap (the train and validation cases once, on the first runtime that can, its
-// cheapest model, against no skill, within $3 and 30 minutes) and an estimate that follows the form; the run's progress
+// A library skill's evaluations (lib/skills/evals.js over /api/skills-studio/v2/evals): the owner picks the provider
+// and model that answer (no model is preselected), sees the grader from their saved Review route (with an explicit
+// override), and presses Run evals (⌘/Ctrl+Enter) with an estimate that follows the form; the run's progress
 // with its spend against its ceiling and Cancel; then the report: per runtime the task cases with and without the skill
 // (candidate minus baseline, paired), the trigger queries (positives and near-misses), the notes about the suite; each
 // trial opened beside its request (the answer, the files it wrote, the assertions collapsed with their evidence, the
@@ -21,8 +21,11 @@ import { importEvals } from '../ss-eval-adapters.js';
 import { executedRuntime } from '../ss-eval-grade.js';
 import {
   BASELINE_CHOICES, BUDGET_CHOICES, EXPORT_FORMATS, MINUTE_CHOICES, REPETITION_CHOICES, TEST_FORM_KEY, TEST_KIND_CHOICES,
-  executionLabel as labelExecution, clockText, codexStatus, defaultForm, elapsedSeconds, hasSuite, historyRows, isActiveEvalRun, isOptInRuntime, money, pct, previousTrial, pts,
-  readSuiteText, reportModel, requestOf, rerunCases, runtimeEntries, safetyLines, storedForm, suiteAllows, suiteErrorCopy, testErrorText, testSubject, trialGroups, trialStep, trialTone,
+  executionLabel as labelExecution, clockText, codexStatus, dedupeRuntimes, defaultForm, elapsedSeconds, errorCodeOf,
+  formRuntimeUsesCodex, hasCompleteRuntimes, hasSuite, historyRows, isActiveEvalRun, isExplicitRuntime, money, pct,
+  previousTrial, pts, readSuiteText, reportModel, requestOf, rerunCases, resolvedGrader, reviewGraderOf, runReadiness,
+  runtimeEntries, runtimeOf, safetyLines, storedForm, suiteAllows, suiteErrorCopy, suiteNeedsGrader, testErrorText,
+  testSubject, trialGradeDetail, trialGroups, trialStep, trialTone,
 } from './sx-test.js';
 
 let _life = null;
@@ -34,10 +37,11 @@ export function leaveTestTab() { _life?.abort(); _life = null; }
 function stateOf(ws) {
   if (!ws.test) {
     ws.test = {
-      options: null, optionsError: null, catalog: null, suite: null, suiteError: null, suiteFor: null,
-      history: null, historyError: null, form: null, estimate: null, estimateError: null, estimating: false, estimateSeq: 0,
+      options: null, optionsError: null, catalog: null, catalogError: false, suite: null, suiteError: null, suiteFor: null,
+      history: null, historyError: null, form: null, formTouched: false, estimate: null, estimateError: null, estimateErrorCode: null,
+      estimating: false, estimateSeq: 0, codexSeen: null, codexRefused: null,
       openId: null, run: null, runFull: false, trialId: null, trial: null, trialError: null, previous: null,
-      compare: new Set(), comparison: null, starting: false, notice: null, feedbackState: {}, exportFormat: 'native',
+      compare: new Set(), comparison: null, starting: false, notice: null, noticeCode: null, feedbackState: {}, exportFormat: 'native',
     };
   }
   return ws.test;
@@ -48,17 +52,87 @@ function keepForm(ctx, form) { try { ctx.storage.setItem(TEST_FORM_KEY, JSON.str
 
 // ── Words ──
 
-const providerName = (t, p) => t(`skillsStudio.test.provider.${p}`);
+const KNOWN_PROVIDERS = new Set(['claude-code', 'codex', 'opencode']);
+const providerName = (t, p) => (KNOWN_PROVIDERS.has(p) ? t(`skillsStudio.test.provider.${p}`) : (p === 'antigravity' ? 'Antigravity' : String(p || '')));
 function runtimeWords(ctx) {
   const { t } = ctx;
   return {
     provider: (p) => providerName(t, p),
-    providerDefault: (p, model) => (model ? t('skillsStudio.test.setup.providerDefaultModel', { provider: providerName(t, p), model }) : t('skillsStudio.test.setup.providerDefault', { provider: providerName(t, p) })),
+    model: (p, m) => `${providerName(t, p)} · ${String(m.label || m.id)}`,
     providerOff: (p, reason) => t('skillsStudio.test.setup.providerOff', { provider: providerName(t, p), reason }),
+    loadingModels: () => t('skillsStudio.test.setup.loadingModels'),
+    noModels: () => t('skillsStudio.test.setup.noModels'),
+    catalogError: () => t('skillsStudio.test.setup.catalogError'),
   };
 }
 const runtimeLabel = (t, r) => `${providerName(t, r.provider)}${r.model ? ` · ${r.model}` : ''}`;
+const graderLabel = (t, g) => `${runtimeLabel(t, g)}${g?.effort ? ` (${g.effort})` : ''}`;
 const executionLabel = (t, actual, requested) => labelExecution(t, actual, requested, r => runtimeLabel(t, r));
+const codexLinkHTML = (ctx, code) => (code === 'grader_codex_not_allowed'
+  ? html` <button type="button" class="sx-link" data-test="focus-codex">${ctx.t('skillsStudio.test.errors.allowCodexAction')}</button>`
+  : '');
+
+function currentReviewGrader(st) {
+  if (st?.estimate && Object.prototype.hasOwnProperty.call(st.estimate, 'reviewGrader')) {
+    return reviewGraderOf({ ...(st.options || {}), reviewGrader: st.estimate.reviewGrader });
+  }
+  return reviewGraderOf(st?.options || null);
+}
+
+function reviewGraderOptionLabel(t, rg) {
+  if (rg.status === 'ready') return t('skillsStudio.test.setup.graderReviewRoute', { grader: graderLabel(t, rg) });
+  if (rg.status === 'missing') return t('skillsStudio.test.setup.graderReviewMissing');
+  if (rg.status === 'missing_model') return t('skillsStudio.test.setup.graderReviewMissingModel');
+  if (rg.status === 'unsupported_provider') return t('skillsStudio.test.setup.graderReviewUnsupported', { provider: providerName(t, rg.provider) });
+  if (rg.status === 'unavailable') return t('skillsStudio.test.setup.graderReviewUnavailable', { provider: providerName(t, rg.provider) });
+  return t('skillsStudio.test.setup.graderReviewLoading');
+}
+
+function runtimeHintState(t, st) {
+  if (st.catalogError) return { text: t('skillsStudio.test.setup.catalogErrorHint'), tone: 'err' };
+  if (!hasCompleteRuntimes(st.form)) return { text: t('skillsStudio.test.setup.runtimeHint'), tone: '' };
+  return { text: '', tone: '' };
+}
+
+function graderHintState(t, st) {
+  const rg = currentReviewGrader(st);
+  if (st.suite && !suiteNeedsGrader(st.suite.cases, st.form, { purpose: 'evals' })) {
+    return { text: t('skillsStudio.test.setup.graderNotNeeded'), tone: '' };
+  }
+  if (isExplicitRuntime(st.form?.grader)) {
+    return {
+      text: rg.status === 'ready'
+        ? t('skillsStudio.test.setup.graderOverrideOf', { grader: graderLabel(t, rg) })
+        : t('skillsStudio.test.setup.graderOverride'),
+      tone: '',
+    };
+  }
+  if (rg.status === 'ready') return { text: t('skillsStudio.test.setup.graderFromRoute', { grader: graderLabel(t, rg) }), tone: '' };
+  if (rg.status === 'missing') return { text: t('skillsStudio.test.setup.graderHintMissing'), tone: 'warn' };
+  if (rg.status === 'missing_model') return { text: t('skillsStudio.test.setup.graderHintMissingModel'), tone: 'warn' };
+  if (rg.status === 'unsupported_provider') return { text: t('skillsStudio.test.setup.graderHintUnsupported', { route: graderLabel(t, rg) }), tone: 'warn' };
+  if (rg.status === 'unavailable') return { text: t('skillsStudio.test.setup.graderHintUnavailable', { route: graderLabel(t, rg) }), tone: 'warn' };
+  return { text: '', tone: '' };
+}
+
+function setupSummaryText(t, st) {
+  const f = st.form;
+  const picked = (f.runtimes || []).filter(isExplicitRuntime).map(runtimeOf).filter(Boolean);
+  const runtimePart = picked.length
+    ? [runtimeLabel(t, picked[0]), ...(picked.length > 1 ? [`+${picked.length - 1}`] : [])]
+    : [t('skillsStudio.test.setup.noModelSummary')];
+  return [
+    t(`skillsStudio.test.setup.kinds.${f.kinds}`),
+    ...runtimePart,
+    t(`skillsStudio.test.setup.baselines.${f.baseline}`),
+    t('skillsStudio.test.setup.budgetN', { n: f.budgetUsd }),
+    t('skillsStudio.test.setup.minutesN', { n: f.maxMinutes }),
+  ].join(' · ');
+}
+
+const canAddRuntime = (st) => (st.form?.runtimes || []).length < 3
+  && hasCompleteRuntimes(st.form)
+  && (st.options?.runtimes || []).some((r) => r.available);
 
 function stateWord(t, state) { return t(`skillsStudio.test.state.${state}`); }
 function minutesText(t, est) { return est.minutes.low === est.minutes.high ? t('skillsStudio.test.estimate.minutesOne', { n: est.minutes.low }) : t('skillsStudio.test.estimate.minutes', { low: est.minutes.low, high: est.minutes.high }); }
@@ -200,30 +274,50 @@ function safetyHTML(ctx, st) {
 }
 
 /** Codex's state for the form: the estimate's, else the last one seen while the next estimate is on its way. */
-const codexNow = (st) => codexStatus(st.form, st.estimate || (st.codexSeen ? { codex: st.codexSeen } : null), { revisionId: st.revisionId });
+function codexNow(st) {
+  const needsGrader = st.suite ? suiteNeedsGrader(st.suite.cases, st.form, { purpose: 'evals' }) : true;
+  const codexRefused = st.codexRefused === 'grader_codex_not_allowed' || st.codexRefused === 'codex_not_confirmed';
+  const codexSource = st.estimate || (st.codexSeen ? { codex: { confirmed: st.codexSeen.confirmed, revisions: st.codexSeen.revisions } } : null);
+  return codexStatus(st.form, codexSource, {
+    revisionId: st.revisionId || null,
+    baselineRevisionId: st.form?.baselineRevisionId || null,
+    options: st.options || null,
+    needsGrader,
+    codexRefused,
+  });
+}
 
 /** The Codex line under the setup while the form uses Codex: the warning, and the one-click confirmation of the version. */
-function codexHTML(ctx, st) {
+export function codexHTML(ctx, st) {
   const { t } = ctx;
   const c = codexNow(st);
   if (!c) return '';
-  return html`<div class="sx-note sx-note--warn sx-test-codex" role="note" id="sx-test-codex" aria-live="polite">
+  const graderOnly = !formRuntimeUsesCodex(st.form);
+  const askKey = graderOnly
+    ? (c.revisionIds.length > 1 ? 'skillsStudio.test.codex.askGraderBoth' : 'skillsStudio.test.codex.askGrader')
+    : (c.revisionIds.length > 1 ? 'skillsStudio.test.codex.askBoth' : 'skillsStudio.test.codex.ask');
+  const baselinePending = st.form?.baseline === 'revision' && !st.form?.baselineRevisionId && !st.estimate;
+  const confirmDisabled = !!st.codexBusy || !c.revisionIds.length || baselinePending || (!st.estimate && !st.codexSeen && !st.codexRefused && !!st.estimating);
+  return html`<div class="sx-note sx-note--warn sx-test-codex" role="note" id="sx-test-codex" tabindex="-1" aria-live="polite">
     <p class="sx-test-codex-line">${ICONS.warn}<strong>${t('skillsStudio.test.codex.warning')}</strong></p>
     ${c.confirmed
       ? html`<p class="sx-help">${c.at ? t('skillsStudio.test.codex.confirmedAt', { when: relativeTime(c.at, ctx.locale) }) : t('skillsStudio.test.codex.confirmed')} <button type="button" class="sx-link" data-test="codex-undo"${st.codexBusy ? ' disabled' : ''}>${t('skillsStudio.test.codex.undo')}</button></p>`
-      : html`<p class="sx-help">${t(c.revisionIds.length > 1 ? 'skillsStudio.test.codex.askBoth' : 'skillsStudio.test.codex.ask')}</p>
-        <div class="sx-row"><button type="button" class="sx-btn sx-btn--sm" data-test="codex-confirm"${st.codexBusy || !st.estimate ? ' disabled' : ''}>${ICONS.ok}<span>${t('skillsStudio.test.codex.confirm')}</span></button></div>`}
+      : html`<p class="sx-help">${t(askKey)}</p>
+        <div class="sx-row"><button type="button" class="sx-btn sx-btn--sm" data-test="codex-confirm"${confirmDisabled ? ' disabled' : ''}>${ICONS.ok}<span>${t('skillsStudio.test.codex.confirm')}</span></button></div>`}
   </div>`;
 }
 
-function setupHTML(ctx, ws, st) {
+export function setupHTML(ctx, ws, st) {
   const { t } = ctx;
   const f = st.form;
   const words = runtimeWords(ctx);
   const allows = suiteAllows(st.suite?.cases || []);
+  const rg = currentReviewGrader(st);
+  const rHint = runtimeHintState(t, st);
+  const gHint = graderHintState(t, st);
   const dd = (id, entries, label) => raw(dropdownHTML(id, entries, { label, classes: 'sx-dd' }));
   const runtimeRows = f.runtimes.map((value, i) => html`<div class="sx-test-runtime" data-index="${i}">
-      ${dd(`sx-test-runtime-${i}`, runtimeEntries({ options: st.options, catalog: st.catalog, selected: value, words }), t('skillsStudio.test.setup.runtime'))}
+      ${dd(`sx-test-runtime-${i}`, runtimeEntries({ options: st.options, catalog: st.catalog, selected: value, words, allowNone: true, noneLabel: t('skillsStudio.test.setup.pickRuntime'), noneDisabled: true, catalogError: !!st.catalogError }), t('skillsStudio.test.setup.runtime'))}
       ${i > 0 ? html`<button type="button" class="sx-icon-btn sx-icon-btn--sm" data-test="remove-runtime" data-index="${i}" aria-label="${t('skillsStudio.test.setup.removeRuntime')}" title="${t('skillsStudio.test.setup.removeRuntime')}">${ICONS.close}</button>` : ''}
     </div>`);
   // The skill's other versions, newest first (a baseline can be one of them).
@@ -232,14 +326,17 @@ function setupHTML(ctx, ws, st) {
   // Open while nothing has run yet (or when the owner opened it); folded to one line over a report, so the results are
   // in view and Run evals (the foot bar) still runs these settings.
   const open = st.setupOpen ?? !(st.run || (st.history && st.history.length));
-  const firstRuntime = f.runtimes[0] ? runtimeOfValue(f.runtimes[0]) : null;
-  const summary = [t(`skillsStudio.test.setup.kinds.${f.kinds}`), ...(firstRuntime ? [runtimeLabel(t, { provider: firstRuntime.provider, model: firstRuntime.model || (st.options?.runtimes || []).find((r) => r.provider === firstRuntime.provider)?.defaultModel || null })] : []), ...(f.runtimes.length > 1 ? [`+${f.runtimes.length - 1}`] : []), t(`skillsStudio.test.setup.baselines.${f.baseline}`), t('skillsStudio.test.setup.budgetN', { n: f.budgetUsd }), t('skillsStudio.test.setup.minutesN', { n: f.maxMinutes })].join(' · ');
-  return html`<details class="sx-test-setup-box" id="sx-test-setup-box"${open ? ' open' : ''}><summary class="sx-test-setup-summary"><span class="sx-section-title">${t('skillsStudio.test.setup.title')}</span> <span class="sx-dim sx-test-setup-line">${summary}</span></summary>
+  const summary = setupSummaryText(t, st);
+  return html`<details class="sx-test-setup-box" id="sx-test-setup-box"${open ? ' open' : ''}><summary class="sx-test-setup-summary"><span class="sx-section-title">${t('skillsStudio.test.setup.title')}</span> <span class="sx-dim sx-test-setup-line" id="sx-test-setup-line">${summary}</span></summary>
     <div class="sx-test-grid">
       <div class="sx-field"><span class="sx-field-label" id="sx-test-kinds-label">${t('skillsStudio.test.setup.what')}</span>
         <div class="sx-seg" role="group" aria-labelledby="sx-test-kinds-label">${TEST_KIND_CHOICES.map((k) => html`<button type="button" data-test="kinds" data-value="${k}" aria-pressed="${f.kinds === k ? 'true' : 'false'}"${k !== 'both' && kindsDisabled(k) ? ' disabled' : ''}>${t(`skillsStudio.test.setup.kinds.${k}`)}</button>`)}</div></div>
       <div class="sx-field sx-test-runtimes"><span class="sx-field-label">${t('skillsStudio.test.setup.runtime')}</span>${runtimeRows}
-        ${f.runtimes.length < 3 && (st.options?.runtimes || []).filter((r) => r.available).length ? html`<button type="button" class="sx-link sx-test-add" data-test="add-runtime">${ICONS.plus}<span>${t('skillsStudio.test.setup.addRuntime')}</span></button>` : ''}</div>
+        <button type="button" class="sx-link sx-test-add" id="sx-test-add-runtime" data-test="add-runtime"${canAddRuntime(st) ? '' : ' hidden'}>${ICONS.plus}<span>${t('skillsStudio.test.setup.addRuntime')}</span></button>
+        <p class="sx-field-note${rHint.tone ? ` sx-${rHint.tone}-text` : ''}" id="sx-test-runtime-hint"${rHint.text ? '' : ' hidden'}>${rHint.text}</p></div>
+      <div class="sx-field sx-test-grader"><span class="sx-field-label">${t('skillsStudio.test.setup.grader')}</span>
+        ${dd('sx-test-grader', runtimeEntries({ options: st.options, catalog: st.catalog, selected: f.grader, words, allowNone: true, noneLabel: reviewGraderOptionLabel(t, rg), catalogError: !!st.catalogError }), t('skillsStudio.test.setup.grader'))}
+        <p class="sx-field-note${gHint.tone ? ` sx-${gHint.tone}-text` : ''}" id="sx-test-grader-hint"${gHint.text ? '' : ' hidden'}>${gHint.text}</p></div>
       <div class="sx-field"><span class="sx-field-label" id="sx-test-baseline-label">${t('skillsStudio.test.setup.baseline')}</span>
         ${dd('sx-test-baseline', BASELINE_CHOICES.map((b) => ({ value: b, label: t(`skillsStudio.test.setup.baselines.${b}`), selected: f.baseline === b, disabled: b === 'revision' && !revisions.length })), t('skillsStudio.test.setup.baseline'))}
         ${f.baseline === 'revision' && revisions.length ? dd('sx-test-baseline-rev', revisions.map((r, i) => ({ value: r.revisionId, label: t('skillsStudio.test.setup.versionN', { n: `${String(r.contentDigest || '').replace(/^sha256:/, '').slice(0, 8)} · ${relativeTime(r.createdAt, ctx.locale)}` }), selected: f.baselineRevisionId ? f.baselineRevisionId === r.revisionId : i === 0 })), t('skillsStudio.test.setup.baselineVersion')) : ''}</div>
@@ -251,7 +348,6 @@ function setupHTML(ctx, ws, st) {
       <div class="sx-test-grid">
         <div class="sx-field"><span class="sx-field-label">${t('skillsStudio.test.setup.taskReps')}</span>${dd('sx-test-task-reps', REPETITION_CHOICES.map((v) => ({ value: String(v), label: String(v), selected: f.taskReps === v })), t('skillsStudio.test.setup.taskReps'))}</div>
         <div class="sx-field"><span class="sx-field-label">${t('skillsStudio.test.setup.triggerReps')}</span>${dd('sx-test-trigger-reps', REPETITION_CHOICES.map((v) => ({ value: String(v), label: String(v), selected: f.triggerReps === v })), t('skillsStudio.test.setup.triggerReps'))}</div>
-        <div class="sx-field"><span class="sx-field-label">${t('skillsStudio.test.setup.grader')}</span>${dd('sx-test-grader', runtimeEntries({ options: st.options, catalog: st.catalog, selected: f.grader, words, allowNone: true, noneLabel: t('skillsStudio.test.setup.graderAuto') }), t('skillsStudio.test.setup.grader'))}</div>
         <label class="sx-choice sx-test-judge"><input type="checkbox" class="sx-check" id="sx-test-judge"${f.judge ? ' checked' : ''}> <span>${t('skillsStudio.test.setup.judge')}</span></label>
       </div>
       <p class="sx-help">${t('skillsStudio.test.setup.moreHelp')}</p>
@@ -261,14 +357,28 @@ function setupHTML(ctx, ws, st) {
     <div class="sx-test-estimate" id="sx-test-estimate" role="status">${estimateHTML(ctx, st)}</div>`;
 }
 
-/** A runtime value of the form as { provider, model }. */
-function runtimeOfValue(value) { const [provider, ...rest] = String(value || '').split('|'); return { provider, model: rest.join('|') || null }; }
+function estimateGraderLine(t, grader) {
+  if (!grader?.provider || !grader?.model) return '';
+  const key = grader.chosen === 'review-route'
+    ? 'skillsStudio.test.estimate.graderReviewRoute'
+    : grader.chosen === 'request'
+      ? 'skillsStudio.test.estimate.graderOverride'
+      : 'skillsStudio.test.estimate.grader';
+  return html`<p class="sx-help">${t(key, { grader: graderLabel(t, grader) })}${grader.independent === false ? html` <span class="sx-warn-text">${t('skillsStudio.test.estimate.graderSame')}</span>` : ''}</p>`;
+}
 
-function estimateHTML(ctx, st) {
+export function estimateHTML(ctx, st) {
   const { t, tp } = ctx;
-  if (st.estimateError) return html`<p class="sx-help sx-err-text">${st.estimateError}</p>`;
+  if (st.estimateError) return html`<p class="sx-help sx-err-text" role="alert">${st.estimateError}${codexLinkHTML(ctx, st.estimateErrorCode)}</p>`;
   const e = st.estimate;
-  if (!e) return html`<p class="sx-help">${st.estimating ? t('skillsStudio.test.estimate.working') : t('skillsStudio.test.estimate.none')}</p>`;
+  if (!e) {
+    if (!st.estimating && st.form && !hasCompleteRuntimes(st.form)) {
+      const needsGrader = !st.suite || suiteNeedsGrader(st.suite.cases, st.form, { purpose: 'evals' });
+      const active = needsGrader ? resolvedGrader(st.form, st.options, null) : null;
+      return html`<p class="sx-help">${t('skillsStudio.test.estimate.pickModel')}</p>${active?.usable ? estimateGraderLine(t, active) : ''}`;
+    }
+    return html`<p class="sx-help">${st.estimating ? t('skillsStudio.test.estimate.working') : t('skillsStudio.test.estimate.none')}</p>`;
+  }
   const est = e.estimate;
   const money_ = est.free ? t('skillsStudio.test.estimate.free') : est.usd.high > 0 ? t('skillsStudio.test.estimate.usd', { low: money(est.usd.low), high: money(est.usd.high) }) : t('skillsStudio.test.estimate.unpricedOnly');
   const notes = (e.notes || []).map((n) => {
@@ -279,35 +389,30 @@ function estimateHTML(ctx, st) {
   }).filter(Boolean);
   return html`<p class="sx-test-estimate-line">${ICONS.info}<span>${tp('skillsStudio.test.estimate.runs', est.runs)} · ${money_}${est.mayExceedByOneStep && !est.free ? html` <span class="sx-dim">(${t('skillsStudio.test.estimate.oneStep')})</span>` : ''} · ${minutesText(t, est)}${est.unpriced.length ? html` · <span class="sx-dim">${t('skillsStudio.test.estimate.unpriced', { names: est.unpriced.join(', ') })}</span>` : ''}</span></p>
     ${e.ceiling ? html`<p class="sx-help sx-warn-text">${t(`skillsStudio.test.estimate.ceiling.${e.ceiling.code === 'time-below-estimate' ? 'time' : 'budget'}`)}</p>` : ''}
-    ${e.grader ? html`<p class="sx-help">${t('skillsStudio.test.estimate.grader', { grader: runtimeLabel(t, e.grader) })}${e.grader.independent ? '' : html` <span class="sx-warn-text">${t('skillsStudio.test.estimate.graderSame')}</span>`}</p>` : ''}
+    ${e.grader ? estimateGraderLine(t, e.grader) : ''}
     ${notes.length ? html`<ul class="sx-plain-list sx-test-notes">${notes.map((n) => html`<li>${n}</li>`)}</ul>` : ''}`;
 }
 
-function barHTML(ctx, ws, st) {
+export function barHTML(ctx, ws, st) {
   const { t } = ctx;
   if (ctx.guest) return html`<span class="sx-help">${t('skillsStudio.test.bar.guest')}</span>`;
   const allows = suiteAllows(st.suite?.cases || []);
-  const running = st.run && isActiveEvalRun(st.run.state);
-  const blocked = !st.suite || !st.suite.ok || !allows.run;
-  const noRuntime = st.options && !(st.options.runtimes || []).some((r) => r.available);
-  const ceilingBlocked = !!st.estimate?.ceiling;
-  // Codex runs a version only once the owner allowed it (the line under the setup).
-  const codex = codexNow(st);
-  const codexBlocked = !!codex && !codex.confirmed;
-  const why = !st.suite ? t('skillsStudio.test.head.reading') : !st.suite.ok ? t('skillsStudio.test.bar.fixFirst') : !allows.run ? t('skillsStudio.test.bar.onlyHeld') : noRuntime ? t('skillsStudio.test.bar.noRuntime') : codexBlocked ? t('skillsStudio.test.bar.codexFirst') : ceilingBlocked ? t('skillsStudio.test.bar.raiseCeiling') : running ? t('skillsStudio.test.bar.running') : t('skillsStudio.test.bar.ready');
-  const off = blocked || noRuntime || st.starting || ceilingBlocked || codexBlocked;
+  const main = runReadiness(st, { guest: ctx.guest, purpose: 'evals' });
+  const finalReady = allows.final ? runReadiness(st, { guest: ctx.guest, purpose: 'final' }) : null;
+  const optimiseReady = allows.optimise ? runReadiness(st, { guest: ctx.guest, purpose: 'optimise' }) : null;
+  const why = main.reason === 'reading' ? t('skillsStudio.test.head.reading') : t(`skillsStudio.test.bar.${main.reason}`);
   return html`<span class="sx-test-bar-text sx-help" id="sx-test-bar-text">${why}</span>
-    ${allows.optimise ? html`<button type="button" class="sx-btn" data-test="optimise"${off || running ? ' disabled' : ''} title="${t('skillsStudio.test.bar.optimiseHelp')}">${ICONS.spark}<span>${t('skillsStudio.test.bar.optimise')}</span></button>` : ''}
-    ${allows.final ? html`<button type="button" class="sx-btn" data-test="final"${off || running ? ' disabled' : ''} title="${t('skillsStudio.test.bar.finalHelp')}">${ICONS.lock}<span>${t('skillsStudio.test.bar.final')}</span></button>` : ''}
-    <button type="button" class="sx-btn sx-btn--primary sx-btn--lg" id="sx-test-run-btn" data-test="run"${off ? ' disabled' : ''} aria-describedby="sx-test-bar-text" aria-keyshortcuts="${ctx.mac ? 'Meta+Enter' : 'Control+Enter'}">${ICONS.test}<span>${st.starting ? t('skillsStudio.test.bar.starting') : running ? t('skillsStudio.test.bar.runAgain') : t('skillsStudio.test.bar.run')}</span> <kbd>${ctx.mac ? '⌘↵' : 'Ctrl+↵'}</kbd></button>`;
+    ${allows.optimise ? html`<button type="button" class="sx-btn" data-test="optimise"${optimiseReady.disabled ? ' disabled' : ''} title="${t('skillsStudio.test.bar.optimiseHelp')}">${ICONS.spark}<span>${t('skillsStudio.test.bar.optimise')}</span></button>` : ''}
+    ${allows.final ? html`<button type="button" class="sx-btn" data-test="final"${finalReady.disabled ? ' disabled' : ''} title="${t('skillsStudio.test.bar.finalHelp')}">${ICONS.lock}<span>${t('skillsStudio.test.bar.final')}</span></button>` : ''}
+    <button type="button" class="sx-btn sx-btn--primary sx-btn--lg" id="sx-test-run-btn" data-test="run"${main.disabled ? ' disabled' : ''} aria-describedby="sx-test-bar-text" aria-keyshortcuts="${ctx.mac ? 'Meta+Enter' : 'Control+Enter'}">${ICONS.test}<span>${st.starting ? t('skillsStudio.test.bar.starting') : main.running ? t('skillsStudio.test.bar.runAgain') : t('skillsStudio.test.bar.run')}</span> <kbd>${ctx.mac ? '⌘↵' : 'Ctrl+↵'}</kbd></button>`;
 }
 
 // ── The open run ──
 
-function runHTML(ctx, ws, st) {
+export function runHTML(ctx, ws, st) {
   const { t } = ctx;
   const run = st.run;
-  if (st.notice) return html`<div class="sx-outcome sx-outcome--error" role="alert"><p class="sx-outcome-line">${ICONS.warn}<span>${st.notice}</span></p></div>`;
+  if (st.notice) return html`<div class="sx-outcome sx-outcome--error" role="alert"><p class="sx-outcome-line">${ICONS.warn}<span>${st.notice}${codexLinkHTML(ctx, st.noticeCode)}</span></p></div>`;
   if (!run) return html`<p class="sx-help">${st.history && !st.history.length ? t('skillsStudio.test.run.none') : ''}</p>`;
   const active = isActiveEvalRun(run.state);
   const purpose = run.request?.purpose || 'evals';
@@ -315,6 +420,7 @@ function runHTML(ctx, ws, st) {
   const ceiling = run.request?.budgetUsd ?? 0;
   const ratio = ceiling > 0 ? Math.min(1, spent / ceiling) : 0;
   const p = run.progress || { trials: 0, done: 0 };
+  const runErrorCode = errorCodeOf(run.error);
   return html`<div class="sx-test-run" data-state="${run.state}" id="sx-test-run-card">
     <div class="sx-test-run-head">
       <h4 class="sx-section-title" id="sx-test-run-title" tabindex="-1">${t(`skillsStudio.test.run.title.${purpose}`)}</h4>
@@ -325,10 +431,11 @@ function runHTML(ctx, ws, st) {
       ${!active && run.evalRunId ? exportHTML(ctx, st) : ''}
     </div>
     <p class="sx-help">${run.queuePosition ? ctx.tp('skillsStudio.test.run.queued', run.queuePosition) : t('skillsStudio.test.run.facts', { runtimes: (run.summary?.runtimes?.length ? run.summary.runtimes : run.request?.runtimes || []).map((r) => executionLabel(t, r, r.requestedRuntimes)).join(', '), when: relativeTime(run.createdAt, ctx.locale) })}
+      ${purpose !== 'optimise' && run.grader?.provider && run.grader?.model ? html` · <span class="sx-dim">${t(run.grader.chosen === 'review-route' ? 'skillsStudio.test.run.gradedByRoute' : 'skillsStudio.test.run.gradedBy', { grader: graderLabel(t, run.grader) })}</span>` : ''}
       · <span class="sx-test-spend${ratio >= 0.9 ? ' is-over' : ''}" title="${t('skillsStudio.test.run.spendTitle')}">${t('skillsStudio.test.run.spend', { spent: money(spent), ceiling: money(ceiling) })} <span class="sx-meter" aria-hidden="true"><i style="width:${Math.round(ratio * 100)}%"></i></span></span>
       ${run.estimate ? html` · <span class="sx-dim">${t('skillsStudio.test.run.estimated', { low: money(run.estimate.usd.low), high: money(run.estimate.usd.high) })}</span>` : ''}</p>
     ${active ? progressHTML(ctx, st, p) : reportHTML(ctx, ws, st)}
-    ${run.error ? html`<div class="sx-ai-error" role="alert"><p>${testErrorText(t, run.error)}</p></div>` : ''}
+    ${run.error ? html`<div class="sx-ai-error" role="alert"><p>${testErrorText(t, run.error)}${codexLinkHTML(ctx, runErrorCode)}</p></div>` : ''}
     ${run.stopReason ? html`<p class="sx-note sx-note--warn">${t(`skillsStudio.test.run.stopped.${run.stopReason === 'time' ? 'time' : 'budget'}`)}</p>` : ''}
   </div>`;
 }
@@ -349,21 +456,35 @@ function exportHTML(ctx, st) {
     <button type="button" class="sx-btn sx-btn--sm" data-test="export">${ICONS.download}<span>${t('skillsStudio.test.export.button')}</span></button></span>`;
 }
 
-function reportHTML(ctx, ws, st) {
+export function reportHTML(ctx, ws, st) {
   const { t, tp } = ctx;
   const run = st.run;
   if (!st.runFull) return html`<p class="sx-help">${t('skillsStudio.test.report.loading')}</p>`;
   const model = reportModel(run, { latestRevisionId: ws.skill?.pointers?.latest || null, latestSuiteDigest: st.suiteDigest || null });
   const parts = [];
+  if (model.graderFailed) {
+    parts.push(html`<p class="sx-note sx-note--warn sx-test-grader-warn" role="alert">${ICONS.warn} ${model.graderFailed.message || tp('skillsStudio.test.report.graderFailedFallback', model.graderFailed.count)}</p>`);
+  }
   if (model.stale.length) parts.push(html`<p class="sx-note sx-note--warn" role="note">${ICONS.history} ${t(`skillsStudio.test.report.stale.${model.stale.includes('revision') ? 'revision' : 'suite'}`)}</p>`);
   if (run.request?.purpose === 'optimise') parts.push(optimiseHTML(ctx, ws, st));
   for (const r of model.runtimes) {
     const head = [];
-    if (r.task) head.push(html`<div class="sx-test-stat"><span class="sx-test-stat-label">${t('skillsStudio.test.report.task')}</span>
-      <span class="sx-test-stat-value">${pct(r.task.candidate)}</span><span class="sx-dim">${t('skillsStudio.test.report.withSkill')}</span>
-      ${model.baseline !== 'off' ? html`<span class="sx-test-stat-vs">${pct(r.task.baseline)} <span class="sx-dim">${t(model.baseline === 'revision' ? 'skillsStudio.test.report.withEarlier' : 'skillsStudio.test.report.withoutSkill')}</span></span>
-        <span class="sx-test-delta sx-test-delta--${r.task.delta === null ? 'none' : r.task.delta > 0.0001 ? 'up' : r.task.delta < -0.0001 ? 'down' : 'flat'}" title="${t('skillsStudio.test.report.deltaTitle')}">${pts(r.task.delta)} ${t('skillsStudio.test.report.points')}</span>
-        <span class="sx-dim">${tp('skillsStudio.test.report.pairs', r.task.pairs)}</span>` : ''}</div>`);
+    if (r.task) {
+      const h = r.task.headline;
+      if (h?.state === 'ungraded') {
+        head.push(html`<div class="sx-test-stat"><span class="sx-test-stat-label">${t('skillsStudio.test.report.task')}</span>
+          <span class="sx-test-stat-value sx-warn-text">${t('skillsStudio.test.report.ungraded')}</span>
+          <span class="sx-warn-text">${tp('skillsStudio.test.report.ungradedCount', h.ungradedCount)}</span></div>`);
+      } else {
+        const deltaTone = h ? h.deltaTone : (r.task.delta === null ? 'none' : r.task.delta > 0.0001 ? 'up' : r.task.delta < -0.0001 ? 'down' : 'flat');
+        head.push(html`<div class="sx-test-stat"><span class="sx-test-stat-label">${t('skillsStudio.test.report.task')}</span>
+          <span class="sx-test-stat-value">${pct(r.task.candidate)}</span><span class="sx-dim">${t('skillsStudio.test.report.withSkill')}</span>
+          ${model.baseline !== 'off' ? html`<span class="sx-test-stat-vs">${pct(r.task.baseline)} <span class="sx-dim">${t(model.baseline === 'revision' ? 'skillsStudio.test.report.withEarlier' : 'skillsStudio.test.report.withoutSkill')}</span></span>
+            <span class="sx-test-delta sx-test-delta--${deltaTone}" title="${t('skillsStudio.test.report.deltaTitle')}">${pts(r.task.delta)} ${t('skillsStudio.test.report.points')}</span>
+            <span class="sx-dim">${tp('skillsStudio.test.report.pairs', r.task.pairs)}</span>` : ''}
+          ${h?.state === 'partial' ? html`<span class="sx-warn-text">${tp('skillsStudio.test.report.ungradedCount', h.ungradedCount)}</span>` : ''}</div>`);
+      }
+    }
     if (r.trigger) head.push(html`<div class="sx-test-stat"><span class="sx-test-stat-label">${t('skillsStudio.test.report.trigger')}</span>
       <span class="sx-test-stat-value">${r.trigger.passed}/${r.trigger.queries}</span><span class="sx-dim">${t('skillsStudio.test.report.queriesRight')}</span>
       <span class="sx-dim">${t('skillsStudio.test.report.polarity', { pos: `${r.trigger.positives.passed}/${r.trigger.positives.total}`, neg: `${r.trigger.nearMisses.passed}/${r.trigger.nearMisses.total}` })}</span>
@@ -381,14 +502,17 @@ function reportHTML(ctx, ws, st) {
       <ul class="sx-plain-list">${model.notes.map((n) => html`<li>${t(`skillsStudio.test.note.${n.code}`, { caseId: n.caseId, assertionId: n.assertionId || '' })}</li>`)}</ul></details>`);
   }
   const again = rerunCases(run);
-  if (again.length && !ctx.guest && run.request?.purpose !== 'optimise') parts.push(html`<p class="sx-row"><button type="button" class="sx-btn sx-btn--sm" data-test="rerun">${ICONS.update}<span>${ctx.tp('skillsStudio.test.report.rerun', again.length)}</span></button></p>`);
+  if (again.length && !ctx.guest && run.request?.purpose !== 'optimise') {
+    const rerunBlocked = !!(st.form && !hasCompleteRuntimes(st.form));
+    parts.push(html`<p class="sx-row"><button type="button" class="sx-btn sx-btn--sm" data-test="rerun"${rerunBlocked ? ' disabled' : ''}${rerunBlocked ? html` title="${t('skillsStudio.test.bar.pickModel')}"` : ''}>${ICONS.update}<span>${ctx.tp('skillsStudio.test.report.rerun', again.length)}</span></button></p>`);
+  }
   if (!model.runtimes.length && run.request?.purpose !== 'optimise') parts.push(html`<p class="sx-help">${t('skillsStudio.test.report.empty')}</p>`);
   return html`${parts}`;
 }
 
 const runKey = (rt) => `${rt.provider}${rt.model ? `/${rt.model}` : ''}`;
 
-function taskTableHTML(ctx, st, r, model) {
+export function taskTableHTML(ctx, st, r, model) {
   const { t } = ctx;
   const trials = st.run.trials || [];
   return html`<table class="sx-test-table"><caption class="sx-visually-hidden">${t('skillsStudio.test.report.taskCases')}</caption>
@@ -398,9 +522,9 @@ function taskTableHTML(ctx, st, r, model) {
       const first = trials.find((x) => x.caseId === c.caseId && x.configuration === 'candidate' && runKey(executedRuntime(x)) === r.key);
       const verdict = c.comparison ? (c.comparison.candidate > c.comparison.baseline ? 'candidate' : c.comparison.baseline > c.comparison.candidate ? 'baseline' : c.comparison.tie ? 'tie' : 'inconclusive') : null;
       return html`<tr>
-        <th scope="row"><span class="sx-test-case-id">${c.caseId}</span> <span class="sx-tag sx-tag--${c.split}">${t(`skillsStudio.test.split.${c.split}`)}</span>${verdict ? html` <span class="sx-tag" title="${t('skillsStudio.test.report.judgedTitle')}">${t(`skillsStudio.test.judged.${verdict}`)}</span>` : ''}</th>
+        <th scope="row"><span class="sx-test-case-id">${c.caseId}</span> <span class="sx-tag sx-tag--${c.split}">${t(`skillsStudio.test.split.${c.split}`)}</span>${c.badge ? html` <span class="sx-tag sx-tag--warn">${t(`skillsStudio.test.report.badge.${c.badge.kind}`)}</span>` : ''}${verdict ? html` <span class="sx-tag" title="${t('skillsStudio.test.report.judgedTitle')}">${t(`skillsStudio.test.judged.${verdict}`)}</span>` : ''}</th>
         <td>${pct(c.candidateRate)}</td>
-        ${model.baseline !== 'off' ? html`<td>${pct(c.baselineRate)}</td><td><span class="sx-test-delta sx-test-delta--${c.outcome === 'better' ? 'up' : c.outcome === 'worse' ? 'down' : c.outcome === 'same' ? 'flat' : 'none'}">${c.outcome === 'n/a' ? '—' : `${pts(c.delta)} · ${t(`skillsStudio.test.outcome.${c.outcome}`)}`}</span></td>` : ''}
+        ${model.baseline !== 'off' ? html`<td>${pct(c.baselineRate)}</td><td><span class="sx-test-delta sx-test-delta--${c.deltaTone || (c.outcome === 'better' ? 'up' : c.outcome === 'worse' ? 'down' : c.outcome === 'same' ? 'flat' : 'none')}">${c.outcome === 'n/a' ? '—' : `${pts(c.delta)} · ${t(`skillsStudio.test.outcome.${c.outcome}`)}`}</span></td>` : ''}
         <td>${first ? html`<button type="button" class="sx-btn sx-btn--sm sx-btn--ghost" data-test="open-trial" data-trial="${first.trialId}">${t('skillsStudio.test.report.open')}</button>` : ''}</td>
       </tr>`;
     })}</tbody></table>`;
@@ -444,13 +568,14 @@ function optimiseHTML(ctx, ws, st) {
 
 // ── A trial beside its request ──
 
-function trialHTML(ctx, ws, st) {
-  const { t } = ctx;
+export function trialHTML(ctx, ws, st) {
+  const { t, tp } = ctx;
   if (!st.trialId) return '';
   if (st.trialError) return html`<div class="sx-ai-error" role="alert"><p>${st.trialError}</p></div>`;
   const tr = st.trial;
   if (!tr) return html`<p class="sx-help">${t('skillsStudio.test.trial.loading')}</p>`;
   const c = tr.case || {};
+  const gradeDetail = trialGradeDetail(tr);
   const fb = st.feedbackState[tr.trialId] || { text: tr.feedback?.text || '', reviewed: !!tr.feedback?.reviewed, saved: tr.feedback?.at || null, state: 'idle' };
   st.feedbackState[tr.trialId] = fb;
   return html`<div class="sx-test-trial" id="sx-test-trial-box" tabindex="-1" aria-labelledby="sx-test-trial-title">
@@ -477,7 +602,8 @@ function trialHTML(ctx, ws, st) {
           <div id="sx-test-file-view"></div>` : ''}</div>
     </div>
     ${tr.trigger ? html`<p class="sx-help">${tr.trigger.observed === true ? t('skillsStudio.test.trial.picked', { method: t(`skillsStudio.test.method.${tr.trigger.method || 'native_skill_tool'}`) }) : tr.trigger.observed === false ? t('skillsStudio.test.trial.notPicked') : t('skillsStudio.test.report.noReading')}${(tr.trigger.others || []).length ? ` · ${t('skillsStudio.test.trial.others', { names: tr.trigger.others.join(', ') })}` : ''}</p>` : ''}
-    ${tr.grade ? html`<details class="sx-details sx-test-grade"><summary>${t('skillsStudio.test.trial.grades', { passed: tr.grade.counts.passed, total: tr.grade.graded })}${tr.grade.grader ? html` · <span class="sx-dim">${t('skillsStudio.test.trial.gradedBy', { grader: executionLabel(t, tr.grade.grader, tr.grade.grader.requestedRuntime) })}${tr.grade.grader.independent === false ? ` (${t('skillsStudio.test.estimate.graderSame')})` : ''}</span>` : ''}</summary>
+    ${gradeDetail?.graderError ? html`<p class="sx-note sx-note--warn sx-test-grader-error" role="alert">${ICONS.warn} ${t('skillsStudio.test.trial.graderError', { error: gradeDetail.graderError })}</p>` : ''}
+    ${tr.grade ? html`<details class="sx-details sx-test-grade"><summary>${t('skillsStudio.test.trial.grades', { passed: tr.grade.counts.passed, total: tr.grade.graded })}${gradeDetail?.ungraded ? html` · <span class="sx-warn-text">${tp('skillsStudio.test.report.ungradedCount', gradeDetail.ungraded)}</span>` : ''}${tr.grade.grader ? html` · <span class="sx-dim">${t((tr.grade.grader.chosen || tr.grade.grader.requestedRuntime?.chosen) === 'review-route' ? 'skillsStudio.test.trial.gradedByRoute' : 'skillsStudio.test.trial.gradedBy', { grader: executionLabel(t, tr.grade.grader, tr.grade.grader.requestedRuntime) })}${tr.grade.grader.independent === false ? ` (${t('skillsStudio.test.estimate.graderSame')})` : ''}</span>` : ''}</summary>
       <ul class="sx-test-assertions">${tr.grade.assertions.map((a) => html`<li class="sx-test-assertion sx-test-assertion--${a.status}">
         <span class="sx-test-pass sx-test-pass--${a.status === 'passed' ? 'yes' : a.status === 'failed' ? 'no' : 'maybe'}">${a.status === 'passed' ? ICONS.ok : a.status === 'failed' ? ICONS.err : ICONS.warn} ${t(`skillsStudio.test.assertion.${a.status}`)}</span>
         <span class="sx-test-assertion-text">${a.text}</span> <span class="sx-dim">· ${t(a.by === 'check' ? 'skillsStudio.test.assertion.byCheck' : 'skillsStudio.test.assertion.byModel')}${a.kind === 'preference' ? ` · ${t('skillsStudio.test.assertion.preference')}` : ''}</span>
@@ -500,7 +626,7 @@ function feedbackWord(ctx, fb) {
 
 // ── History ──
 
-function historyHTML(ctx, ws, st) {
+export function historyHTML(ctx, ws, st) {
   const { t, tp } = ctx;
   if (st.historyError) return html`<p class="sx-help sx-err-text">${t('skillsStudio.test.history.failed', { error: st.historyError })}</p>`;
   if (!st.history) return html`<p class="sx-help">${t('skillsStudio.test.history.loading')}</p>`;
@@ -514,7 +640,7 @@ function historyHTML(ctx, ws, st) {
       <button type="button" class="sx-test-history-open" data-test="open-run" data-id="${r.evalRunId}">
         <span class="sx-test-state sx-test-state--${r.state}">${stateWord(t, r.state)}</span>
         <span class="sx-test-history-what">${t(`skillsStudio.test.run.title.${r.purpose}`)} · ${r.runtimeDetails.map(r => executionLabel(t, r, r.requestedRuntimes)).join(', ')}</span>
-        <span class="sx-test-history-numbers">${r.task ? html`${pct(r.task.candidate)}${r.task.delta !== null ? html` (${pts(r.task.delta)})` : ''}` : ''}${r.task && r.trigger ? ' · ' : ''}${r.trigger ? `${r.trigger.passed}/${r.trigger.total}` : ''}</span>
+        <span class="sx-test-history-numbers">${r.task ? (r.task.headline?.state === 'ungraded' ? html`<span class="sx-warn-text">${t('skillsStudio.test.report.ungraded')}</span>` : html`${pct(r.task.candidate)}${r.task.delta !== null ? html` (${pts(r.task.delta)})` : ''}${r.task.headline?.state === 'partial' ? html` <span class="sx-warn-text">· ${tp('skillsStudio.test.report.ungradedCount', r.task.headline.ungradedCount)}</span>` : ''}`) : ''}${r.task && r.trigger ? ' · ' : ''}${r.trigger ? `${r.trigger.passed}/${r.trigger.total}` : ''}</span>
         ${r.stale.length ? html`<span class="sx-tag" title="${t('skillsStudio.test.history.staleTitle')}">${t('skillsStudio.test.history.stale')}</span>` : ''}
         <span class="sx-dim">${money(r.costUsd)}</span>
         <time class="sx-dim" datetime="${r.createdAt}" title="${fullTime(r.createdAt, ctx.locale)}">${relativeTime(r.createdAt, ctx.locale)}</time>
@@ -603,17 +729,17 @@ async function load(panel, ctx, ws, signal) {
   if (!st.options) {
     jobs.push(ctx.api.fetchSkillEvalOptions().then((res) => {
       st.options = res; st.optionsError = null;
-      if (!st.formFromOptions) { st.form = defaultForm(res, readStored(ctx)); st.formFromOptions = true; }
-      if (ok()) { redraw(panel, ctx, ws, ['setup', 'bar', 'head']); scheduleEstimate(panel, ctx, ws, signal); }
+      if (!st.formFromOptions && !st.formTouched) { st.form = defaultForm(res, readStored(ctx)); st.formFromOptions = true; }
+      if (ok()) { redraw(panel, ctx, ws, ['setup', 'bar', 'head']); scheduleEstimate(panel, ctx, ws, signal); refreshCodexTrust(panel, ctx, ws, signal); }
     }).catch((err) => { st.optionsError = testErrorText(ctx.t, err); if (ok()) redraw(panel, ctx, ws, ['bar']); }));
-  } else scheduleEstimate(panel, ctx, ws, signal);
+  } else { scheduleEstimate(panel, ctx, ws, signal); refreshCodexTrust(panel, ctx, ws, signal); }
   if (st.suiteFor !== st.revisionId) {
     jobs.push(ctx.api.fetchSkillsRevisionFile(st.revisionId, EVALS_PATH).then((res) => {
       const head = (ws.revision?.manifest?.files || []).find((f) => f.path === EVALS_PATH);
       st.suiteDigest = head?.digest || res.digest || null;
       st.suite = readSuiteText(res.content || '', { skillName: ws.row?.folderName || '' });
       st.suiteFor = st.revisionId; st.suiteError = null;
-      if (ok()) { redraw(panel, ctx, ws, ['head', 'setup', 'bar']); scheduleEstimate(panel, ctx, ws, signal); }
+      if (ok()) { redraw(panel, ctx, ws, ['head', 'setup', 'bar']); scheduleEstimate(panel, ctx, ws, signal); refreshCodexTrust(panel, ctx, ws, signal); }
     }).catch((err) => { st.suiteError = testErrorText(ctx.t, err); if (ok()) redraw(panel, ctx, ws, ['head', 'bar']); }));
   }
   jobs.push(reloadHistory(panel, ctx, ws, signal));
@@ -626,7 +752,7 @@ async function load(panel, ctx, ws, signal) {
     }).catch(() => { st.revisions = []; }));
   }
   if (!st.catalog) {
-    jobs.push(import('../../assistant/asst-brain-picker.js').then((m) => m.loadModelCatalog()).then((catalog) => { st.catalog = catalog; if (ok()) redraw(panel, ctx, ws, ['setup']); }).catch(() => { /* the providers' defaults are still offered */ }));
+    jobs.push(import('../../assistant/asst-brain-picker.js').then((m) => m.loadModelCatalog()).then((catalog) => { st.catalog = catalog; st.catalogError = false; if (ok()) redraw(panel, ctx, ws, ['setup']); }).catch(() => { st.catalogError = true; if (ok()) redraw(panel, ctx, ws, ['setup', 'hints']); }));
   }
   await Promise.allSettled(jobs);
   if (st.openId && st.run && isActiveEvalRun(st.run.state) && ok()) follow(panel, ctx, ws, signal);
@@ -653,28 +779,68 @@ async function reloadHistory(panel, ctx, ws, signal) {
   } catch (err) { st.historyError = testErrorText(ctx.t, err); if (ws.tab === 'test' && live(panel, signal)) redraw(panel, ctx, ws, ['history']); }
 }
 
+/** Check Codex version trust early when Codex is on the Review route and no runtime model has triggered an estimate yet. */
+function refreshCodexTrust(panel, ctx, ws, signal) {
+  const st = stateOf(ws);
+  if (ctx.guest || st.estimate || st.codexSeen || typeof ctx.api.fetchSkillEvalCodexTrust !== 'function') return;
+  const c = codexNow(st);
+  if (!c || !c.revisionIds.length) return;
+  const key = c.revisionIds.join(',');
+  if (st.codexTrustLoading === key) return;
+  st.codexTrustLoading = key;
+  const gen = ctx.gen();
+  ctx.api.fetchSkillEvalCodexTrust(c.revisionIds).then((res) => {
+    if (st.codexTrustLoading === key) st.codexTrustLoading = null;
+    if (!ctx.alive(gen) || !live(panel, signal)) return;
+    if (Array.isArray(res?.revisions)) {
+      st.codexSeen = { required: true, confirmed: res.revisions.every((r) => r.trusted), revisions: res.revisions };
+      redraw(panel, ctx, ws, ['codex', 'bar']);
+    }
+  }).catch(() => { if (st.codexTrustLoading === key) st.codexTrustLoading = null; });
+}
+
 /** The estimate of the form as it is, a moment after the last change (one request at a time, the last one wins). */
 function scheduleEstimate(panel, ctx, ws, signal) {
   const st = stateOf(ws);
   clearTimeout(st.estimateTimer);
   if (!st.options || !st.suite?.ok || ctx.guest) return;
+  if (!hasCompleteRuntimes(st.form)) {
+    st.estimateSeq += 1;
+    st.estimate = null; st.estimateError = null; st.estimateErrorCode = null; st.estimating = false;
+    redraw(panel, ctx, ws, ['estimate', 'bar']);
+    return;
+  }
   st.estimateTimer = setTimeout(async () => {
-    if (!live(panel, signal)) return;
+    if (!live(panel, signal) || !hasCompleteRuntimes(st.form)) return;
     const seq = ++st.estimateSeq;
     st.estimating = true;
     redraw(panel, ctx, ws, ['estimate']);
+    let routeChanged = false;
     try {
       const res = await ctx.api.estimateSkillEval(requestOf(st.form, { revisionId: st.revisionId }));
       if (seq !== st.estimateSeq || !live(panel, signal)) return;
-      st.estimate = res; st.estimateError = null;
+      if (res?.reviewGrader && JSON.stringify(res.reviewGrader) !== JSON.stringify(st.options?.reviewGrader)) {
+        st.options = { ...(st.options || {}), reviewGrader: res.reviewGrader };
+        routeChanged = true;
+      }
+      st.estimate = res; st.estimateError = null; st.estimateErrorCode = null; st.codexRefused = null;
       st.codexSeen = res.codex || null;
     } catch (err) {
       if (seq !== st.estimateSeq || !live(panel, signal)) return;
+      const code = errorCodeOf(err);
       st.estimate = null;
+      st.estimateErrorCode = code;
+      if (code === 'grader_codex_not_allowed' || code === 'codex_not_confirmed') {
+        st.codexRefused = code;
+        const codexBody = err?.body?.codex || err?.codex;
+        if (codexBody) st.codexSeen = codexBody;
+      } else {
+        st.codexRefused = null;
+      }
       st.estimateError = err.body?.problems?.[0]?.code === 'test-sealed' ? ctx.t('skillsStudio.test.errors.sealed') : testErrorText(ctx.t, err);
     }
     st.estimating = false;
-    redraw(panel, ctx, ws, ['estimate', 'bar']);
+    redraw(panel, ctx, ws, [...(routeChanged ? ['setup'] : []), 'hints', 'estimate', 'bar']);
   }, 350);
   signal.addEventListener('abort', () => clearTimeout(st.estimateTimer), { once: true });
 }
@@ -682,14 +848,22 @@ function scheduleEstimate(panel, ctx, ws, signal) {
 async function start(panel, ctx, ws, signal, purpose, caseIds = null) {
   const st = stateOf(ws);
   if (st.starting || ctx.guest) return;
-  const gen = ctx.gen();
-  st.starting = true; st.notice = null;
-  redraw(panel, ctx, ws, ['bar']);
   const form = purpose === 'optimise' ? { ...st.form, budgetUsd: Math.max(st.form.budgetUsd, 5), maxMinutes: Math.max(st.form.maxMinutes, 60) } : st.form;
+  if (!hasCompleteRuntimes(form)) {
+    st.setupOpen = true;
+    st.noticeCode = 'runtime_model_required';
+    st.notice = testErrorText(ctx.t, { code: 'runtime_model_required' });
+    ctx.toast(st.notice, 'error');
+    if (live(panel, signal)) redraw(panel, ctx, ws, ['setup', 'run', 'bar']);
+    return;
+  }
+  const gen = ctx.gen();
+  st.starting = true; st.notice = null; st.noticeCode = null;
+  redraw(panel, ctx, ws, ['bar']);
   try {
     const res = await ctx.api.startSkillEval(requestOf(form, { revisionId: st.revisionId, purpose, caseIds }), { idempotencyKey: idempotencyKey('sx-eval') });
     if (!ctx.alive(gen)) return;
-    st.openId = res.eval.evalRunId; st.run = res.eval; st.runFull = true; st.trialId = null; st.trial = null; st.comparison = null;
+    st.openId = res.eval.evalRunId; st.run = res.eval; st.runFull = true; st.trialId = null; st.trial = null; st.comparison = null; st.codexRefused = null;
     ctx.announce(ctx.t('skillsStudio.test.run.started'));
     st.starting = false;
     if (live(panel, signal)) {
@@ -701,15 +875,27 @@ async function start(panel, ctx, ws, signal, purpose, caseIds = null) {
   } catch (err) {
     st.starting = false;
     if (!ctx.alive(gen)) return;
+    const code = errorCodeOf(err);
+    st.noticeCode = code;
     st.notice = startError(ctx, err);
+    const parts = ['run', 'bar'];
+    if (code === 'grader_codex_not_allowed' || code === 'codex_not_confirmed') {
+      st.codexRefused = code;
+      const codexBody = err?.body?.codex || err?.codex;
+      if (codexBody) st.codexSeen = codexBody;
+      parts.unshift('codex');
+    } else if (code === 'runtime_model_required' || code === 'grader_choice_required') {
+      st.setupOpen = true;
+      parts.unshift('setup');
+    }
     ctx.toast(st.notice, 'error');
-    if (live(panel, signal)) redraw(panel, ctx, ws, ['run', 'bar']);
+    if (live(panel, signal)) redraw(panel, ctx, ws, parts);
   }
 }
 
-function startError(ctx, err) {
+export function startError(ctx, err) {
   const { t } = ctx;
-  const code = err?.code || err?.body?.code || '';
+  const code = errorCodeOf(err) || '';
   if (code === 'budget_below_estimate') return t('skillsStudio.test.errors.budget', { low: money(err.body?.estimate?.usd?.low), high: money(err.body?.estimate?.usd?.high) });
   if (code === 'time_below_estimate') return t('skillsStudio.test.errors.time');
   if (code === 'queue_full') return t('skillsStudio.test.errors.queueFull');
@@ -718,6 +904,7 @@ function startError(ctx, err) {
   if (code === 'runtime_unavailable') return t('skillsStudio.test.errors.runtime', { error: testErrorText(t, err) });
   if (code === 'optimise_unavailable') return t('skillsStudio.test.errors.optimise');
   if (code === 'codex_not_confirmed') return t('skillsStudio.test.errors.codex');
+  if (code === 'runtime_model_required' || code === 'grader_codex_not_allowed' || code === 'grader_choice_required') return testErrorText(t, err);
   return t('skillsStudio.test.errors.start', { error: testErrorText(t, err) });
 }
 
@@ -759,7 +946,7 @@ async function openRun(panel, ctx, ws, signal, id) {
     st.run = res.eval; st.runFull = !isActiveEvalRun(res.eval.state);
     redraw(panel, ctx, ws, ['run', 'bar', 'history']);
     if (isActiveEvalRun(res.eval.state)) follow(panel, ctx, ws, signal);
-  } catch (err) { if (ctx.alive(gen) && live(panel, signal)) { st.notice = ctx.t('skillsStudio.test.errors.open', { error: testErrorText(ctx.t, err) }); redraw(panel, ctx, ws, ['run']); } }
+  } catch (err) { if (ctx.alive(gen) && live(panel, signal)) { st.noticeCode = errorCodeOf(err); st.notice = ctx.t('skillsStudio.test.errors.open', { error: testErrorText(ctx.t, err) }); redraw(panel, ctx, ws, ['run']); } }
 }
 
 async function openTrial(panel, ctx, ws, signal, trialId) {
@@ -819,14 +1006,33 @@ function paintFeedback(panel, ctx, fb) { const el = panel.querySelector('#sx-tes
 
 // ── Redrawing parts ──
 
-function redraw(panel, ctx, ws, parts) {
+function redraw(panel, ctx, ws, parts, { forceSetup = false } = {}) {
   const st = stateOf(ws);
   if (!panel.isConnected) return;
   const set = (sel, markup) => { const el = panel.querySelector(sel); if (el) setHTML(el, markup); };
   for (const part of parts) {
     if (part === 'head') { st.fixturesOpen = !!panel.querySelector('#sx-test-fixtures')?.open; set('#sx-test-head', headHTML(ctx, ws, st)); }
-    // The setup is drawn again only while nothing in it has the focus (a dropdown being used keeps its state).
-    else if (part === 'setup') { const box = panel.querySelector('#sx-test-setup'); if (box && !box.contains(document.activeElement)) { st.moreOpen = !!box.querySelector('.sx-test-more')?.open; setHTML(box, setupHTML(ctx, ws, st)); } }
+    // The setup is drawn again only while nothing in it has the focus (a dropdown being used keeps its state), unless forced by add/remove.
+    else if (part === 'setup') { const box = panel.querySelector('#sx-test-setup'); if (box && (forceSetup || !box.contains(document.activeElement))) { st.moreOpen = !!box.querySelector('.sx-test-more')?.open; setHTML(box, setupHTML(ctx, ws, st)); } }
+    else if (part === 'hints') {
+      const rHint = runtimeHintState(ctx.t, st);
+      const rEl = panel.querySelector('#sx-test-runtime-hint');
+      if (rEl) { rEl.className = `sx-field-note${rHint.tone ? ` sx-${rHint.tone}-text` : ''}`; rEl.textContent = rHint.text; rEl.hidden = !rHint.text; }
+      const gHint = graderHintState(ctx.t, st);
+      const gEl = panel.querySelector('#sx-test-grader-hint');
+      if (gEl) { gEl.className = `sx-field-note${gHint.tone ? ` sx-${gHint.tone}-text` : ''}`; gEl.textContent = gHint.text; gEl.hidden = !gHint.text; }
+      const addBtn = panel.querySelector('#sx-test-add-runtime');
+      if (addBtn) addBtn.hidden = !canAddRuntime(st);
+      const sumEl = panel.querySelector('#sx-test-setup-line');
+      if (sumEl && st.form) sumEl.textContent = setupSummaryText(ctx.t, st);
+      const rerunBtn = panel.querySelector('[data-test="rerun"]');
+      if (rerunBtn && st.form) {
+        const blocked = !hasCompleteRuntimes(st.form);
+        rerunBtn.disabled = blocked;
+        if (blocked) rerunBtn.setAttribute('title', ctx.t('skillsStudio.test.bar.pickModel'));
+        else rerunBtn.removeAttribute('title');
+      }
+    }
     else if (part === 'estimate') { set('#sx-test-estimate', estimateHTML(ctx, st)); set('#sx-test-codex-box', codexHTML(ctx, st)); set('#sx-test-safety', safetyHTML(ctx, st)); }
     else if (part === 'codex') set('#sx-test-codex-box', codexHTML(ctx, st));
     else if (part === 'safety') set('#sx-test-safety', safetyHTML(ctx, st));
@@ -853,13 +1059,36 @@ export function testShortcut(e, ctx, ws) {
 
 function wire(panel, ctx, ws, signal) {
   const st = stateOf(ws);
-  const formChanged = () => { keepForm(ctx, st.form); st.estimate = null; scheduleEstimate(panel, ctx, ws, signal); redraw(panel, ctx, ws, ['codex', 'safety', 'bar']); };
+  const FORM_REFUSALS = new Set(['runtime_model_required', 'grader_codex_not_allowed', 'grader_choice_required', 'codex_not_confirmed']);
+  const formChanged = ({ resetCodex = false } = {}) => {
+    st.formTouched = true;
+    keepForm(ctx, st.form);
+    st.estimate = null; st.estimateError = null; st.estimateErrorCode = null; st.codexRefused = null;
+    if (resetCodex) st.codexSeen = null;
+    const parts = ['hints', 'codex', 'safety', 'bar'];
+    if (st.noticeCode && FORM_REFUSALS.has(st.noticeCode)) { st.notice = null; st.noticeCode = null; parts.push('run'); }
+    scheduleEstimate(panel, ctx, ws, signal);
+    refreshCodexTrust(panel, ctx, ws, signal);
+    redraw(panel, ctx, ws, parts);
+  };
   panel.addEventListener('change', (e) => {
     const el = e.target;
     const id = el?.id || '';
-    if (/^sx-test-runtime-\d$/.test(id)) { const i = Number(id.slice(-1)); st.form.runtimes[i] = el.value; st.form.runtimes = [...new Set(st.form.runtimes)]; formChanged(); if (st.form.runtimes.length !== i + 1 && i >= st.form.runtimes.length) redraw(panel, ctx, ws, ['setup']); return; }
-    if (id === 'sx-test-baseline') { st.form.baseline = el.value; formChanged(); redraw(panel, ctx, ws, ['setup']); return; }
-    if (id === 'sx-test-baseline-rev') { st.form.baselineRevisionId = el.value; formChanged(); return; }
+    if (/^sx-test-runtime-\d$/.test(id)) {
+      const i = Number(id.slice(-1));
+      const before = st.form.runtimes.length;
+      const next = st.form.runtimes.slice();
+      next[i] = el.value;
+      st.form.runtimes = dedupeRuntimes(next);
+      formChanged();
+      if (st.form.runtimes.length !== before) {
+        redraw(panel, ctx, ws, ['setup'], { forceSetup: true });
+        panel.querySelector(`#sx-test-runtime-${Math.min(i, st.form.runtimes.length - 1)}-trigger`)?.focus();
+      }
+      return;
+    }
+    if (id === 'sx-test-baseline') { st.form.baseline = el.value; formChanged({ resetCodex: true }); redraw(panel, ctx, ws, ['setup']); return; }
+    if (id === 'sx-test-baseline-rev') { st.form.baselineRevisionId = el.value; formChanged({ resetCodex: true }); return; }
     if (id === 'sx-test-budget') { st.form.budgetUsd = Number(el.value); formChanged(); return; }
     if (id === 'sx-test-minutes') { st.form.maxMinutes = Number(el.value); formChanged(); return; }
     if (id === 'sx-test-task-reps') { st.form.taskReps = Number(el.value); formChanged(); return; }
@@ -914,14 +1143,31 @@ function wire(panel, ctx, ws, signal) {
       }
       case 'kinds': st.form.kinds = btn.dataset.value; formChanged(); redraw(panel, ctx, ws, ['setup']); panel.querySelector(`[data-test="kinds"][data-value="${btn.dataset.value}"]`)?.focus(); return;
       case 'add-runtime': {
-        const used = new Set(st.form.runtimes.map((v) => v.split('|')[0]));
-        // Another runtime that is not an opt-in one first (Codex is picked by the owner in a row's list, never by this).
-        const rows = (st.options?.runtimes || []).filter((r) => r.available && !used.has(r.provider));
-        const next = rows.find((r) => !isOptInRuntime(r.provider, st.options)) || rows[0] || (st.options?.runtimes || []).find((r) => r.available);
-        if (next) { st.form.runtimes = [...st.form.runtimes, next.provider].slice(0, 3); st.form.runtimes = [...new Set(st.form.runtimes)]; formChanged(); redraw(panel, ctx, ws, ['setup']); }
+        if (canAddRuntime(st)) {
+          st.form.runtimes = dedupeRuntimes([...st.form.runtimes, '']);
+          formChanged();
+          redraw(panel, ctx, ws, ['setup'], { forceSetup: true });
+          panel.querySelector(`#sx-test-runtime-${st.form.runtimes.length - 1}-trigger`)?.focus();
+        }
         return;
       }
-      case 'remove-runtime': st.form.runtimes.splice(Number(btn.dataset.index), 1); formChanged(); redraw(panel, ctx, ws, ['setup']); return;
+      case 'remove-runtime': {
+        const idx = Number(btn.dataset.index);
+        const next = st.form.runtimes.slice();
+        next.splice(idx, 1);
+        st.form.runtimes = dedupeRuntimes(next);
+        formChanged();
+        redraw(panel, ctx, ws, ['setup'], { forceSetup: true });
+        panel.querySelector(`#sx-test-runtime-${Math.max(0, Math.min(idx - 1, st.form.runtimes.length - 1))}-trigger`)?.focus();
+        return;
+      }
+      case 'focus-codex': {
+        const box = panel.querySelector('#sx-test-codex');
+        const target = panel.querySelector('[data-test="codex-confirm"]:not([disabled])') || box;
+        box?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+        target?.focus?.({ preventScroll: false });
+        return;
+      }
       case 'open-run': st.trialId = null; st.trial = null; st.comparison = null; redraw(panel, ctx, ws, ['trial']); openRun(panel, ctx, ws, signal, btn.dataset.id); return;
       case 'open-trial': openTrial(panel, ctx, ws, signal, btn.dataset.trial); return;
       case 'trial-prev': case 'trial-next': { const next = trialStep(st.run, st.trialId, act === 'trial-next' ? 1 : -1); if (next) openTrial(panel, ctx, ws, signal, next); return; }
@@ -959,13 +1205,21 @@ function wire(panel, ctx, ws, signal) {
         if (!ids.length) return;
         st.codexBusy = true; redraw(panel, ctx, ws, ['codex']);
         try {
-          await ctx.api.setSkillEvalCodexTrust(ids, confirm);
+          const res = await ctx.api.setSkillEvalCodexTrust(ids, confirm);
+          if (Array.isArray(res?.revisions)) {
+            st.codexSeen = { required: true, confirmed: res.revisions.every((r) => r.trusted), revisions: res.revisions };
+          }
+          if (confirm) {
+            st.codexRefused = null;
+            if (st.noticeCode === 'grader_codex_not_allowed' || st.noticeCode === 'codex_not_confirmed') { st.notice = null; st.noticeCode = null; }
+            if (st.estimateErrorCode === 'grader_codex_not_allowed' || st.estimateErrorCode === 'codex_not_confirmed') { st.estimateError = null; st.estimateErrorCode = null; }
+          }
           ctx.announce(ctx.t(confirm ? 'skillsStudio.test.codex.announceOn' : 'skillsStudio.test.codex.announceOff'));
         } catch (err) { ctx.toast(ctx.t('skillsStudio.test.codex.failed', { error: testErrorText(ctx.t, err) }), 'error'); }
         st.codexBusy = false;
         if (!live(panel, signal)) return;
         // The estimate says again what Codex may do now.
-        st.estimate = null; scheduleEstimate(panel, ctx, ws, signal); redraw(panel, ctx, ws, ['codex', 'bar']);
+        st.estimate = null; scheduleEstimate(panel, ctx, ws, signal); redraw(panel, ctx, ws, ['codex', 'estimate', 'bar', 'run']);
         return;
       }
       case 'go-edit': ws.tab = 'edit'; ctx.render(); return;

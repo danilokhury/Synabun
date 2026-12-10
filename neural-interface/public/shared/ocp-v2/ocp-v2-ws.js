@@ -426,7 +426,8 @@ export function trackTabAsks(tabs) {
 
 function askSession(sessionId, kinds) {
   const s = [...(_storesBySession.get(sessionId) || [])][0]?.getState?.() || {};
-  return { sessionId, cwd: s.cwd || s.sessionInfo?.directory || _askTabs.get(sessionId), ...(kinds ? { kinds } : {}) };
+  const sessionDir = s.sessionInfo?.directory || s.sessionInfo?.info?.directory;
+  return { sessionId, cwd: sessionDir || _askTabs.get(sessionId) || s.cwd, ...(kinds ? { kinds } : {}) };
 }
 
 // `want`: null for every bound session (not one under another), else the sessions (and lists) to read.

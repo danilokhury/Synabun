@@ -10,7 +10,8 @@
 //
 // Test hooks (fake only; reachable through the manager too):
 //   __fake_state              → received commands, performed actions, config, held input, counters
-//   __fake_set {...}          → change scripted state (locked, secureFocus, permissions, frontmostPid, delayMs, …);
+//   __fake_set {...}          → change scripted state (locked, secureFocus, permissions, frontmostPid, delayMs,
+//                               captureFails (a message: every capture fails; null: they work), …);
 //                               axPatch:[{id, patch}] shallow-assigns `patch` onto the live axTrees node
 //                               with that test-only `id` (BAD_ARGS when no node has it)
 //   __fake_emit {event}       → emit an arbitrary event object
@@ -282,6 +283,9 @@ export function createFakeHelperCore(options = {}) {
     onConsole: opts.onConsole !== false,
     secureInput: !!opts.secureInput,
     secureDesktop: !!opts.secureDesktop,
+    // A string: every screenshot / capture_rect fails with "screen capture failed: <it>" (CAPTURE_FAILED on
+    // Windows, INTERNAL as the macOS helper answers it); null: captures work.
+    captureFails: typeof opts.captureFails === 'string' ? opts.captureFails : null,
     remote: !!opts.remote,
     secureFocus: !!opts.secureFocus,
     focusUnreadable: !!opts.focusUnreadable,
@@ -528,6 +532,7 @@ export function createFakeHelperCore(options = {}) {
     if (!state.permissions.screenRecording) {
       throw helperError(ERROR_CODES.NO_SCREEN_RECORDING, 'Screen Recording permission is required', { responsibleApp: clone(state.responsibleApp) });
     }
+    if (state.captureFails) throw helperError(win ? ERROR_CODES.CAPTURE_FAILED : ERROR_CODES.INTERNAL, `screen capture failed: ${state.captureFails}`);
   }
   function point(v, name = 'this command') {
     if (!v || !isNum(v.x) || !isNum(v.y)) throw helperError(ERROR_CODES.BAD_ARGS, `${name} needs numeric x and y (global display points)`);
@@ -622,6 +627,22 @@ export function createFakeHelperCore(options = {}) {
       targetPid = isNum(args.pid) ? args.pid : state.frontmostPid;
       win = state.windows.find((w) => w.pid === targetPid && w.onScreen !== false) || state.windows.find((w) => w.pid === targetPid) || null;
     }
+    // Windows: the helper chooses the window of a snapshot by pid itself (the foreground one when it is the
+    // app's and not a popup, else the app's largest), and says which and what else the app has open.
+    // A fixture window marks a popup with `kind: 'popup'`.
+    let chosenBy = null;
+    if (opts.platform === 'win32') {
+      if (isNum(args.windowId)) chosenBy = 'requested';
+      else {
+        const mine = state.windows.filter((w) => w.pid === targetPid && w.onScreen !== false);
+        const tops = mine.filter((w) => w.kind !== 'popup');
+        if (targetPid === state.frontmostPid && mine[0] && mine[0].kind !== 'popup') { win = mine[0]; chosenBy = 'foreground'; }
+        else if (tops.length) {
+          win = tops.reduce((a, b) => ((b.bounds?.w ?? 0) * (b.bounds?.h ?? 0) > (a.bounds?.w ?? 0) * (a.bounds?.h ?? 0) ? b : a));
+          chosenBy = 'largest';
+        }
+      }
+    }
     const app = appByPid(targetPid);
     if (!app) throw helperError(ERROR_CODES.APP_NOT_FOUND, `no process ${targetPid}`);
     const tree = state.axTrees[targetPid] || (win ? defaultTree(win) : { role: 'AXApplication', title: app.name, children: [] });
@@ -692,6 +713,15 @@ export function createFakeHelperCore(options = {}) {
         ? { id: win?.windowId ?? null, title: clipOrNull(tree.title ?? win?.title, 1000), subrole: tree.subrole ?? null, modal: tree.modal === true }
         : null;
       result.texts = texts;
+    }
+    if (chosenBy && win) {
+      // As the Windows helper answers: id and windowId are the same number, a title is always a string ("" untitled), ≤ 12 others front to back.
+      const titleOf = (w) => clip(typeof w.title === 'string' ? w.title : '', 1000);
+      result.window = { ...(result.window || {}), id: win.windowId, windowId: win.windowId, title: titleOf(win), chosen: chosenBy };
+      result.otherWindows = state.windows
+        .filter((w) => w.pid === targetPid && w.onScreen !== false && w.windowId !== win.windowId)
+        .slice(0, 12)
+        .map((w) => ({ windowId: w.windowId, title: titleOf(w), kind: w.kind === 'popup' ? 'popup' : 'window' }));
     }
     return result;
   }
@@ -1090,6 +1120,7 @@ export function createFakeHelperCore(options = {}) {
       if (typeof args[key] === 'boolean') state[key] = args[key];
     }
     if (isNum(args.frontmostPid)) state.frontmostPid = args.frontmostPid;
+    if ('captureFails' in args) state.captureFails = typeof args.captureFails === 'string' && args.captureFails ? args.captureFails : null;
     if (args.cursor && isNum(args.cursor.x) && isNum(args.cursor.y)) state.cursor = { x: args.cursor.x, y: args.cursor.y };
     if ('delayMs' in args) state.delayMs = clone(args.delayMs) ?? 0;
     if ('focus' in args) state.focus = clone(args.focus);

@@ -70,7 +70,8 @@
 //
 // Flags: --version prints {"version","protocol"}; --self-test runs the pure
 // checks (JSON, key combos, fit math, scroll, text chunking, guard matching,
-// absolute pointer coordinates, role mapping) with no screen access, exit 0/1.
+// absolute pointer coordinates, role mapping, which window an accessibility
+// snapshot reads) with no screen access, exit 0/1.
 // SYNABUN_PURE builds only that pure part (it runs under any .NET, which is how
 // the self-test is run on a machine that is not Windows).
 
@@ -83,6 +84,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 #if !SYNABUN_PURE
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -419,6 +421,20 @@ namespace SynabunDesktop
             if (Elevated) o["elevated"] = true;
             return o;
         }
+    }
+
+    /// A top-level window of a process, as the accessibility snapshot sees it when it picks one.
+    public sealed class WindowDesc
+    {
+        public long Hwnd; public string Title; public string ClassName; public uint Style; public uint ExStyle;
+        public int X, Y, W, H; public bool IsForeground; public bool Minimized;
+    }
+
+    /// The window a snapshot reads, how it was picked ("foreground" | "largest" | "requested"),
+    /// and the process's other top-level windows, front to back.
+    public sealed class WindowChoice
+    {
+        public WindowDesc Chosen; public string How; public List<WindowDesc> Others = new List<WindowDesc>();
     }
 
     public struct DisplayInfo
@@ -1014,6 +1030,104 @@ namespace SynabunDesktop
             if (targetRid < 0) return true;         // the target would not even say: treat it as above us
             return targetRid > selfRid;
         }
+
+        // ── Which window an accessibility snapshot reads ──
+
+        public const uint WS_POPUP = 0x80000000, WS_CAPTION = 0x00C00000, WS_THICKFRAME = 0x00040000, WS_EX_TOOLWINDOW = 0x00000080;
+
+        /// Window classes of transient surfaces: menus, drop-down lists, tooltips, XAML / WinUI
+        /// popups and flyouts (PopupHost, Xaml_WindowedPopupClass, Microsoft.UI.Content.PopupWindowSiteBridge).
+        public static bool IsPopupClass(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            if (cls == "#32768" || cls == "ComboLBox" || cls == "SysShadow") return true;
+            string l = cls.ToLowerInvariant();
+            return l.Contains("popup") || l.Contains("dropdown") || l.Contains("tooltip") || l.Contains("flyout");
+        }
+
+        /// A popup is not an app window: a tool window, a popup's class (or a window titled
+        /// "PopupHost"), or WS_POPUP with neither a caption nor a sizing border. A dialog has a caption,
+        /// a borderless app window that can be resized has a sizing border: both are windows.
+        public static bool IsPopupWindow(WindowDesc d)
+        {
+            if ((d.ExStyle & WS_EX_TOOLWINDOW) != 0) return true;
+            if (IsPopupClass(d.ClassName)) return true;
+            if (d.Title != null && string.Equals(d.Title.Trim(), "PopupHost", StringComparison.OrdinalIgnoreCase)) return true;
+            return (d.Style & WS_POPUP) != 0 && (d.Style & WS_CAPTION) != WS_CAPTION && (d.Style & WS_THICKFRAME) == 0;
+        }
+
+        public static string WindowKind(WindowDesc d) { return IsPopupWindow(d) ? "popup" : "window"; }
+
+        /// The surfaces a snapshot of a window reads besides the window itself: an open classic menu or
+        /// drop-down list of the same process. They close as soon as anything else is clicked, so one
+        /// that is open is the one being used. Every other window (a XAML popup or flyout, a tooltip,
+        /// a dialog) is left out and listed in otherWindows instead.
+        public static bool IsOpenMenuClass(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            return cls == "#32768" || cls == "ComboLBox" || cls.IndexOf("DropDown", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// requested ≠ 0: that window ("requested"). Otherwise the foreground window when it is one of
+        /// these and an app window ("foreground"), else the largest app window that is not minimized,
+        /// else the largest minimized one, else the largest popup ("largest"). Chosen is null when
+        /// nothing fits. Others keeps the order of `windows` (front to back).
+        public static WindowChoice ChooseWindow(List<WindowDesc> windows, long requested)
+        {
+            WindowChoice c = new WindowChoice();
+            WindowDesc pick = null;
+            if (requested != 0)
+            {
+                foreach (WindowDesc d in windows) if (d.Hwnd == requested) { pick = d; break; }
+                c.How = "requested";
+            }
+            else
+            {
+                foreach (WindowDesc d in windows) if (d.IsForeground && !IsPopupWindow(d) && d.W > 0 && d.H > 0) { pick = d; break; }
+                if (pick != null) c.How = "foreground";
+                else
+                {
+                    pick = Largest(windows, true);
+                    if (pick == null) pick = Largest(windows, false);
+                    c.How = pick == null ? null : "largest";
+                }
+            }
+            c.Chosen = pick;
+            foreach (WindowDesc d in windows) if (pick == null || d.Hwnd != pick.Hwnd) c.Others.Add(d);
+            return c;
+        }
+
+        static WindowDesc Largest(List<WindowDesc> windows, bool appWindowsOnly)
+        {
+            WindowDesc best = null;
+            double bestArea = -1;
+            foreach (WindowDesc d in windows)
+            {
+                if (d.W <= 0 || d.H <= 0) continue;
+                if (appWindowsOnly && IsPopupWindow(d)) continue;
+                double area = (double)d.W * d.H;
+                if (best == null || (best.Minimized && !d.Minimized) || (best.Minimized == d.Minimized && area > bestArea)) { best = d; bestArea = area; }
+            }
+            return best;
+        }
+
+        /// The reply's "window": the chosen window ("id" is the older name of "windowId").
+        public static JObj ChosenWindowJson(WindowDesc d, string how)
+        {
+            return Fields("id", d.Hwnd, "windowId", d.Hwnd, "title", Clip(d.Title ?? "", 1000), "chosen", how);
+        }
+
+        /// The reply's "otherWindows": at most `limit` of the process's other top-level windows.
+        public static JArr OtherWindowsJson(List<WindowDesc> others, int limit)
+        {
+            JArr list = new JArr();
+            foreach (WindowDesc d in others)
+            {
+                if (list.Count >= limit) break;
+                list.Add(Fields("windowId", d.Hwnd, "title", Clip(d.Title ?? "", 200), "kind", WindowKind(d)));
+            }
+            return list;
+        }
     }
 
     // ── Self-test (no screen access) ─────────────────────────────────────────
@@ -1045,6 +1159,13 @@ namespace SynabunDesktop
             if (ch == 's') { r.Vk = 0x53; return r; }
             if (ch == 'S') { r.Vk = 0x53; r.Shift = true; return r; }
             return null;
+        }
+
+        static WindowDesc Win(long hwnd, string title, string cls, uint style, uint exStyle, int w, int h, bool foreground)
+        {
+            WindowDesc d = new WindowDesc();
+            d.Hwnd = hwnd; d.Title = title; d.ClassName = cls; d.Style = style; d.ExStyle = exStyle; d.W = w; d.H = h; d.IsForeground = foreground;
+            return d;
         }
 
         public static int Run()
@@ -1235,6 +1356,40 @@ namespace SynabunDesktop
             Check(Pure.IntegrityName(0x2000) == "medium" && Pure.IntegrityName(0x3000) == "high" && Pure.IntegrityName(0x4000) == "system" && Pure.IntegrityName(0x1000) == "low" && Pure.IntegrityName(-1) == "unknown", "integrity: names");
             Check(Pure.IsElevatedOver(0x3000, 0x2000) && !Pure.IsElevatedOver(0x2000, 0x2000) && !Pure.IsElevatedOver(0x2000, 0x3000) && Pure.IsElevatedOver(-1, 0x2000) && !Pure.IsElevatedOver(0x3000, -1), "integrity: who is out of reach");
 
+            // Which window an accessibility snapshot by pid reads (Notepad on Windows 11 with its
+            // "Saiba mais" teaching tip open: a PopupHost in front of the main window).
+            const uint overlapped = 0x00CF0000; // WS_OVERLAPPEDWINDOW
+            WindowDesc tip = Win(0x2001, "PopupHost", "Microsoft.UI.Content.PopupWindowSiteBridge", Pure.WS_POPUP, 0, 320, 120, true);
+            WindowDesc notepad = Win(0x1001, "Sem título - Bloco de Notas", "Notepad", overlapped, 0, 1200, 800, false);
+            WindowChoice wc = Pure.ChooseWindow(new List<WindowDesc> { tip, notepad }, 0);
+            Check(wc.Chosen == notepad && wc.How == "largest", "window choice: a popup in front (even the foreground one) loses to the main window");
+            Check(wc.Others.Count == 1 && wc.Others[0] == tip && Pure.WindowKind(wc.Others[0]) == "popup", "window choice: the popup is listed as a popup");
+            JArr others = Pure.OtherWindowsJson(wc.Others, 12);
+            JObj other0 = (JObj)others[0];
+            Check(others.Count == 1 && (long)other0["windowId"] == 0x2001 && (string)other0["kind"] == "popup" && (string)other0["title"] == "PopupHost", "window choice: otherWindows names the popup by its window id");
+            Check((string)((JObj)Pure.OtherWindowsJson(new List<WindowDesc> { Win(5, null, "Bare", Pure.WS_POPUP, 0, 10, 10, false) }, 12)[0])["title"] == ""
+                && Pure.OtherWindowsJson(new List<WindowDesc> { tip, tip, tip }, 2).Count == 2, "window choice: an untitled window has an empty title, and the list is capped");
+            JObj chosenJson = Pure.ChosenWindowJson(wc.Chosen, wc.How);
+            Check((long)chosenJson["windowId"] == 0x1001 && (long)chosenJson["id"] == 0x1001 && (string)chosenJson["chosen"] == "largest" && (string)chosenJson["title"] == "Sem título - Bloco de Notas", "window choice: the reply's window");
+            WindowDesc front = Win(0x3001, "Notas - Bloco de Notas", "Notepad", overlapped, 0, 600, 400, true);
+            wc = Pure.ChooseWindow(new List<WindowDesc> { tip, front, notepad }, 0);
+            Check(wc.Chosen == front && wc.How == "foreground" && wc.Others.Count == 2 && wc.Others[0] == tip && wc.Others[1] == notepad, "window choice: the foreground main window wins over a larger one");
+            Check(Pure.WindowKind(notepad) == "window", "window choice: another main window is a window");
+            wc = Pure.ChooseWindow(new List<WindowDesc> { tip, notepad }, 0x2001);
+            Check(wc.Chosen == tip && wc.How == "requested" && wc.Others.Count == 1 && wc.Others[0] == notepad, "window choice: a requested window is read as asked, popup or not");
+            wc = Pure.ChooseWindow(new List<WindowDesc> { tip }, 0);
+            Check(wc.Chosen == tip && wc.How == "largest" && wc.Others.Count == 0, "window choice: with nothing but a popup, the popup");
+            WindowDesc minimized = Win(0x4001, "Grande", "Notepad", overlapped, 0, 1600, 1000, false); minimized.Minimized = true;
+            wc = Pure.ChooseWindow(new List<WindowDesc> { minimized, notepad }, 0);
+            Check(wc.Chosen == notepad, "window choice: a window on screen before a minimized one");
+            Check(Pure.ChooseWindow(new List<WindowDesc>(), 0).Chosen == null && Pure.ChooseWindow(new List<WindowDesc> { notepad }, 0x9999).Chosen == null, "window choice: nothing to read");
+            Check(Pure.IsPopupWindow(Win(1, "Fonte", "#32770", Pure.WS_POPUP | Pure.WS_CAPTION, 0, 400, 300, false)) == false, "popup: a dialog has a caption, it is a window");
+            Check(Pure.IsPopupWindow(Win(1, "App", "Chrome_WidgetWin_1", Pure.WS_POPUP | Pure.WS_THICKFRAME, 0, 900, 700, false)) == false, "popup: a borderless window that can be resized is a window");
+            Check(Pure.IsPopupWindow(Win(1, "Paleta", "Palette", overlapped, Pure.WS_EX_TOOLWINDOW, 200, 300, false)), "popup: a tool window");
+            Check(Pure.IsPopupWindow(Win(1, null, "Xaml_WindowedPopupClass", 0, 0, 200, 100, false)) && Pure.IsPopupWindow(Win(1, null, "tooltips_class32", 0, 0, 200, 30, false))
+                && Pure.IsPopupWindow(Win(1, "PopupHost", "Unknown", overlapped, 0, 300, 100, false)) && Pure.IsPopupWindow(Win(1, null, "Bare", Pure.WS_POPUP, 0, 300, 100, false)), "popup: popup classes, a PopupHost title, a bare WS_POPUP");
+            Check(Pure.IsOpenMenuClass("#32768") && Pure.IsOpenMenuClass("ComboLBox") && !Pure.IsOpenMenuClass("PopupHost") && !Pure.IsOpenMenuClass("#32770") && !Pure.IsOpenMenuClass(null), "snapshot roots: only an open classic menu or drop-down list joins the window");
+
             // Numbers.
             Check(Pure.ToInt(1e30) == 2000000000 && Pure.ToInt(double.NaN) == 0 && Pure.ToInt(-2.5) == -3 && Pure.ToInt(12.4) == 12, "numbers: clamped conversion");
 
@@ -1318,6 +1473,10 @@ namespace SynabunDesktop
         public const int SW_RESTORE = 9, SW_SHOW = 5;
         public const uint ES_CONTINUOUS = 0x80000000, ES_SYSTEM_REQUIRED = 0x00000001, ES_DISPLAY_REQUIRED = 0x00000002;
         public const uint WM_QUIT = 0x0012;
+        /// BitBlt raster operation SRCCOPY | CAPTUREBLT (0x40CC0020); CAPTUREBLT takes layered windows
+        /// in too. Graphics.CopyFromScreen cannot be given both: it checks its CopyPixelOperation
+        /// argument against the enum and refuses the combined value.
+        public const uint SRCCOPY = 0x00CC0020, CAPTUREBLT = 0x40000000;
 
         [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
         [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT pt);
@@ -1382,6 +1541,9 @@ namespace SynabunDesktop
         [DllImport("wtsapi32.dll", SetLastError = true)] public static extern bool WTSQuerySessionInformation(IntPtr server, int sessionId, int infoClass, out IntPtr buffer, out int bytes);
         [DllImport("wtsapi32.dll")] public static extern void WTSFreeMemory(IntPtr p);
         [DllImport("ntdll.dll")] public static extern int RtlGetVersion(ref OSVERSIONINFOEX v);
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
+        [DllImport("gdi32.dll", SetLastError = true)] public static extern bool BitBlt(IntPtr dest, int x, int y, int w, int h, IntPtr src, int srcX, int srcY, uint rop);
     }
 
     // ── Output ───────────────────────────────────────────────────────────────
@@ -1857,6 +2019,46 @@ namespace SynabunDesktop
         {
             foreach (WinInfo w in List(false)) if (w.Pid == pid) return w.Hwnd;
             return IntPtr.Zero;
+        }
+
+        /// The visible top-level windows of a process (by its real pid, or the pid that owns the
+        /// window), front to back, as Pure.ChooseWindow reads them. `include` is added when it is
+        /// not among them (a window asked for by id that is untitled or of another process).
+        public static List<WindowDesc> Describe(int pid, IntPtr include)
+        {
+            List<WindowDesc> list = new List<WindowDesc>();
+            IntPtr fg = Foreground();
+            bool seen = false;
+            Native.EnumWindowsProc cb = delegate(IntPtr hwnd, IntPtr l)
+            {
+                bool wanted = hwnd == include;
+                if (!wanted)
+                {
+                    if (!Native.IsWindowVisible(hwnd) || Cloaked(hwnd)) return true;
+                    if (PidOf(hwnd) != pid && RealPid(hwnd) != pid) return true;
+                }
+                WindowDesc d = Desc(hwnd, fg);
+                if (!wanted && (d.W <= 0 || d.H <= 0)) return true;
+                if (wanted) seen = true;
+                list.Add(d);
+                return true;
+            };
+            Native.EnumWindows(cb, IntPtr.Zero);
+            GC.KeepAlive(cb);
+            if (include != IntPtr.Zero && !seen) list.Insert(0, Desc(include, fg));
+            return list;
+        }
+
+        static WindowDesc Desc(IntPtr hwnd, IntPtr fg)
+        {
+            WindowDesc d = new WindowDesc();
+            d.Hwnd = hwnd.ToInt64(); d.Title = TitleOf(hwnd); d.ClassName = ClassOf(hwnd);
+            d.Style = (uint)Native.GetWindowLong(hwnd, Native.GWL_STYLE);
+            d.ExStyle = (uint)Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE);
+            Bounds(hwnd, out d.X, out d.Y, out d.W, out d.H);
+            d.IsForeground = hwnd == fg;
+            d.Minimized = Native.IsIconic(hwnd);
+            return d;
         }
 
         /// Bring a window to the front. Windows only lets the process that received the last
@@ -2651,7 +2853,7 @@ namespace SynabunDesktop
                 using (Bitmap src = new Bitmap(w, h, PixelFormat.Format32bppRgb))
                 {
                     using (Graphics g = Graphics.FromImage(src))
-                        g.CopyFromScreen(x, y, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy | CopyPixelOperation.CaptureBlt);
+                        CopyScreen(g, x, y, w, h);
                     Bitmap final = src;
                     try
                     {
@@ -2686,7 +2888,28 @@ namespace SynabunDesktop
                 SessionInfo s = Session.Read();
                 Guards.RequireUnlocked(s);
                 Guards.RequireDesktop(s);
-                throw new HelperError("INTERNAL", "screen capture failed: " + e.Message);
+                throw new HelperError("CAPTURE_FAILED", "screen capture failed: " + e.Message);
+            }
+        }
+
+        /// The w × h pixels at (x, y) of the virtual screen into g, at its origin. The screen DC
+        /// covers the virtual screen in virtual coordinates, so a display left of or above the
+        /// primary one (a negative origin) is read the same way.
+        static void CopyScreen(Graphics g, int x, int y, int w, int h)
+        {
+            IntPtr screenDc = IntPtr.Zero, hdc = IntPtr.Zero;
+            try
+            {
+                screenDc = Native.GetDC(IntPtr.Zero);
+                if (screenDc == IntPtr.Zero) throw new Win32Exception("no device context for the screen");
+                hdc = g.GetHdc();
+                if (!Native.BitBlt(hdc, 0, 0, w, h, screenDc, x, y, Native.SRCCOPY | Native.CAPTUREBLT))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            finally
+            {
+                if (hdc != IntPtr.Zero) g.ReleaseHdc(hdc);
+                if (screenDc != IntPtr.Zero) Native.ReleaseDC(IntPtr.Zero, screenDc);
             }
         }
 
@@ -3342,7 +3565,8 @@ namespace SynabunDesktop
                 AutomationElement.IsSelectionItemPatternAvailableProperty, AutomationElement.IsScrollItemPatternAvailableProperty,
                 AutomationElement.IsWindowPatternAvailableProperty, AutomationElement.IsRangeValuePatternAvailableProperty,
                 ValuePattern.ValueProperty, ValuePattern.IsReadOnlyProperty, TogglePattern.ToggleStateProperty,
-                ExpandCollapsePattern.ExpandCollapseStateProperty, RangeValuePattern.ValueProperty, WindowPattern.IsModalProperty })
+                ExpandCollapsePattern.ExpandCollapseStateProperty, RangeValuePattern.ValueProperty, WindowPattern.IsModalProperty,
+                AutomationElement.NativeWindowHandleProperty })
                 cr.Add(p);
             request = cr;
             return cr;
@@ -3356,13 +3580,30 @@ namespace SynabunDesktop
         static bool Flag(AutomationElement el, AutomationProperty p) { object v = Cached(el, p); return v is bool && (bool)v; }
         static string Text(AutomationElement el, AutomationProperty p) { return Cached(el, p) as string; }
 
+        /// True when the element has a window handle whose top-level window is not `top`: a popup,
+        /// flyout or owned dialog that UI Automation shows inside the tree of the window that owns it.
+        /// A packaged app's CoreWindow belongs to its frame even while it is not parented to it.
+        static bool OtherTopLevel(AutomationElement el, IntPtr top)
+        {
+            object hv = Cached(el, AutomationElement.NativeWindowHandleProperty);
+            if (!(hv is int) || (int)hv == 0) return false;
+            IntPtr h = new IntPtr((int)hv);
+            IntPtr root = Native.GetAncestor(h, Native.GA_ROOT);
+            if (root == IntPtr.Zero || root == top) return false;
+            return Wins.ClassOf(root) != "Windows.UI.Core.CoreWindow";
+        }
+
         sealed class Visit
         {
             public AutomationElement El; public int Depth; public string Parent; public string Group; public bool Modal, Web, InTitleBar;
+            /// The top-level window this part of the tree belongs to.
+            public IntPtr Top;
         }
 
-        /// The windows a snapshot of `main` covers: an open menu, a drop-down list or a dialog of
-        /// the same app is a top-level window of its own on Windows, in front of the one that owns it.
+        /// The windows a snapshot of `main` covers: `main`, and an open classic menu or drop-down
+        /// list of the same app (a top-level window of its own on Windows, in front of the one that
+        /// owns it). Nothing else: a XAML popup or flyout, a tooltip or a dialog is another window,
+        /// listed in otherWindows and read by its own windowId.
         static List<IntPtr> Roots(IntPtr main, int pid)
         {
             List<IntPtr> popups = new List<IntPtr>();
@@ -3370,10 +3611,7 @@ namespace SynabunDesktop
             {
                 if (hwnd == main || !Native.IsWindowVisible(hwnd) || Wins.Cloaked(hwnd)) return true;
                 if (Wins.PidOf(hwnd) != Wins.PidOf(main) && Wins.RealPid(hwnd) != pid) return true;
-                string cls = Wins.ClassOf(hwnd);
-                bool popup = cls == "#32768" || cls == "ComboLBox" || cls.IndexOf("DropDown", StringComparison.OrdinalIgnoreCase) >= 0
-                    || cls.IndexOf("Popup", StringComparison.OrdinalIgnoreCase) >= 0 || Native.GetWindow(hwnd, Native.GW_OWNER) == main;
-                if (popup && popups.Count < 6) popups.Add(hwnd);
+                if (Pure.IsOpenMenuClass(Wins.ClassOf(hwnd)) && popups.Count < 6) popups.Add(hwnd);
                 return true;
             };
             Native.EnumWindows(cb, IntPtr.Zero);
@@ -3396,24 +3634,31 @@ namespace SynabunDesktop
             int maxTexts = Pure.ClampInt(a.Int("maxTexts") ?? 80, 0, 500);
             long g = Input.Generation;
 
-            // Target: an explicit window, else the given app's front window, else the foreground window.
+            // Target: an explicit window ("requested"); else, for a pid, that process's foreground
+            // window, or its largest app window that is not a popup (Pure.ChooseWindow); else the
+            // foreground window. The process's other top-level windows are listed, never read.
             IntPtr main;
+            WindowChoice choice;
             double? wid = a.Num("windowId");
             int? pidArg = a.Int("pid");
             if (wid != null)
             {
                 main = new IntPtr((long)wid.Value);
                 if (!Native.IsWindow(main)) throw new HelperError("APP_NOT_FOUND", "window " + ((long)wid.Value).ToString(CultureInfo.InvariantCulture) + " not found", Pure.Fields("windowId", (long)wid.Value));
+                choice = Pure.ChooseWindow(Wins.Describe(Wins.RealPid(main), main), main.ToInt64());
             }
             else if (pidArg != null)
             {
-                main = Wins.MainWindowOf(pidArg.Value);
-                if (main == IntPtr.Zero) throw new HelperError("APP_NOT_FOUND", "no window of process " + pidArg.Value.ToString(CultureInfo.InvariantCulture));
+                choice = Pure.ChooseWindow(Wins.Describe(pidArg.Value, IntPtr.Zero), 0);
+                if (choice.Chosen == null) throw new HelperError("APP_NOT_FOUND", "no window of process " + pidArg.Value.ToString(CultureInfo.InvariantCulture));
+                main = new IntPtr(choice.Chosen.Hwnd);
             }
             else
             {
                 main = Wins.Foreground();
                 if (main == IntPtr.Zero) throw new HelperError("APP_NOT_FOUND", "no foreground window");
+                choice = Pure.ChooseWindow(Wins.Describe(Wins.RealPid(main), main), main.ToInt64());
+                choice.How = "foreground";
             }
             AppIdentity app = Apps.Identify(Wins.RealPid(main));
             if (app.Elevated)
@@ -3439,7 +3684,7 @@ namespace SynabunDesktop
                 try
                 {
                     AutomationElement root = AutomationElement.FromHandle(roots[r]).GetUpdatedCache(cr);
-                    Visit v = new Visit(); v.El = root; v.Depth = 0; v.Modal = roots[r] != main;
+                    Visit v = new Visit(); v.El = root; v.Depth = 0; v.Modal = roots[r] != main; v.Top = roots[r];
                     stack.Push(v);
                 }
                 catch (Exception) { if (roots[r] == main) throw new HelperError("AX_ERROR", "the window is not exposed to UI Automation", Pure.Fields("windowId", main.ToInt64())); }
@@ -3453,6 +3698,9 @@ namespace SynabunDesktop
                 visited++;
                 try
                 {
+                    // UI Automation lists a window's owned popups and dialogs among its children: an
+                    // element that is the window of another top-level window is left out, with its subtree.
+                    if (item.Depth > 0 && OtherTopLevel(item.El, item.Top)) continue;
                     ControlType type = Cached(item.El, AutomationElement.ControlTypeProperty) as ControlType;
                     string typeName = type == null ? null : type.ProgrammaticName;
                     string role = Pure.RoleOf(typeName);
@@ -3559,7 +3807,7 @@ namespace SynabunDesktop
                         while (child != null && kids.Count < 500)
                         {
                             Visit v = new Visit();
-                            v.El = child; v.Depth = item.Depth + 1; v.Parent = myRef; v.Group = group; v.Modal = modal; v.Web = web; v.InTitleBar = inTitleBar;
+                            v.El = child; v.Depth = item.Depth + 1; v.Parent = myRef; v.Group = group; v.Modal = modal; v.Web = web; v.InTitleBar = inTitleBar; v.Top = item.Top;
                             kids.Add(v);
                             if (Clock.Ms() > deadline) { truncated = true; break; }
                             child = walker.GetNextSibling(child, cr);
@@ -3580,12 +3828,16 @@ namespace SynabunDesktop
 
             JObj appJson = Pure.Fields("pid", app.Pid, "bundleId", app.Exe, "name", app.Name);
             JObj result = Pure.Fields("snapshotId", snap.Id, "nodes", nodes, "truncated", truncated);
+            // window: { id (older name), windowId, title, chosen }; enrich adds subrole and modal.
+            JObj windowJson = Pure.ChosenWindowJson(choice.Chosen, choice.How);
+            result["window"] = windowJson;
+            result["otherWindows"] = Pure.OtherWindowsJson(choice.Others, 12);
             if (enrich)
             {
                 appJson["lang"] = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.ToLowerInvariant();
                 string wcls = Wins.ClassOf(main);
-                result["window"] = Pure.Fields("id", main.ToInt64(), "title", Pure.Clip(Wins.TitleOf(main), 1000), "subrole", wcls == "#32770" ? "AXDialog" : null,
-                    "modal", wcls == "#32770" || Native.GetWindow(main, Native.GW_OWNER) != IntPtr.Zero);
+                windowJson["subrole"] = wcls == "#32770" ? "AXDialog" : null;
+                windowJson["modal"] = wcls == "#32770" || Native.GetWindow(main, Native.GW_OWNER) != IntPtr.Zero;
                 result["texts"] = texts;
             }
             result["app"] = appJson;

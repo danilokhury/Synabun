@@ -79,11 +79,11 @@ const clampInt = (v, lo, hi, dflt) => { const n = Number(v); return Number.isInt
 const REV_RE = /^rev_[0-9a-f]{20}$/;
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
-/** A runtime of a request as given: { provider, model?, effort? } (model and effort plain text, bounded). */
+/** A runtime of a request as given: { provider, model, effort? } (model and effort plain text, bounded; "auto" counts as missing). */
 function readRuntime(r) {
   if (!isObject(r) || !EVAL_PROVIDERS.includes(r.provider)) return null;
   const model = typeof r.model === 'string' && r.model.trim() && r.model.trim().toLowerCase() !== 'auto' ? r.model.trim().slice(0, EVAL_LIMITS.modelChars) : null;
-  const effort = typeof r.effort === 'string' && /^[a-z]{1,20}$/.test(r.effort) ? r.effort : null;
+  const effort = typeof r.effort === 'string' && /^[a-z0-9][a-z0-9_-]{0,39}$/i.test(r.effort.trim()) ? r.effort.trim() : null;
   return { provider: r.provider, model, effort };
 }
 /** The key one runtime of a run is known by in its trials and its report. */
@@ -139,13 +139,14 @@ export function normalizeEvalRequest(body, { cases = [] } = {}) {
     }
   }
 
-  // Where: one to three runtimes (a provider, its model), each once.
+  // Where: one to three runtimes (a provider and an explicit model), each once.
   const raw = Array.isArray(b.runtimes) ? b.runtimes : [];
   const runtimes = [];
   for (const r of raw) {
     const rt = readRuntime(r);
     if (!rt) { bad('runtimes', 'runtime-invalid'); continue; }
     if (runtimes.some((x) => runtimeKey(x) === runtimeKey(rt))) continue;
+    if (!rt.model) problems.push({ field: 'runtimes', code: 'runtime-model-required', provider: rt.provider });
     runtimes.push(rt);
   }
   if (!runtimes.length) bad('runtimes', 'runtime-required');
@@ -165,6 +166,7 @@ export function normalizeEvalRequest(body, { cases = [] } = {}) {
 
   const grader = b.grader === null || b.grader === undefined ? null : readRuntime(b.grader);
   if (b.grader !== null && b.grader !== undefined && !grader) bad('grader', 'grader-invalid');
+  else if (grader && !grader.model) problems.push({ field: 'grader', code: 'grader-model-required', provider: grader.provider });
 
   const dflt = purpose === 'optimise' ? EVAL_DEFAULTS.optimise : purpose === 'final' ? EVAL_DEFAULTS.final : EVAL_DEFAULTS;
   const budget = Number(b.budgetUsd);
@@ -239,7 +241,7 @@ export function runUsdEstimate(role, price) {
  * is the estimate halved and doubled: caching makes a run cheaper, a long answer dearer.
  * → { usd: { low, high, mid }, unpriced: string[], free: boolean, minutes: { low, high }, runs, basis: 'estimate' }
  */
-export function estimatePlan(plan, request, { priceOf = () => null, graderPrice = null, proposals = 0 } = {}) {
+export function estimatePlan(plan, request, { priceOf = () => null, grader = null, graderPrice = null, proposals = 0 } = {}) {
   let mid = 0;
   const unpriced = new Set();
   let allFree = true;
@@ -250,13 +252,14 @@ export function estimatePlan(plan, request, { priceOf = () => null, graderPrice 
     if (!p.free) allFree = false;
     mid += perRun(trial.kind, p);
   }
-  const g = graderPrice || (request.grader ? price(request.grader) : null);
+  const graderRuntime = grader || request.grader || null;
+  const g = graderPrice || (graderRuntime ? price(graderRuntime) : null);
   const graded = plan.graders + plan.judges;
   if (graded) {
-    if (!g) { unpriced.add(request.grader ? runtimeKey(request.grader) : 'grader'); allFree = false; }
+    if (!g) { unpriced.add(graderRuntime ? runtimeKey(graderRuntime) : 'grader'); allFree = false; }
     else { if (!g.free) allFree = false; mid += plan.graders * perRun('grader', g) + plan.judges * perRun('judge', g); }
   }
-  if (proposals) {
+  if (proposals && request.runtimes[0]) {
     const p = price(request.runtimes[0]);
     if (p) { if (!p.free) allFree = false; mid += proposals * perRun('proposer', p); } else unpriced.add(runtimeKey(request.runtimes[0]));
   }
@@ -287,12 +290,13 @@ export function ceilingProblem(estimate, request) {
  * runtimes, repetitions, baseline, grader, and the confinement and grading versions. The server hashes this; the
  * report says when two runs of a skill share it (a rerun of the same experiment) and when a run went stale.
  */
-export function experimentIdentity({ request, contentDigest, suiteDigest, baselineDigest = null, confinementVersion, gradingVersion, runtimeVersions = {} }) {
+export function experimentIdentity({ request, grader = null, contentDigest, suiteDigest, baselineDigest = null, confinementVersion, gradingVersion, runtimeVersions = {} }) {
+  const effectiveGrader = grader || request.grader || null;
   return {
     revision: contentDigest || null, suite: suiteDigest || null, baseline: request.baseline === 'revision' ? baselineDigest : request.baseline,
     purpose: request.purpose, kinds: [...request.kinds].sort(), splits: [...request.splits].sort(), caseIds: request.caseIds ? [...request.caseIds].sort() : null,
     runtimes: request.runtimes.map((r) => ({ ...r, version: runtimeVersions[r.provider] || null })).sort((a, b) => runtimeKey(a).localeCompare(runtimeKey(b))),
-    repetitions: { ...request.repetitions }, grader: request.grader ? runtimeKey(request.grader) : 'auto', judge: request.judge,
+    repetitions: { ...request.repetitions }, grader: effectiveGrader ? `${runtimeKey(effectiveGrader)}${effectiveGrader.effort ? `@${effectiveGrader.effort}` : ''}` : null, judge: request.judge,
     confinement: confinementVersion || null, grading: gradingVersion || null,
   };
 }

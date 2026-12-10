@@ -1,0 +1,66 @@
+.asst-control[data-kind="video_gate"] .asst-control-body {
+  color: var(--asst-text);
+  overflow-wrap: anywhere;
+}
+.asst-control[data-kind="video_gate"] :is(img, video) {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--asst-r-field);
+}
+.asst-control[data-kind="video_gate"] fieldset {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--asst-line);
+  border-radius: var(--asst-r-field);
+}
+.asst-control[data-kind="video_gate"] legend { color: var(--asst-text); font-weight: 600; }
+.asst-control[data-kind="video_gate"] label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline-end: 8px;
+  color: var(--asst-text-2);
+}
+.asst-control[data-kind="video_gate"] .asst-video-note {
+  display: grid;
+  margin: 8px 0;
+}
+.asst-control[data-kind="video_gate"] details label {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+}
+.asst-control[data-kind="video_gate"] input[type="number"] { width: 7ch; min-width: 0; }
+.asst-control[data-kind="video_gate"] .asst-control-actions button {
+  max-width: 100%;
+  min-height: var(--cap-h);
+  height: auto;
+  white-space: normal;
+  line-height: 1.4;
+}
+.asst-video-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 110px), 1fr)); gap: 8px; }
+.asst-video-option {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px;
+  color: var(--asst-text);
+  background: var(--asst-field);
+  border: 1px solid var(--asst-line-2);
+  border-radius: var(--asst-r-ctl);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.asst-video-option[aria-pressed="true"] {
+  background: var(--asst-pill-on-fill);
+  box-shadow: inset 0 0 0 2px var(--asst-pill-on-ring);
+}
+.asst-video-option[aria-pressed="true"] > span::before { content: '✓ ' / ''; }
+.asst-control[data-kind="video_gate"] :focus-visible { outline: 2px solid var(--asst-focus); outline-offset: 2px; }
+.asst-control[data-kind="video_gate"] .asst-control-status { overflow-wrap: anywhere; }
+.asst-control[data-kind="video_gate"] [hidden] { display: none; }

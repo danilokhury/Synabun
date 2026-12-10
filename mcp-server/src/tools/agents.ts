@@ -28,7 +28,7 @@ export const AGENT_TOOL_NAMES = [
 
 // Worker providers. Every one can also be the Assistant's brain; Antigravity (Google's agy CLI) runs both over ACP.
 const PROVIDERS = ['claude-code', 'codex', 'opencode', 'antigravity'] as const;
-export const TASK_CLASSES = ['chat', 'quick', 'code', 'complex', 'review', 'research', 'browser', 'computer', 'automation', 'design', 'image_gen', 'video_gen'] as const;
+export const TASK_CLASSES = ['chat', 'quick', 'code', 'complex', 'review', 'research', 'browser', 'shopping', 'computer', 'automation', 'design', 'image_gen', 'video_gen'] as const;
 // 50, not 60: an MCP client whose request timeout is the SDK default (60 s — the
 // OpenCode brain) failed a default wait with -32001 before the wait itself returned.
 const DEFAULT_WAIT_SECONDS = 50;
@@ -63,7 +63,7 @@ export const agentRouteSchema = {
   agent_ref: z.string().min(1).max(140).optional().describe('Worker agent for the route. A proposal can override it. Omit to inherit the task class agent, or pass "none" for a plain worker.'),
   assistant_session_id: runIdField('Your ASSISTANT_SESSION_ID.'),
   task_class: z.enum(TASK_CLASSES).describe(
-    'What kind of request this is: chat (conversation; never needs routing), quick (small edit/command/lookup), code (one-repo feature or fix), complex (architecture, cross-file refactor, hard debugging), review, research, browser (web task), computer (operate desktop apps; needs vision), automation (loops/schedules), design (UI/UX research, design systems, mockups, prototypes, redesigns: always one worker whose model can see, with SynaBun\'s design rules; building UI from an agreed design is code), image_gen (create images: always a worker whose model generates them, "image-out" on the sheet), video_gen (create videos: always a worker whose model generates them, "video-out"). Seeing or reading an image is not image_gen.'
+    'What kind of request this is: chat (conversation; never needs routing), quick (small edit/command/lookup), code (one-repo feature or fix), complex (architecture, cross-file refactor, hard debugging), review, research, browser (web task), shopping (compare deals and assess retailers in the browser), computer (operate desktop apps; needs vision), automation (loops/schedules), design (UI/UX research, design systems, mockups, prototypes, redesigns: always one worker whose model can see, with SynaBun\'s design rules; building UI from an agreed design is code), image_gen (create images: always a worker whose model generates them, "image-out" on the sheet), video_gen (create videos: always a worker whose model generates them, "video-out"). Seeing or reading an image is not image_gen.'
   ),
   summary: z.string().min(1).max(400).describe('One line describing the task, shown to the user on the route card.'),
   task_key: z.string().min(1).max(100).optional().describe('Only for a genuinely separate subtask of this user request. Omit for the current task. Keep the same key on retries; rewording or changing proposals never needs a new card.'),
@@ -342,9 +342,13 @@ export const agentUsageDescription =
 // ════ agents-p4 BEGIN: agent_team ════
 // One task given to several workers (neural-interface/lib/teams/scheduler.js). The same role gate as every agent_*
 // tool; the Neural Interface enforces the session's Agent density, the plan's rules and the landing rule.
-export const AGENT_TEAM_ACTIONS = ['plan', 'start', 'status', 'assign', 'set_test_command', 'integrate', 'land', 'cleanup', 'discard', 'list'] as const;
+export const AGENT_TEAM_ACTIONS = ['plan', 'start', 'status', 'assign', 'reopen', 'set_test_command', 'integrate', 'land', 'cleanup', 'discard', 'list'] as const;
 /** The most slices any Agent density allows (Swarm). */
 export const AGENT_TEAM_MAX_SLICES = 6;
+/** A group join (integrate with slice_ids) names at least two slices: one slice is slice_id. */
+export const AGENT_TEAM_GROUP_MIN = 2;
+/** What the server answers when it refuses a group join before it touches the integration branch. */
+export const AGENT_TEAM_GROUP_REFUSALS = ['SLICE_IDS_UNKNOWN', 'SLICE_ALREADY_JOINED', 'SLICE_NOTHING_TO_JOIN'] as const;
 
 const teamSliceSchema = z.object({
   id: z.string().min(1).max(40).describe('Short lower-case name of the slice, e.g. "api" ("integration" is reserved).'),
@@ -358,10 +362,10 @@ const teamSliceSchema = z.object({
 
 export const agentTeamSchema = {
   action: z.enum(AGENT_TEAM_ACTIONS).describe(
-    'plan: check a plan (density, overlapping files, dependency cycles) and return it normalized; creates nothing. start: create the worktrees and dispatch the workers. status: slices, runs, claims, the integration branch, the landing as it stands (landing.preview), the last events. assign: give unowned paths to a slice. set_test_command: correct the test command before the first join attempt. integrate: try again after a needs_attention. land: the integration branch into the user\'s branch. cleanup: after successful land and the user\'s yes, delete finished team worktrees/branches. discard: give the team up. list: this session\'s teams.'
+    'plan: check a plan (density, overlapping files, dependency cycles) and return it normalized; creates nothing. start: create the worktrees and dispatch the workers. status: slices, runs, claims, the integration branch, the landing as it stands (landing.preview), the last events. assign: give unowned paths to a slice. reopen: give a joined slice a new worker for a change another slice asked for, before landing. set_test_command: correct the test command before the first join attempt. integrate: try again after a needs_attention; slice_ids: join these slices together and test once, all or nothing, for slices whose changes depend on each other. land: the integration branch into the user\'s branch. cleanup: after successful land and the user\'s yes, delete finished team worktrees/branches. discard: give the team up. list: this session\'s teams.'
   ),
   assistant_session_id: optionalId('Your ASSISTANT_SESSION_ID (plan, start, list).'),
-  team_id: z.string().min(1).max(40).optional().describe('Required for status, assign, set_test_command, integrate, land, cleanup and discard. For start, use the team_id from plan or let the server generate one.'),
+  team_id: z.string().min(1).max(40).optional().describe('Required for status, assign, reopen, set_test_command, integrate, land, cleanup and discard. For start, use the team_id from plan or let the server generate one.'),
   title: z.string().min(1).max(80).optional().describe('plan / start: the team\'s task in a few words.'),
   project_path: z.string().min(1).max(1024).optional().describe('plan / start: absolute path of the project (a git repository with at least one commit; pick from agent_catalog projects).'),
   base_commit: z.string().min(40).max(64).optional().describe('start: the full commit id the plan action pinned (omitted: the project\'s current commit).'),
@@ -381,7 +385,10 @@ export const agentTeamSchema = {
   context: z.string().max(8000).optional().describe('start: background every worker of the team gets (decisions already taken, conventions).'),
   tags: z.array(z.string().min(1).max(40)).max(6).optional().describe('start: tags for the runs.'),
   brief_id: optionalId('start: the brief_id of a clarification, so every worker gets the user\'s own words and answers.'),
-  slice_id: z.string().min(1).max(40).optional().describe('assign: the slice receiving the paths. integrate: retry only this slice (omitted: every slice that is not joined).'),
+  slice_id: z.string().min(1).max(40).optional().describe('assign: the slice receiving the paths. reopen: the joined slice that gets a new worker. integrate: retry only this slice (omitted: every slice that is not joined); never together with slice_ids.'),
+  slice_ids: z.array(z.string().min(1).max(40)).min(AGENT_TEAM_GROUP_MIN).max(AGENT_TEAM_MAX_SLICES).optional().describe(`integrate only: join these slices together and test once, all or nothing, for slices whose changes depend on each other. ${AGENT_TEAM_GROUP_MIN}-${AGENT_TEAM_MAX_SLICES} different slice ids, instead of slice_id (both together are refused).`),
+  task: z.string().min(1).max(8000).optional().describe('reopen: self-contained instructions for the new worker: the change asked for, in the slice\'s own files.'),
+  from_message: z.string().min(1).max(300).optional().describe('reopen: the id of the request_change team message this answers (its messageId in the mailbox, or a messages[] id in status); its text is quoted into the worker\'s brief.'),
   paths: z.array(z.string().min(1).max(300)).min(1).max(64).optional().describe('assign: unowned project-relative paths or patterns to add to this slice, using the plan’s ownership rules.'),
   target_branch: z.string().min(1).max(200).optional().describe('land: the branch that receives the work (default: the team\'s recorded base branch, the branch the project was on when the team was created; never the branch that happens to be checked out). status shows it as landing.preview.targetBranch.'),
   expected_target_head: z.string().min(40).max(64).optional().describe('land: the full commit id status gave as landing.preview.targetHead. If the target branch is elsewhere when the landing runs, nothing moves and the answer is LANDING_PREVIEW_STALE with the fresh preview.'),
@@ -394,8 +401,9 @@ export const agentTeamSchema = {
 export const agentTeamDescription =
   'Code/complex/research/review: plan the task first, then target the session density (Pair 2, Team 4, Swarm 6). Fewer slices require fewer_reason matching the approved route. agent_route planned_split must match the project, count and titles. One approved route covers all slices, including replacements; never route a slice. Research/review use task_class and empty owned_paths: every worker gets its own worktree from one pinned commit, removed when it ends. Changes or commits are kept and reported. No integration branch, test_command or landing; wait and synthesize their results. Give ONE task to several workers at once, each in its own git worktree and branch (never the user\'s checkout or branch). Code/complex tasks need file-disjoint parts; research/review need distinct read-only scopes, within the user\'s Agent density (Solo 1: no team; Pair 2; Team 4; Swarm 6): SynaBun refuses a team at Solo (TEAM_DENSITY_SOLO) and a plan with more slices than the level allows (TEAM_TOO_MANY_SLICES), with overlapping files or a dependency cycle. ' +
   'Flow: agent_route the task once → action "plan" (returns the normalized plan with its team_id and base_commit, the density check and any errors; creates nothing) → action "start" with that plan and the approved route_id (returns workflow_id) → agent_wait on the workflow_id → a team_ready mailbox event → action "status" → action "land", or ask the user. ' +
-  'For a request_change on an unowned path, use "assign" with team_id, slice_id and paths. The worker receives the new scope. Use "set_test_command" to correct the verification command before the first join attempt. ' +
+  'For a request_change on an unowned path, use "assign" with team_id, slice_id and paths. The worker receives the new scope. For one on a path of a slice already joined, use "reopen" with team_id, slice_id and task (and from_message) before landing: a new worker changes it, re-joined under test_command. Use "set_test_command" to correct the verification command before the first join attempt. ' +
   'SynaBun commits each finished slice\'s own files, joins them on synabun/<team>/integration in dependency order and runs test_command on that exact commit; a conflict or failed tests go back to the slice\'s worker with the report (twice), then a needs_attention event reaches you: read "status", help with agent_send, then "integrate", or "discard". ' +
+  'When two or more slices must land together (each fails the tests without the other\'s change), integrate them with slice_ids instead of one at a time: "integrate" with team_id and slice_ids (2-6 slice ids, never with slice_id) joins them in dependency order and runs test_command ONCE on the resulting commit. All or nothing: on a pass every listed slice is joined and the integration branch moves to the tested commit; on a conflict or failed tests the branch goes back to its last good head, none of them is joined, and one attempt is counted for the group (not one per slice). A listed slice whose worker already ended is joined from its branch\'s committed head: no new worker is started for committed work. The answer is the team\'s status with group first: { sliceIds (in join order), joined, code, message, attempt, commit, before, heads, tests, conflict }. Read group.joined for the outcome, never ok: joined false comes with code TESTS_FAILED or CONFLICT, the tests or the conflicting files, and the team in needs_attention with a report that names the group. A group that failed is not joined one by one afterwards: fix it with agent_send and integrate with slice_ids again, or integrate with slice_id (or no id) to hand the slices back to workers. Nothing is tried and nothing is counted when the group is refused ({ ok: false, code, message }): SLICE_IDS_UNKNOWN (an id is no slice of this team: read "status" for the ids), SLICE_ALREADY_JOINED (a listed slice is joined already: leave it out, or "reopen" it first), SLICE_NOTHING_TO_JOIN (a listed slice has no commit beyond the base and no worker: leave it out, or give it work), SLICE_WORKER_BUSY (a listed slice\'s worker is in a turn: agent_wait, then again), DEPENDENCIES_NOT_INTEGRATED (a listed slice depends on an unjoined slice that is not listed: list it too). An answer with groupApplied false means the server does not know slice_ids yet (SynaBun was not restarted after its update) and joined one slice at a time: read "status". ' +
   'Landing rule: land yourself only when you judge the work ready, the integration tests passed, the user\'s branch has not moved and no file with local changes is touched; land returns SynaBun\'s refusal report unchanged (TESTS_NOT_PASSED, NOT_FAST_FORWARD, OWNER_BRANCH_MOVED, DIRTY_FILES_AFFECTED, TEAM_NOT_READY, NOTHING_TO_LAND…). On a refusal do not retry or work around it: ask the user. ' +
   'What a landing would do is status → landing.preview: { targetBranch, targetHead, integrationHead, testCommand, testsPassedOnHead, canLand, code, reason }. targetBranch is the team\'s recorded base branch, the default target of land, whatever branch is checked out now; canLand false comes with the refusal code land would answer and why. Pass its targetHead and integrationHead to land as expected_target_head and expected_integration_head: if either branch moved in between, nothing is landed and LANDING_PREVIEW_STALE returns the fresh preview; read it and decide again, or ask the user. ' +
   'Cleanup: successful land returns cleanup (worktrees, branches). When the task is fully finished, suggest deleting them with a synabun-followups confirm card. Only after the user says yes call cleanup with team_id and user_confirmed:true. The server requires a landed team, every run ended done, every branch merged into the target and every worktree clean. Refusals CLEANUP_NOT_CONFIRMED, TEAM_NOT_LANDED, TEAM_RUNS_ACTIVE, BRANCH_NOT_MERGED, BRANCH_MOVED (a branch moved after the check), WORKTREE_DIRTY remove nothing: keep them and tell the user which check failed. Never delete team worktrees or branches with git directly. Returns JSON.';
@@ -763,9 +771,41 @@ function teamPlanBody(args: AgentTeamArgs): Record<string, unknown> {
   };
 }
 
+/** Why a slice_ids list cannot be sent (the tool's own schema says the same), or null. */
+function teamGroupProblem(args: AgentTeamArgs): string | null {
+  const ids = args.slice_ids as unknown;
+  if (ids === undefined) return null;
+  if (args.action !== 'integrate') return `slice_ids is for integrate only: ${args.action} does not take it.`;
+  if (args.slice_id !== undefined) return 'integrate takes slice_id (one slice) or slice_ids (a group joined together and tested once), never both.';
+  const wellFormed = Array.isArray(ids) && ids.every((id) => typeof id === 'string' && id.length >= 1 && id.length <= 40);
+  if (!wellFormed || ids.length < AGENT_TEAM_GROUP_MIN || ids.length > AGENT_TEAM_MAX_SLICES) {
+    return `slice_ids is ${AGENT_TEAM_GROUP_MIN}-${AGENT_TEAM_MAX_SLICES} slice ids (for one slice use slice_id).`;
+  }
+  if (new Set(ids).size !== ids.length) return 'slice_ids names a slice twice: list each slice once.';
+  return null;
+}
+
+/** What a group join answered without a group result: a server from before slice_ids, which read no list. */
+export const AGENT_TEAM_GROUP_NOT_APPLIED = 'This server answered without a group result: it does not know slice_ids yet (SynaBun was not restarted after its update) and treated the call as integrate for every slice that is not joined, one at a time. Read status for what was joined and how many attempts are left; restart SynaBun before a group join.';
+
+/**
+ * The server's answer to a group join, for the brain: every field as the server gave it, with the group's own
+ * result (`group`: joined or not, the tested commit, the tests, the conflict) in front of the team's status, where
+ * it is read first. A refusal ({ ok: false, code, message, … }) and a failed request are returned as they are.
+ */
+function teamGroupAnswer(answer: ni.NiResponse): unknown {
+  if (!answer || typeof answer !== 'object' || Array.isArray(answer)) return answer;
+  if (answer.ok === false || answer.error !== undefined) return answer;
+  const { ok, group, ...rest } = answer;
+  if (group && typeof group === 'object') return { ...(ok === undefined ? {} : { ok }), group, ...rest };
+  return { groupApplied: false, warning: AGENT_TEAM_GROUP_NOT_APPLIED, ...answer };
+}
+
 export function handleAgentTeam(args: AgentTeamArgs): Promise<ToolResult> {
   return guarded(async () => {
     const needTeam = () => (args.team_id ? null : invalid(`${args.action} needs team_id.`));
+    // slice_ids belongs to integrate alone: with any other action nothing is sent.
+    if (args.slice_ids !== undefined && args.action !== 'integrate') return invalid(teamGroupProblem(args) as string);
     switch (args.action) {
       case 'list':
         return json(await ni.assistantTeamList({ assistantSessionId: args.assistant_session_id }));
@@ -790,11 +830,22 @@ export function handleAgentTeam(args: AgentTeamArgs): Promise<ToolResult> {
       case 'assign':
         if (!args.team_id || !args.slice_id || !args.paths?.length) return invalid('assign needs team_id, slice_id and paths.');
         return json(await ni.assistantTeamAssign(args.team_id, args.slice_id, args.paths));
+      case 'reopen':
+        if (!args.team_id || !args.slice_id || !args.task?.trim()) return invalid('reopen needs team_id, slice_id and task.');
+        return json(await ni.assistantTeamReopen(args.team_id, {
+          sliceId: args.slice_id, task: args.task, ...(args.from_message ? { fromMessage: args.from_message } : {}),
+        }));
       case 'set_test_command':
         if (!args.team_id || !args.test_command?.trim()) return invalid('set_test_command needs team_id and test_command.');
         return json(await ni.assistantTeamSetTestCommand(args.team_id, args.test_command));
-      case 'integrate':
-        return needTeam() ?? json(await ni.assistantTeamIntegrate(args.team_id as string, { sliceId: args.slice_id }));
+      case 'integrate': {
+        // One slice (or every slice that is not joined), or a group joined together and tested once: never both.
+        if (args.slice_ids === undefined) return needTeam() ?? json(await ni.assistantTeamIntegrate(args.team_id as string, { sliceId: args.slice_id }));
+        const problem = teamGroupProblem(args);
+        if (problem) return invalid(problem);
+        // The list goes to the server as it was given: the order of the join and every refusal are the server's.
+        return needTeam() ?? json(teamGroupAnswer(await ni.assistantTeamIntegrate(args.team_id as string, { sliceIds: args.slice_ids })));
+      }
       case 'land': {
         // The heads the landing was decided on (status → landing.preview): the server refuses when they moved.
         const landing = { targetBranch: args.target_branch, mode: args.mode, expectedTargetHead: args.expected_target_head, expectedIntegrationHead: args.expected_integration_head };

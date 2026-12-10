@@ -15,7 +15,7 @@
 //                                  the first word of the name (bluesky, browser, gsc, git). Which
 //                                  tool group a tool belongs to is the MCP server's tool catalog
 //                                  (mcp-server/src/services/tool-catalog.ts), never a table here.
-//   synabunToolLabel(key)          'Bluesky · Post', 'Recall', 'Search Console · Inspect URL'
+//   synabunToolLabel(key, input?)  'Bluesky · Post', 'Recall', 'Search Console · Inspect URL'
 //   synabunToolSummary(key, input) one line from the call's input ('' when there is nothing to say)
 //
 // A tool nobody listed still gets a card: its group and action come from its
@@ -71,7 +71,7 @@ const SINGLE = Object.freeze({
 const MEMORY = Object.freeze({ recall: 1, remember: 1, reflect: 1, forget: 1, restore: 1, memories: 1, sync: 1, category: 1 });
 // The name a tool's first words stand for; the longest that fits wins.
 const PREFIX_NAMES = Object.freeze({
-  browser_extract: 'Extract', browser: 'Browser', bluesky: 'Bluesky', youtube: 'YouTube', gsc: 'Search Console',
+  browser_extract: 'Extract', browser: 'Browser', bluesky: 'Bluesky', youtube: 'YouTube', video: 'Video Studio', gsc: 'Search Console',
   discord: 'Discord', whiteboard: 'Whiteboard', card: 'Cards', agent: 'Agent', computer: 'Computer',
   whatsapp: 'WhatsApp', image: 'Image',
 });
@@ -119,10 +119,20 @@ export function synabunToolGroup(key) {
   return k.split('_')[0];
 }
 
+const SHOPPING_ACTIONS = Object.freeze({
+  country: 'Country', profile: 'Sources', profile_save: 'Save sources', start: 'Start', status: 'Status',
+  list: 'Requests', step: 'Progress', offers: 'Offers', store: 'Store check', lookup: 'Lookup', rank: 'Ranking', finish: 'Finish',
+});
+
 /** 'Bluesky · Post', 'Recall', 'Browser · Navigate': the name a SynaBun card shows. */
-export function synabunToolLabel(key) {
+export function synabunToolLabel(key, input) {
   const k = String(key || '').trim().toLowerCase();
   if (!k) return 'SynaBun';
+  if (k === 'shopping_extract') return 'Shopping · Extract';
+  if (k === 'shopping') {
+    const action = input?.action;
+    return Object.hasOwn(SHOPPING_ACTIONS, action) ? `Shopping · ${SHOPPING_ACTIONS[action]}` : 'Shopping';
+  }
   if (Object.prototype.hasOwnProperty.call(SINGLE, k)) return SINGLE[k];
   const g = prefixOf(k);
   if (!g) return words(k);
@@ -152,6 +162,8 @@ const BY_TOOL = Object.freeze({
   forget: (i) => line(String(i.memory_id || '').slice(0, 8)),
   restore: (i) => line(String(i.memory_id || '').slice(0, 8)),
   sync: () => '',
+  shopping: (i) => line(i.query || i.domain || i.text || i.offers?.[0]?.title || i.set || i.country || i.profile?.country || i.request || i.request_id || i.requestId || i.id),
+  shopping_extract: (i) => [i.kind, i.url].map(line).filter(Boolean).join(' · '),
   browser_press: (i) => line(i.key),
   browser_scroll: (i) => line(i.direction || i.selector),
   browser_evaluate: (i) => line(i.script || i.expression),

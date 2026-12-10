@@ -1,0 +1,489 @@
+{
+  "$comment": "Video Studio surface map, shipped (step 0): docs/video-studio/surface-map.draft.json normalised to surface-map.schema.json, every finding kept. Written by Phase 0 on 2026-12-05 from live checks in the owner's default AI browser (Browser Bridge extension in Edge, UI locale pt-BR). 'verified' says what was seen on the page; 'documented' what Google's help pages said that day; anything under 'unverified' must be checked before code depends on it. Selectors and labels are data: a surface that changes is repaired here, not in code. See SURFACES.md.",
+  "schema": "synabun.video-studio.surface-map",
+  "schemaVersion": 1,
+  "mapVersion": "2026.12.09-1",
+  "checkedAt": "2026-12-09",
+  "checkedWith": {
+    "browser": "extension",
+    "browserApp": "Microsoft Edge 158",
+    "locale": "pt-BR",
+    "runs": ["58afc592", "fa14e742b36935314d8817026ec70801", "e541343385999c32432a30df4727d91f", "54b73f2cb26b78d0763a0d32a9689ba8"]
+  },
+  "conventions": {
+    "text": "A text match is an object of locale → exact string or /regex/. The adapter tries the page's own locale (document.documentElement.lang) first, then every other one.",
+    "selector": "CSS only. No Playwright-only engines (:has-text, text=): the extension refuses them. A target with text is found in the page by evaluate (selector + text for the page's locale), marked with data-vs, then clicked by [data-vs=...].",
+    "neverClick": "Selectors and text an adapter must never click, whatever a flow says. Checked before every click.",
+    "visibility": "A step marked needsVisible calls front first when document.visibilityState is 'hidden'.",
+    "closeMenu": "Escape does not close a menu in the extension browser. Close by clicking the trigger again, or the backdrop where the surface has one.",
+    "trustedInput": "A surface whose submit has needsTrustedInput: true only reacts to trusted input (DevTools-protocol input: MoreLogin, SynaBun's Chromium). A driver that reports untrusted input (the extension: el.click(), synthetic KeyboardEvent) makes the probe answer NEEDS_TRUSTED_INPUT."
+  },
+  "probeCodes": [
+    "NOT_SIGNED_IN",
+    "QUOTA_EXHAUSTED",
+    "UI_CHANGED",
+    "GENERATION_BLOCKED",
+    "DOWNLOAD_FAILED",
+    "ONBOARDING_REQUIRED",
+    "NEEDS_TRUSTED_INPUT",
+    "NOT_AVAILABLE",
+    "NOT_IMPLEMENTED"
+  ],
+  "fallbackOrder": {
+    "image": ["flow-image", "gemini-image"],
+    "video": ["flow-video", "gemini-video"],
+    "note": "A surface whose probe is not ok is skipped with its reason. In the extension browser both Flow surfaces answer NEEDS_TRUSTED_INPUT today, so Gemini serves both stages."
+  },
+  "surfaces": {
+    "gemini-image": {
+      "kind": "browser",
+      "media": "image",
+      "status": "verified",
+      "capabilities": { "image": true, "imageRefs": true, "video": false, "firstFrame": false, "lastFrame": false, "audio": false, "maxRefs": 10, "aspects": ["1:1", "9:16", "3:4", "4:3", "16:9"], "perPrompt": [1] },
+      "verified": [
+        "signed in, plan label 'Pro'",
+        "image mode entered through the tools menu",
+        "aspect menu options",
+        "10 attachments per prompt",
+        "two generations at 16:9, one with a reference image",
+        "result element and its buttons",
+        "original-size download: JPEG 2752x1536, 3.1 to 3.4 MB, fetched by the page",
+        "usage page with two percent meters (read three times)",
+        "the send button accepts an untrusted click",
+        "2026-12-09 redesign remap: Lexical composer, Base UI menus, collapsible pill, 9:16 original download (1530x2720 JPEG, 2,326,100 bytes, +1 point of current window) via rd-gg-dl fetch-tee"
+      ],
+      "unverified": [
+        "whether the mode '4 Neon' changes the image result",
+        "cost of one image in percent: at most about 3.5 points of the current window (7 % after two images and ordinary chats)",
+        "what the 'GIF' format returns",
+        "the refusal element (GENERATION_BLOCKED) was not triggered",
+        "English labels (the 'en' strings below are the expected ones, not read from the page)"
+      ],
+      "entry": {
+        "url": "https://gemini.google.com/app",
+        "hosts": ["gemini.google.com"],
+        "signedOutHosts": ["accounts.google.com"],
+        "conversationUrl": "https://gemini.google.com/app/{conversationId}"
+      },
+      "account": {
+        "planLabel": { "selector": "[data-test-id=\"side-nav\"]", "text": { "any": "/\\b(Pro|Ultra|Plus|Free)\\b/" } },
+        "settingsButton": { "selector": "[data-test-id=\"settings-and-help-button\"]", "label": { "pt": "/^Configurações( e ajuda)?$/", "en": "/^Settings( and help)?$/" } }
+      },
+      "composer": {
+        "root": "[data-chat-composer-dock] form",
+        "editor": "[data-test-id=\"prompt-input\"][role=\"textbox\"]",
+        "expand": {
+          "when": "[data-chat-composer-dock] form[data-compact-mode]",
+          "target": "composer.editor"
+        },
+        "send": { "selector": "button[data-test-id=\"send-button\"][aria-label]", "label": { "pt": "Enviar mensagem", "en": "Send message" } },
+        "toolsButton": { "selector": "[data-chat-composer-dock] button[aria-haspopup=\"menu\"][aria-label]", "label": { "pt": "/^(Abrir o menu de entrada para selecionar ferramentas e tipos de envio|Envio e ferramentas)$/", "en": "/^(Open (the )?input menu to select tools and upload types|Upload and tools|Add files and tools)$/" } },
+        "toolsMenu": { "container": "[role=\"menu\"][data-open]", "item": "[role^=\"menuitem\"]" },
+        "modeButton": "[data-test-id=\"bard-mode-menu-button\"]",
+        "modeOption": "[role=\"menuitemradio\"][data-test-id^=\"bard-mode-option-\"]"
+      },
+      "mode": {
+        "enter": [
+          { "do": "click", "target": "composer.toolsButton" },
+          { "do": "clickMenuItem", "in": "composer.toolsMenu", "role": "menuitemcheckbox", "text": { "pt": "/\\bCri(?:ar|e) imagens?\\b/i", "en": "/\\bCreate images?\\b/i" } }
+        ],
+        "activeWhen": { "selector": "[data-chat-composer-dock] button[aria-label]", "label": { "pt": "/^Desmarcar (Criar )?Imagens?$/i", "en": "/^Deselect (Create )?Images?$/i" } },
+        "placeholder": { "pt": "Descreva sua imagem", "en": "Describe your image" }
+      },
+      "models": {
+        "picker": null,
+        "note": "The page offers no image-model choice and never names one. The results were 2K (2752x1536).",
+        "reported": "plan-default"
+      },
+      "aspect": {
+        "button": { "selector": "[data-chat-composer-dock] button[aria-haspopup=\"menu\"]", "label": { "pt": "/Proporção/i", "en": "/Aspect ratio/i" } },
+        "menuItem": "[role=\"menu\"][data-open] [role=\"menuitemradio\"]",
+        "options": { "1:1": "/\\b1:1\\b/", "9:16": "/\\b9:16\\b/", "3:4": "/\\b3:4\\b/", "4:3": "/\\b4:3\\b/", "16:9": "/\\b16:9\\b/" },
+        "default": null,
+        "confirm": "the button's aria-label or text includes the chosen option",
+        "actual": { "16:9": { "width": 2752, "height": 1536 }, "9:16": { "width": 1530, "height": 2720 } }
+      },
+      "format": {
+        "button": { "selector": "[data-chat-composer-dock] button[aria-haspopup=\"menu\"]", "label": { "pt": "/Formato/i", "en": "/Format/i" } },
+        "options": { "image": { "pt": "/\\bImagem\\b/i", "en": "/\\bImage\\b/i" }, "gif": { "pt": "/\\bGIF\\b/i", "en": "/\\bGIF\\b/i" } }
+      },
+      "references": {
+        "max": 10,
+        "accept": ["image/*"],
+        "input": "[data-chat-composer-dock] input[type=\"file\"][multiple]",
+        "attach": ["upload", "dataTransfer", "paste"],
+        "preview": "[data-chat-composer-dock] form ul > li",
+        "remove": { "selector": "[data-chat-composer-dock] form ul button[aria-label]", "labelStartsWith": { "pt": "Remover", "en": "Remove" } },
+        "settle": "preview count equals the number of files and no preview holds a progress element",
+        "order": "attachments are numbered in the order they were attached: the prompt's 'image 1' is the first"
+      },
+      "closeMenu": { "do": "click", "target": "composer.toolsButton", "note": "Escape does not close a menu opened by a script; click the trigger again to close Base UI menus." },
+      "submit": {
+        "needsVisible": true,
+        "needsTrustedInput": false,
+        "do": "click",
+        "target": "composer.send",
+        "then": "location.pathname matches /^\\/app\\/[0-9a-f]+$/ (the conversation id is the job's key)"
+      },
+      "result": {
+        "response": "section[data-test-id=\"model-response\"]",
+        "image": "[data-testid=\"image-media-container\"] img[src]",
+        "perPrompt": 1,
+        "pending": "section[data-test-id=model-response] without a loaded image and without settled refusal text",
+        "refusal": { "selector": "section[data-test-id=\"model-response\"][data-turn-status=\"settled\"] [data-model-response-turn-id]", "note": "settled text-only response with no generated media: GENERATION_BLOCKED." },
+        "typicalSeconds": 25,
+        "timeoutSeconds": 180,
+        "preview": { "width": 1376, "height": 768, "src": "https://lh3.google.com/gg/" }
+      },
+      "download": {
+        "needsVisible": true,
+        "button": { "selector": "[data-testid=\"image-media-container\"] button[aria-label]", "label": { "pt": "/^Baixar (imagem )?no tamanho original$/i", "en": "/^Download full size( image)?$/i" } },
+        "label": { "pt": "Baixar no tamanho original", "en": "Download full size" },
+        "capture": {
+          "method": "fetch-tee",
+          "urlPattern": "^https://lh3\\.googleusercontent\\.com/rd-gg(-dl)?/",
+          "chain": [
+            "GET gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery",
+            "GET lh3.google.com/gg-dl/…",
+            "GET lh3.googleusercontent.com/rd-gg-dl/…"
+          ],
+          "contentTypes": ["image/jpeg", "image/png", "image/webp"],
+          "waitSeconds": 20
+        },
+        "fileNamePattern": "^Gemini_Generated_Image(_[a-z0-9]{16})?( \\(\\d+\\))?\\.(jpe?g|png)$",
+        "fallback": ["downloads-folder-matched", "canvas-preview"],
+        "provenance": { "c2pa": true, "visibleWatermark": false }
+      },
+      "regenerate": "[data-testid=\"response-regenerate-button\"]",
+      "quota": {
+        "url": "https://gemini.google.com/usage",
+        "unit": "percent",
+        "meters": {
+          "current": { "locate": "section ul li:nth-of-type(1)", "used": "/(\\d+)\\s*%/", "reset": "the clock time in the same item" },
+          "weekly": { "locate": "section ul li:nth-of-type(2)", "used": "/(\\d+)\\s*%/", "reset": "the date and time in the same item" }
+        },
+        "exhaustedAt": 100,
+        "measured": { "imagePointsOfCurrentWindow": { "upperBound": 3.5, "attributed": false } },
+        "note": "Class names on this page are hashed: read by structure and pattern only. No per-image count is shown."
+      },
+      "dismissible": [
+        {
+          "name": "connect-google-apps",
+          "match": { "selector": "mat-dialog-container, [role=\"dialog\"]", "text": { "pt": "/apps do Google/i", "en": "/Connect Google apps to Gemini/i" } },
+          "button": { "pt": "/^(Cancelar|Agora não)$/", "en": "/^(Cancel|Not now)$/" },
+          "why": "the owner's instruction: close it with its cancel button. The Portuguese wording was not captured (the dialog did not show in the third run)."
+        }
+      ],
+      "neverClick": [
+        "[data-test-id*=\"upsell\"]",
+        "[data-test-id=\"zero-state-takeover-hero\"]",
+        { "text": { "pt": "/Fazer upgrade|Uso extra|Gerenciar assinatura|Comprar/i", "en": "/Upgrade|Extra usage|Manage subscription|Buy/i" } }
+      ],
+      "probe": {
+        "required": ["composer.editor", "composer.toolsButton", "composer.modeButton"],
+        "afterToolsMenu": ["mode.enter[1]"],
+        "afterMode": ["references.input", "aspect.button"]
+      }
+    },
+    "gemini-video": {
+      "kind": "browser",
+      "media": "video",
+      "status": "verified",
+      "inherits": "gemini-image",
+      "capabilities": { "image": false, "imageRefs": false, "video": true, "firstFrame": true, "lastFrame": false, "audio": true, "maxRefs": 1, "aspects": ["16:9", "9:16"], "perPrompt": [1], "clipSeconds": [10], "width": 1280, "height": 720, "fps": 24 },
+      "verified": [
+        "the tools menu item and the one-time introduction dialog",
+        "composer chips, aspect options, format options",
+        "the file input accepts images and videos",
+        "the app names the model 'Gemini Omni'",
+        "one clip from an attached first frame: 10.03 s, 1280x720, H.264 24 fps + AAC 48 kHz stereo, 5,013,459 bytes, about 45 s to generate",
+        "the first frame is the attached image (SSIM 0.88; squeezed to 16:9, not cropped)",
+        "result element and its buttons",
+        "the clip's address can be fetched in the page with credentials and honours Range (206, video/mp4)",
+        "quota: 16 points of the current window and about 1 point of the weekly meter for one clip",
+        "no visible watermark; C2PA marker in the file; sound at -31.9 LUFS"
+      ],
+      "unverified": [
+        "last-frame input (nothing on the composer suggests it)",
+        "what the 'GIF' format returns",
+        "the refusal element (GENERATION_BLOCKED)",
+        "a second clip in the same conversation"
+      ],
+      "mode": {
+        "enter": [
+          { "do": "click", "target": "composer.toolsButton" },
+          { "do": "clickMenuItem", "in": "composer.toolsMenu", "role": "menuitemcheckbox", "text": { "pt": "/\\bCri(?:ar|e) v[ií]deos?\\b/i", "en": "/\\bCreate videos?\\b/i" } }
+        ],
+        "activeWhen": { "selector": "[data-chat-composer-dock] button[aria-label]", "label": { "pt": "/^Desmarcar (Criar )?V[ií]deos?$/i", "en": "/^Deselect (Create )?Videos?$/i" } },
+        "placeholder": { "pt": "Descreva seu vídeo", "en": "Describe your video" }
+      },
+      "models": { "picker": null, "reported": "Gemini Omni" },
+      "aspect": {
+        "options": {
+          "16:9": { "pt": "/Paisagem \\(16:9\\)/i", "en": "/Landscape \\(16:9\\)/i" },
+          "9:16": { "pt": "/Retrato \\(9:16\\)/i", "en": "/Portrait \\(9:16\\)/i" }
+        },
+        "default": "16:9"
+      },
+      "format": {
+        "options": { "video": { "pt": "/\\bV[ií]deo\\b/i", "en": "/\\bVideo\\b/i" }, "gif": { "pt": "/\\bGIF\\b/i", "en": "/\\bGIF\\b/i" } }
+      },
+      "references": {
+        "accept": ["image/*", "video/*"],
+        "firstFrame": "yes; the prompt says so: 'Use the attached image as the first frame.'",
+        "lastFrame": "unsupported-as-far-as-seen"
+      },
+      "dismissible": [
+        {
+          "name": "video-intro",
+          "match": { "selector": "mat-dialog-container, [role=\"dialog\"]", "text": { "pt": "/Crie vídeos/", "en": "/Create videos/" } },
+          "button": { "pt": "Teste já", "en": "/^Try (it )?now$/" },
+          "why": "a product introduction with one button: no price, no terms, no consent"
+        }
+      ],
+      "submit": { "inherits": "gemini-image.submit", "needsTrustedInput": false },
+      "result": {
+        "response": "section[data-test-id=\"model-response\"]",
+        "video": "video[src]",
+        "readyText": { "en": "/Your video is ready/", "pt": "/v[ií]deo est[aá] pronto/i" },
+        "srcHost": "contribution.usercontent.google.com",
+        "crossOrigin": "use-credentials",
+        "perPrompt": 1,
+        "typicalSeconds": 45,
+        "timeoutSeconds": 600
+      },
+      "download": {
+        "needsVisible": false,
+        "button": { "selector": "button[data-test-id=\"download-button\"]", "label": { "pt": "Baixar vídeo", "en": "Download video" } },
+        "capture": { "method": "video-src-range-fetch", "source": "video.currentSrc", "credentials": "include", "rangeBytes": 700000, "contentTypes": ["video/mp4"] },
+        "fileNamePattern": "^gemini_generated_video_[0-9a-f]{8}( \\(\\d+\\))?\\.mp4$",
+        "fallback": ["fetch-tee", "downloads-folder-matched"],
+        "provenance": { "c2pa": true, "visibleWatermark": false }
+      },
+      "regenerate": "[data-testid=\"response-regenerate-button\"]",
+      "quota": {
+        "inherits": "gemini-image.quota",
+        "measured": { "clipPointsOfCurrentWindow": 16, "clipPointsOfWeekly": 1, "clipsPerCurrentWindow": 6 }
+      }
+    },
+    "flow-video": {
+      "kind": "browser",
+      "media": "video",
+      "status": "needs-trusted-input",
+      "capabilities": { "image": false, "imageRefs": true, "video": true, "firstFrame": true, "lastFrame": true, "audio": true, "maxRefs": null, "aspects": ["16:9", "9:16"], "perPrompt": [1, 2, 3, 4], "clipSeconds": [4, 6, 8] },
+      "verified": [
+        "labs.google/fx/tools/flow redirects to flow.google.com",
+        "signed in, plan PRO, 1,050 credits, the reset text",
+        "project page, the Flow Agent panel, the prompt box and its buttons",
+        "agent settings: confirm before generating, image defaults, video defaults",
+        "the video model list and the retirement notes",
+        "aspect and results-per-prompt options",
+        "the media picker and the file input it appends",
+        "the page is protected by reCAPTCHA",
+        "the generate button ignores untrusted input"
+      ],
+      "documented": [
+        "credit cost per model",
+        "first frame and first + last frame per model",
+        "ingredients, extend, upscale",
+        "clip lengths and resolutions"
+      ],
+      "unverified": [
+        "any generation",
+        "result elements and waits",
+        "download and formats",
+        "the '+ Add start frame' / '+ Add end frame' controls",
+        "whether a request goes through the agent or a direct mode",
+        "where the cost is shown before generating",
+        "how reCAPTCHA treats automated trusted input"
+      ],
+      "entry": {
+        "url": "https://flow.google.com/",
+        "aliases": ["https://labs.google/fx/tools/flow"],
+        "hosts": ["flow.google.com", "labs.google"],
+        "signedOutHosts": ["accounts.google.com"],
+        "projectUrl": "https://flow.google.com/project/{projectId}"
+      },
+      "ownerConsent": [
+        {
+          "name": "flow-welcome",
+          "match": { "selector": "[role=\"dialog\"]", "text": { "pt": "/Conheça e molde ferramentas de IA/", "en": "/shape AI tools for creativity/i" } },
+          "note": "two unticked boxes (marketing e-mails, user research). An adapter never ticks them."
+        },
+        {
+          "name": "flow-privacy-notice",
+          "match": { "selector": "[role=\"dialog\"]", "text": { "pt": "/Seus dados e o Google Flow/", "en": "/Your data and (Google )?Flow/i" } },
+          "note": "Google's privacy notice for Flow. Accepting it is the owner's: the probe answers ONBOARDING_REQUIRED. The owner accepted it on 2026-12-05."
+        }
+      ],
+      "landing": {
+        "newProject": { "selector": "button", "text": { "pt": "Novo projeto", "en": "New project" } },
+        "openProject": { "selector": "a[href^=\"/project/\"]", "label": { "pt": "Abrir projeto", "en": "Open project" } }
+      },
+      "account": {
+        "open": { "selector": "button[aria-label]", "label": { "pt": "Detalhes da conta", "en": "Account details" } },
+        "panel": "[role=\"dialog\"]",
+        "planLabel": { "text": { "any": "/\\b(PRO|ULTRA|PLUS)\\b/" } },
+        "close": { "selector": "button[aria-label]", "label": { "pt": "Fechar painel da conta", "en": "Close account panel" } },
+        "watermarkSwitch": { "selector": "button[role=\"switch\"]", "label": { "pt": "Marca-d'água visível", "en": "Visible watermark" }, "found": "off", "note": "the owner's setting: read aria-checked, never click" }
+      },
+      "composer": {
+        "editor": "div.ProseMirror[contenteditable=\"true\"]",
+        "placeholder": { "pt": "O que você quer criar?", "en": "What do you want to create?" },
+        "send": { "selector": "button[type=\"submit\"][aria-label]", "label": { "pt": "Iniciar geração", "en": "/^(Start generation|Create)$/" } },
+        "clear": { "selector": "button[aria-label]", "label": { "pt": "Apagar comando", "en": "Clear prompt" } },
+        "addElements": { "selector": "button[aria-label]", "label": { "pt": "Adicionar elementos à caixa de comando", "en": "Add elements to the prompt box" } }
+      },
+      "references": {
+        "picker": { "tabs": { "pt": ["Tudo", "Imagens", "Vídeos", "Vozes", "Personagens", "Avatares", "Envios"] }, "upload": { "selector": "button", "text": { "pt": "/Fazer upload de mídia/", "en": "/Upload media/" } } },
+        "input": "body > input[type=\"file\"]",
+        "accept": [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heif", ".heic", ".mp4", ".m4v", ".mov", ".3gp", ".avi"],
+        "note": "the input is appended to <body> only after the upload button is clicked"
+      },
+      "agentSettings": {
+        "open": { "selector": "button[aria-label]", "label": { "pt": "Configurações do agente", "en": "Agent settings" } },
+        "back": { "selector": "button[aria-label]", "label": { "pt": "Voltar", "en": "Back" } },
+        "confirmBeforeGenerating": { "options": { "always": { "pt": "Sempre", "en": "Always" }, "never": { "pt": "Nunca", "en": "Never" } }, "found": "always", "note": "the owner's setting: an adapter reads it and never changes it" },
+        "imageDefaults": { "selector": "button", "text": { "pt": "/Padrões de imagem/", "en": "/Image defaults/" } },
+        "videoDefaults": { "selector": "button", "text": { "pt": "/Padrões de vídeo/", "en": "/Video defaults/" } }
+      },
+      "models": {
+        "picker": "agentSettings.videoDefaults",
+        "options": [
+          { "label": "Omni 1.2 Flash", "lengths": "3-15 s", "resolution": ["360p", "720p"], "firstFrame": true, "lastFrame": "not stated", "ingredients": true, "extend": true, "credits": { "perSecond720p": 3, "perSecond360p": 1, "perSecondAfter10s720p": 6 }, "documented": true },
+          { "label": "Veo 3.1 - Lite", "lengths": [4, 6, 8], "resolution": ["720p"], "firstFrame": true, "lastFrame": true, "ingredients": "8 s only", "extend": false, "credits": { "perClip": 10 }, "documented": true },
+          { "label": "Omni 1.1 Flash", "retiring": "2026-12-07 on the page, 2026-12-05 in the help page", "credits": { "perClip8s720p": 12 } },
+          { "label": "Veo 3.1 - Fast", "retiring": "2026-12-07 on the page, 2026-12-05 in the help page", "credits": { "perClip": 20 } },
+          { "label": "Veo 3.1 - Quality", "retiring": "2026-12-07 on the page, 2026-12-05 in the help page", "credits": { "perClip": 100 } }
+        ],
+        "found": "Veo 3.1 - Fast",
+        "preferred": ["Veo 3.1 - Lite", "Omni 1.2 Flash"]
+      },
+      "aspect": { "options": { "16:9": "16:9", "9:16": "9:16" }, "default": "16:9", "control": "[role=\"radio\"]" },
+      "results": { "options": ["x1", "x2", "x3", "x4"], "default": "x1", "control": "[role=\"radio\"]" },
+      "framesToVideo": { "documented": "drag an image onto '+ Add start frame' / '+ Add end frame' in the prompt box", "selectors": "unverified" },
+      "submit": {
+        "needsVisible": true,
+        "needsTrustedInput": true,
+        "do": "click",
+        "target": "composer.send",
+        "evidence": "2026-12-05: a ref click, Enter, a selector click and a full synthetic pointer sequence all arrived (isTrusted false, userActivation false) and did nothing; the button was enabled and uncovered; no message"
+      },
+      "result": { "video": "unverified", "timeoutSeconds": 600 },
+      "download": { "capture": { "method": "unverified" }, "fallback": ["video-src-range-fetch", "fetch-tee", "downloads-folder-matched"] },
+      "quota": {
+        "unit": "credits",
+        "open": "account.open",
+        "locate": { "selector": "[role=\"dialog\"] a[href*=\"one.google.com\"]", "pattern": { "pt": "/([\\d.]+)\\s+créditos do Google Flow/", "en": "/([\\d,]+)\\s+Google Flow credits/" }, "thousands": { "pt": ".", "en": "," } },
+        "reset": { "pattern": { "pt": "/Redefinição do limite de uso:\\s*(.+)/", "en": "/Usage limit reset:\\s*(.+)/" } },
+        "found": { "credits": 1050, "resetText": "30 de dez., 17:47" },
+        "allowance": { "documented": "50 a day for everybody (no rollover) + 1,000 a month on Google AI Pro" }
+      },
+      "recaptcha": true,
+      "neverClick": [
+        { "text": { "pt": "/Fazer upgrade|Comprar|Assinar|Gerenciar assinatura|Mudar de conta|Sair de todas as contas/i", "en": "/Upgrade|Buy|Subscribe|Manage (subscription|membership)|Switch account|Sign out/i" } },
+        "a[href*=\"one.google.com\"]",
+        "button[role=\"switch\"]"
+      ],
+      "probe": {
+        "required": ["composer.editor", "composer.send", "account.open"],
+        "afterAccountPanel": ["quota.locate"],
+        "afterAgentSettings": ["agentSettings.videoDefaults"]
+      }
+    },
+    "flow-image": {
+      "kind": "browser",
+      "media": "image",
+      "status": "needs-trusted-input",
+      "inherits": "flow-video",
+      "capabilities": { "image": true, "imageRefs": true, "video": false, "firstFrame": false, "lastFrame": false, "audio": false, "maxRefs": null, "aspects": ["8:1", "4:1", "21:9", "16:9", "3:2", "4:3", "5:4", "1:8", "1:4", "9:16", "2:3", "3:4", "4:5", "1:1"], "perPrompt": [1, 2, 3, 4] },
+      "verified": ["image model list, aspect list, results per prompt, reasoning level"],
+      "documented": ["images and upscales use no credits", "daily limits per model"],
+      "unverified": ["any generation", "result elements", "download and the resolution of an original", "how many references one prompt takes"],
+      "models": {
+        "picker": "agentSettings.imageDefaults",
+        "options": [
+          { "label": "Nano Banana Pro", "perDay": { "pro": 100 } },
+          { "label": "Nano Banana 2.1", "perDay": { "pro": "1,000 shared with 2 Lite" } },
+          { "label": "Nano Banana 2 Lite", "perDay": { "pro": "1,000 shared with 2.1" } }
+        ],
+        "found": "Nano Banana 2.1",
+        "preferred": ["Nano Banana Pro", "Nano Banana 2.1"]
+      },
+      "aspect": { "control": "a button showing the current aspect, then [role=\"menu\"] [role=\"menuitem\"]", "default": "16:9" },
+      "results": { "options": ["x1", "x2", "x3", "x4"], "default": "x2" },
+      "reasoning": { "options": { "pt": ["Baixo", "Médio", "Alto"] }, "found": "Alto" },
+      "quota": { "unit": "count", "windows": "per day and per model", "locate": "unverified", "documented": { "Nano Banana Pro": 100, "Nano Banana 2.1 + 2 Lite": 1000, "2K upscale": 200 } },
+      "result": { "image": "unverified" },
+      "download": { "capture": { "method": "unverified" }, "fallback": ["fetch-tee", "downloads-folder-matched"] },
+      "probe": {
+        "required": ["composer.editor", "composer.send", "account.open"],
+        "afterAgentSettings": ["agentSettings.imageDefaults"]
+      }
+    },
+    "chatgpt-video": {
+      "kind": "browser",
+      "media": "video",
+      "status": "not-available",
+      "capabilities": { "image": false, "imageRefs": false, "video": false, "firstFrame": false, "lastFrame": false, "audio": false, "maxRefs": 0, "aspects": [], "perPrompt": [] },
+      "verified": [
+        "signed in: composer present, no sign-in buttons",
+        "the composer's add menu has an image item and no video item",
+        "sora.chatgpt.com redirects to /sunset: 'Sora is no longer available'"
+      ],
+      "unverified": ["the image tool (not mapped)"],
+      "entry": { "url": "https://chatgpt.com/", "hosts": ["chatgpt.com"], "signedOutHosts": ["auth.openai.com"] },
+      "signedOutWhen": [
+        { "selector": "button, a", "text": { "pt": "/^Continuar com (o Google|a Microsoft|a Apple)/", "en": "/^Continue with (Google|Microsoft|Apple)/" } },
+        { "selector": "a[href*=\"noauth\"]" },
+        { "selector": "[data-testid=\"login-button\"]" }
+      ],
+      "composer": {
+        "editor": "div.ProseMirror[contenteditable=\"true\"]",
+        "placeholder": { "pt": "Pergunte ao ChatGPT", "en": "Ask ChatGPT" },
+        "addMenu": { "selector": "button[aria-label]", "label": { "pt": "Adicionar arquivos e mais", "en": "Add files and more" } }
+      },
+      "videoItem": { "text": { "pt": "/Criar vídeo/i", "en": "/Create video/i" }, "found": false },
+      "sunset": { "url": "https://sora.chatgpt.com/", "redirectsTo": "/sunset", "text": "/Sora is no longer available/" },
+      "neverClick": [
+        { "text": { "pt": "/Fazer upgrade|Assinar|Teste grátis/i", "en": "/Upgrade|Subscribe|Free trial/i" } }
+      ],
+      "implemented": { "probe": true, "generateVideo": false },
+      "probe": { "answer": "NOT_AVAILABLE while videoItem is absent" }
+    },
+    "agy": {
+      "kind": "cli",
+      "media": "image",
+      "status": "not-signed-in",
+      "capabilities": { "image": false, "imageRefs": false, "video": false, "firstFrame": false, "lastFrame": false, "audio": false, "maxRefs": 0, "aspects": [], "perPrompt": [] },
+      "verified": ["agy 1.5.24 is installed", "agy models and agy usage answer 'Please sign in'", "agy --help names no image or video flag or subcommand"],
+      "unverified": ["whether any agy model or tool generates images", "the JSON answer of a run that wrote a file", "what agy usage reports"],
+      "binary": "agy",
+      "resolve": "cliResolver",
+      "probe": { "command": ["models"], "signedOutWhen": "/sign in/i" },
+      "quota": { "command": ["usage"] },
+      "generate": {
+        "command": ["-p", "{prompt}", "--output-format", "json", "--print-timeout", "{timeout}", "--sandbox", "--add-dir", "{outputDir}"],
+        "note": "Shape taken from agy --help. Not run."
+      },
+      "implemented": { "probe": true, "generateImage": false },
+      "neverClick": []
+    },
+    "computer": {
+      "kind": "computer",
+      "capabilities": { "image": false, "imageRefs": false, "video": false, "firstFrame": false, "lastFrame": false, "audio": false, "maxRefs": 0, "aspects": [], "perPrompt": [] },
+      "status": "declared",
+      "implemented": { "probe": false },
+      "neverClick": [],
+      "note": "Computer use on a desktop app. Declared for the interface; every method answers NOT_IMPLEMENTED. The owner ruled computer use out for this feature."
+    },
+    "gemini-api": {
+      "kind": "api",
+      "capabilities": { "image": false, "imageRefs": false, "video": false, "firstFrame": false, "lastFrame": false, "audio": false, "maxRefs": 0, "aspects": [], "perPrompt": [] },
+      "status": "declared",
+      "implemented": { "probe": false },
+      "neverClick": [],
+      "note": "The paid Gemini API. Declared for the interface; every method answers NOT_IMPLEMENTED. The feature is built on the subscription, not on a paid API."
+    }
+  }
+}

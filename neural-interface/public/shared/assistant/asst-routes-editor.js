@@ -23,7 +23,7 @@ const rowsOf = catalog => Object.values(catalog || {}).flatMap(v => Array.isArra
 // The task classes the translation files name; a test keeps this list equal to them. A class the
 // server knows and the strings do not keeps the server's own label, instead of a key that i18n
 // would report as missing.
-export const TRANSLATED_ROUTE_CLASSES = Object.freeze(['automation', 'browser', 'chat', 'code', 'complex', 'computer', 'design', 'image_gen', 'quick', 'research', 'review', 'video_gen']);
+export const TRANSLATED_ROUTE_CLASSES = Object.freeze(['automation', 'browser', 'chat', 'code', 'complex', 'computer', 'design', 'image_gen', 'quick', 'research', 'review', 'shopping', 'video_gen']);
 function el(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; }
 function translator(t) {
   return (key, fallback, params) => {
@@ -436,7 +436,7 @@ export async function openRoutesEditor(hooks = {}) {
     const groups = [
       ['everyday', 'Everyday', ['quick', 'research', 'chat']],
       ['engineering', 'Engineering', ['code', 'complex', 'review']],
-      ['desktop', 'Web & desktop', ['browser', 'computer', 'automation']],
+      ['desktop', 'Web & desktop', ['browser', 'shopping', 'computer', 'automation']],
       ['media', 'Design & media', ['design', 'image_gen', 'video_gen', 'vision']],
     ];
     const otherIds = taskList.filter(t => !groups.some(([, , ids]) => ids.includes(t.id))).map(t => t.id);
@@ -466,8 +466,9 @@ export async function openRoutesEditor(hooks = {}) {
     const main = el('div', 'asst-routes-row-main');
     const description = el('div', 'asst-routes-row-desc', task.description); description.title = task.description;
     main.append(description);
-    if (task.dispatchOnly || task.id === 'computer' || task.id === 'vision') {
+    if (task.dispatchOnly || task.id === 'shopping' || task.id === 'computer' || task.id === 'vision') {
       const requirements = [];
+      if (task.id === 'shopping') requirements.push(tr('assistant.routes.needsBrowser', 'Needs the browser'));
       if (task.dispatchOnly) requirements.push(tr('assistant.routes.workerOnly', 'Worker only'));
       if (task.visionOnly || task.id === 'computer' || task.id === 'vision') requirements.push(tr('assistant.routes.needsVision', 'Needs vision'));
       if (task.requires) requirements.push(tr(`assistant.routes.needs.${task.requires}`, task.requires));
@@ -483,14 +484,17 @@ export async function openRoutesEditor(hooks = {}) {
     details.append(main);
     const modelCell = el('div', 'asst-routes-cell asst-routes-model-cell');
     modelCell.append(el('span', 'asst-routes-cell-label', tr('assistant.routes.columns.model', 'Model')));
-    const label = pref ? routeModelLabel(pref, state.catalog) : tr('assistant.routes.brainDecides', 'Assistant chooses');
+    const automatic = task.id === 'shopping'
+      ? tr('assistant.routes.useBrowserRoute', 'Use Browser route')
+      : tr('assistant.routes.brainDecides', 'Assistant chooses');
+    const label = pref ? routeModelLabel(pref, state.catalog) : automatic;
     const modelBtn = fieldButton('asst-routes-model', task, tr('assistant.routes.columns.model', 'Model'), label, async () => {
       if (currentMenu()) { closeMenu({ restoreFocus: true }); return; }
       state.menuFocus = modelBtn.dataset.focusKey;
       const emptyLabel = task.requires ? tr('assistant.routes.noCapableModel', 'No model in your catalog can make {medium} yet.', { medium: tr(`assistant.routes.medium.${task.requires === 'video' ? 'videos' : 'images'}`, task.requires) }) : tr('assistant.routes.noSeeingModel', 'No model in your catalog can see images yet.');
       const menu = await openModelMenu(modelBtn, {
         // Every provider a route can name (Antigravity included).
-        brain: brain(), t: hooks.t, includeHere: true, hereLabel: tr('assistant.routes.brainDecides', 'Assistant chooses'), title: task.label, providers: PROVIDERS,
+        brain: brain(), t: hooks.t, includeHere: true, hereLabel: automatic, title: task.label, providers: PROVIDERS,
         current: pref ? { provider: pref.provider, model: pref.model } : null, onToast: hooks.onToast,
         routingEditor: true, onManageModels: () => manageModels(modelBtn.dataset.focusKey),
         ...(task.requires ? { accept: (_p, m) => m.outputs?.[task.requires] === true, allowCustom: false, emptyLabel } : {}),
@@ -516,7 +520,7 @@ export async function openRoutesEditor(hooks = {}) {
     if (pref?.provider) { const shown = providerMeta(displayProvider(pref)); const mark = el('span', 'asst-icon'); mark.setAttribute('aria-hidden', 'true'); mark.innerHTML = shown.icon; mark.style.color = shown.color; modelBtn.prepend(mark); }
     modelCell.append(modelBtn);
     const source = el('span', 'asst-routes-source');
-    let sourceText = pref ? tr('assistant.routes.source.yours', 'Your choice') : tr('assistant.routes.source.default', 'Assistant chooses');
+    let sourceText = pref ? tr('assistant.routes.source.yours', 'Your choice') : automatic;
     source.dataset.source = issue === 'disabled' ? 'disabled' : issue ? 'incapable' : pref ? 'yours' : 'default';
     if (issue) { sourceText = tr(`assistant.routes.issueLabel.${issue}`, tr('assistant.routes.issueLabel.unverified', 'Unverified')); source.setAttribute('data-tooltip', issueText(issue, task)); }
     const edited = own(changes().preferences || {}, task.id); source.dataset.edited = String(edited);

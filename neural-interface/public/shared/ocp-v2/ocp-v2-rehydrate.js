@@ -318,7 +318,7 @@ export async function rehydratePanelSession(store, api, {
   const s = store.getState();
   out.live = await rehydrateSessionState(store, api, {
     sessionId,
-    cwd: s.cwd || s.sessionInfo?.directory || undefined,
+    cwd: s.sessionInfo?.directory || s.sessionInfo?.info?.directory || s.cwd || undefined,
     hasPanel,
     isDescendant,
     isCurrent: current,

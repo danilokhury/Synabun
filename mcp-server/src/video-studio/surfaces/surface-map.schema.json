@@ -1,0 +1,288 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://synabun.ai/schemas/video-studio/surface-map.schema.json",
+  "title": "Video Studio surface map",
+  "description": "The selectors, flows, models, costs and limits of every surface, as data (D10). Mirrors SurfaceMap in ../contracts.ts; docs/video-studio/PLAN.md → Contracts → Surface map schema. A surface's named sections hold targets and flows of its own shape; only what every slice relies on is fixed here. surface-map.override.json in the data home is an RFC 7396 merge patch over this file and is validated after the merge.",
+  "type": "object",
+  "required": ["schema", "schemaVersion", "mapVersion", "checkedAt", "probeCodes", "fallbackOrder", "surfaces"],
+  "additionalProperties": false,
+  "properties": {
+    "$comment": { "type": "string" },
+    "schema": { "const": "synabun.video-studio.surface-map" },
+    "schemaVersion": { "const": 1 },
+    "mapVersion": { "type": "string", "pattern": "^\\d{4}\\.\\d{2}\\.\\d{2}-\\d+$" },
+    "checkedAt": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+    "checkedWith": {
+      "type": "object",
+      "required": ["browser", "locale"],
+      "additionalProperties": false,
+      "properties": {
+        "browser": { "enum": ["extension", "morelogin", "chromium"] },
+        "browserApp": { "type": "string" },
+        "locale": { "$ref": "#/$defs/locale" },
+        "runs": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "conventions": { "type": "object", "additionalProperties": { "type": "string" } },
+    "probeCodes": { "type": "array", "items": { "$ref": "#/$defs/surfaceCode" }, "uniqueItems": true, "minItems": 1 },
+    "fallbackOrder": {
+      "type": "object",
+      "required": ["image", "video"],
+      "additionalProperties": false,
+      "properties": {
+        "image": { "type": "array", "items": { "$ref": "#/$defs/surfaceId" }, "uniqueItems": true },
+        "video": { "type": "array", "items": { "$ref": "#/$defs/surfaceId" }, "uniqueItems": true },
+        "note": { "type": "string" }
+      }
+    },
+    "surfaces": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/surfaceId" },
+      "additionalProperties": { "$ref": "#/$defs/surface" }
+    }
+  },
+  "$defs": {
+    "surfaceId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,47}$" },
+    "sectionRef": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,47}\\.[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$" },
+    "targetPath": { "type": "string", "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+|\\[\\d+\\])*$" },
+    "locale": { "type": "string", "pattern": "^([a-z]{2}(-[A-Z]{2})?|any)$" },
+    "surfaceCode": {
+      "enum": [
+        "NOT_SIGNED_IN", "QUOTA_EXHAUSTED", "UI_CHANGED", "GENERATION_BLOCKED", "DOWNLOAD_FAILED",
+        "ONBOARDING_REQUIRED", "NEEDS_TRUSTED_INPUT", "NOT_AVAILABLE", "NOT_IMPLEMENTED"
+      ]
+    },
+    "localeText": {
+      "description": "Locale → exact string, or /regex/flags. The page's own locale is tried first, then every other one.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/locale" },
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "selector": {
+      "description": "CSS only; a comma list is a list of fallbacks. No Playwright-only engines (:has-text, text=).",
+      "type": "string",
+      "minLength": 1
+    },
+    "target": {
+      "description": "A named target: a bare CSS selector, or a selector with text for the page's locale (found by evaluate, marked with data-vs, clicked by that attribute).",
+      "oneOf": [
+        { "$ref": "#/$defs/selector" },
+        {
+          "type": "object",
+          "anyOf": [
+            { "required": ["selector"] },
+            { "required": ["label"] },
+            { "required": ["text"] },
+            { "required": ["labelStartsWith"] }
+          ],
+          "properties": {
+            "selector": { "$ref": "#/$defs/selector" },
+            "label": { "$ref": "#/$defs/localeText" },
+            "text": { "$ref": "#/$defs/localeText" },
+            "labelStartsWith": { "$ref": "#/$defs/localeText" }
+          }
+        }
+      ]
+    },
+    "dialogMatch": {
+      "type": "object",
+      "required": ["selector", "text"],
+      "additionalProperties": false,
+      "properties": { "selector": { "$ref": "#/$defs/selector" }, "text": { "$ref": "#/$defs/localeText" } }
+    },
+    "capabilities": {
+      "type": "object",
+      "required": ["image", "imageRefs", "video", "firstFrame", "lastFrame", "audio", "maxRefs", "aspects", "perPrompt"],
+      "additionalProperties": false,
+      "properties": {
+        "image": { "type": "boolean" },
+        "imageRefs": { "type": "boolean" },
+        "video": { "type": "boolean" },
+        "firstFrame": { "type": "boolean" },
+        "lastFrame": { "type": "boolean" },
+        "audio": { "type": "boolean" },
+        "maxRefs": { "oneOf": [{ "type": "null" }, { "type": "integer", "minimum": 0 }] },
+        "aspects": { "type": "array", "items": { "type": "string", "pattern": "^\\d{1,2}:\\d{1,2}$" }, "uniqueItems": true },
+        "perPrompt": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "uniqueItems": true },
+        "clipSeconds": { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0 }, "minItems": 1 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "fps": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "neverClickEntry": {
+      "oneOf": [
+        { "$ref": "#/$defs/selector" },
+        {
+          "type": "object",
+          "anyOf": [{ "required": ["selector"] }, { "required": ["text"] }],
+          "additionalProperties": false,
+          "properties": { "selector": { "$ref": "#/$defs/selector" }, "text": { "$ref": "#/$defs/localeText" } }
+        }
+      ]
+    },
+    "modelOption": {
+      "type": "object",
+      "required": ["label"],
+      "additionalProperties": false,
+      "properties": {
+        "label": { "type": "string", "minLength": 1 },
+        "lengths": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0 } }] },
+        "resolution": { "type": "array", "items": { "type": "string" } },
+        "firstFrame": { "type": ["boolean", "string"] },
+        "lastFrame": { "type": ["boolean", "string"] },
+        "ingredients": { "type": ["boolean", "string"] },
+        "extend": { "type": "boolean" },
+        "credits": { "type": "object", "additionalProperties": { "type": "number", "minimum": 0 } },
+        "perDay": { "type": "object", "additionalProperties": { "type": ["number", "string"] } },
+        "retiring": { "type": "string" },
+        "documented": { "type": "boolean" }
+      }
+    },
+    "downloadMethod": { "enum": ["video-src-range-fetch", "fetch-tee", "downloads-folder-matched", "canvas-preview", "cli-file"] },
+    "surface": {
+      "type": "object",
+      "required": ["kind", "status", "capabilities"],
+      "anyOf": [{ "required": ["neverClick"] }, { "required": ["inherits"] }],
+      "properties": {
+        "kind": { "enum": ["browser", "computer", "cli", "api"] },
+        "media": { "enum": ["image", "video"] },
+        "status": { "enum": ["verified", "needs-trusted-input", "not-available", "not-signed-in", "declared"] },
+        "inherits": { "$ref": "#/$defs/surfaceId" },
+        "capabilities": { "$ref": "#/$defs/capabilities" },
+        "verified": { "type": "array", "items": { "type": "string" } },
+        "documented": { "type": "array", "items": { "type": "string" } },
+        "unverified": { "type": "array", "items": { "type": "string" } },
+        "note": { "type": "string" },
+        "entry": {
+          "type": "object",
+          "required": ["url"],
+          "properties": {
+            "url": { "type": "string", "pattern": "^https://" },
+            "hosts": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+            "signedOutHosts": { "type": "array", "items": { "type": "string" } },
+            "aliases": { "type": "array", "items": { "type": "string", "pattern": "^https://" } }
+          }
+        },
+        "composer": {
+          "type": "object",
+          "properties": {
+            "editor": { "$ref": "#/$defs/target" },
+            "expand": {
+              "type": "object",
+              "required": ["when", "target"],
+              "additionalProperties": false,
+              "properties": {
+                "when": { "$ref": "#/$defs/selector" },
+                "target": { "$ref": "#/$defs/targetPath" }
+              }
+            },
+            "send": { "$ref": "#/$defs/target" },
+            "toolsButton": { "$ref": "#/$defs/target" },
+            "addMenu": { "$ref": "#/$defs/target" },
+            "clear": { "$ref": "#/$defs/target" },
+            "addElements": { "$ref": "#/$defs/target" },
+            "placeholder": { "$ref": "#/$defs/localeText" }
+          }
+        },
+        "models": {
+          "type": "object",
+          "properties": {
+            "picker": { "type": ["string", "null"] },
+            "options": { "type": "array", "items": { "$ref": "#/$defs/modelOption" } },
+            "preferred": { "type": "array", "items": { "type": "string" } },
+            "found": { "type": "string" },
+            "reported": { "type": "string" },
+            "note": { "type": "string" }
+          }
+        },
+        "submit": {
+          "type": "object",
+          "properties": {
+            "inherits": { "$ref": "#/$defs/sectionRef" },
+            "needsVisible": { "type": "boolean" },
+            "needsTrustedInput": { "type": "boolean" },
+            "target": { "$ref": "#/$defs/targetPath" }
+          }
+        },
+        "download": {
+          "type": "object",
+          "properties": {
+            "needsVisible": { "type": "boolean" },
+            "capture": {
+              "type": "object",
+              "required": ["method"],
+              "properties": {
+                "method": { "anyOf": [{ "$ref": "#/$defs/downloadMethod" }, { "const": "unverified" }] },
+                "rangeBytes": { "type": "integer", "minimum": 1, "maximum": 700000 },
+                "contentTypes": { "type": "array", "items": { "type": "string" } },
+                "urlPattern": { "type": "string" }
+              }
+            },
+            "fallback": { "type": "array", "items": { "$ref": "#/$defs/downloadMethod" } },
+            "fileNamePattern": { "type": "string" },
+            "provenance": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "c2pa": { "type": "boolean" }, "visibleWatermark": { "type": "boolean" } }
+            }
+          }
+        },
+        "quota": {
+          "type": "object",
+          "properties": {
+            "inherits": { "$ref": "#/$defs/sectionRef" },
+            "unit": { "enum": ["percent", "credits", "count", "unknown"] },
+            "url": { "type": "string", "pattern": "^https://" },
+            "exhaustedAt": { "type": "number" },
+            "measured": { "type": "object" }
+          }
+        },
+        "dismissible": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "match", "button", "why"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "match": { "$ref": "#/$defs/dialogMatch" },
+              "button": { "$ref": "#/$defs/localeText" },
+              "why": { "type": "string" }
+            }
+          }
+        },
+        "ownerConsent": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "match"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "match": { "$ref": "#/$defs/dialogMatch" },
+              "note": { "type": "string" }
+            }
+          }
+        },
+        "neverClick": { "type": "array", "items": { "$ref": "#/$defs/neverClickEntry" } },
+        "probe": {
+          "type": "object",
+          "properties": {
+            "required": { "type": "array", "items": { "$ref": "#/$defs/targetPath" }, "minItems": 1 },
+            "answer": { "type": "string" },
+            "command": { "type": "array", "items": { "type": "string" } }
+          },
+          "additionalProperties": {
+            "description": "Targets checked after a step (afterToolsMenu, afterMode, …), or a CLI probe's fields.",
+            "anyOf": [{ "type": "array", "items": { "$ref": "#/$defs/targetPath" } }, { "type": "string" }]
+          }
+        },
+        "implemented": { "type": "object", "additionalProperties": { "type": "boolean" } },
+        "recaptcha": { "type": "boolean" }
+      }
+    }
+  }
+}

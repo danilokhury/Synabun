@@ -81,7 +81,7 @@ export const ADMIN_ONLY_PREFIXES = Object.freeze([
   '/api/skills-studio/v2/installations', '/api/skills-studio/v2/migrations', '/api/skills-studio/v2/config',
   // Agent definitions (their instructions, what they may touch) and their runs: the owner's (lib/agents-studio-api.js
   // refuses guests on every route on its own too). The Assistant and agents reach it with their own headers.
-  '/api/agents-studio',
+  '/api/agents-studio', '/api/video-studio',
   '/api/tunnel/start', '/api/tunnel/stop',
   '/api/bridges', '/api/keybinds',
   '/api/cli',

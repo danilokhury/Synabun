@@ -38,7 +38,7 @@ export const AGENT_ACCOUNT_PROVIDERS = Object.freeze(['claude-code', 'codex']);
 export const AGENT_CAPABILITIES = Object.freeze(['read-only', 'workspace', 'full']);
 export const AGENT_PERMISSION_POLICIES = Object.freeze(['auto', 'ask', 'restricted']);
 /** The Assistant's task classes (assistant-router.js TASK_CLASSES; checked equal by the test). */
-export const AGENT_TASK_CLASSES = Object.freeze(['chat', 'quick', 'code', 'complex', 'review', 'research', 'browser', 'computer', 'automation', 'design', 'image_gen', 'video_gen']);
+export const AGENT_TASK_CLASSES = Object.freeze(['chat', 'quick', 'code', 'complex', 'review', 'research', 'browser', 'shopping', 'computer', 'automation', 'design', 'image_gen', 'video_gen']);
 export const AGENT_STATUSES = Object.freeze(['draft', 'in_review', 'approved', 'withdrawn']);
 export const AGENT_SCOPE_KINDS = Object.freeze(['global', 'project']);
 /** Who made a revision (lib/skills/library.js AUTHOR_KINDS). Only the owner approves. */

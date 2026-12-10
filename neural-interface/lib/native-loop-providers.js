@@ -19,7 +19,8 @@ import { codexReasoningEffort } from './effort-levels.js';
 import { spawn as spawnProcess } from 'node:child_process';
 import { codexStreamMedia, collectCodexMedia, openCodeMediaPart, ownCodexImages } from './assistant-media.js';
 import { browserToolDenial } from './browser-tool-policy.js';
-import { TERMINAL_TOKEN_ENV } from './terminal-tokens.js';
+import { TERMINAL_TOKEN_ENV, scrubTokenText } from './terminal-tokens.js';
+import { redactSecrets } from '../../lib/log-redact.js';
 import { CODEX_BROWSER_POLICY_UNTRUSTED_NOTE, codexBrowserPolicyHook } from './assistant-route-gate-codex.js';
 import { codexWindowsSandbox, codexWindowsSandboxConfig } from './agent-sandbox-elevation.js';
 import { DRAFT_DISALLOWED_TOOLS, DRAFT_TOOLS, codexDraftOptions, draftOpenCodeDecision, draftPreToolUseHook, draftToolDecision, openCodeDraftConfig, resolveDraftConfinement } from './skills/draft-confinement.js';
@@ -1277,6 +1278,211 @@ export async function createClaudeNativeLoopAdapter(options = {}) {
   };
 }
 
+// ── OpenCode retry tracking ──────────────────────────────────────────────────
+//
+// When OpenCode schedules a retry (`session.retry.scheduled`, translated in
+// lib/opencode2-translate.js to `session.status` `{ type: 'retry', attempt, message, next }`),
+// the worker adapter records a sanitized snapshot so callers (agent_status / agent_read once
+// projected onto `runtime.retry`, and in-process watchers such as lib/skills/evals.js) can
+// see why a run is stalling and fail fast instead of waiting out the full timeout.
+//
+// Snapshot shape (`runtime.retry`):
+//   {
+//     attempt: number,       // >= 1 (OpenCode's reported attempt when > 0, else count)
+//     message: string,       // live tokens scrubbed + secrets redacted, single-line, <= OPENCODE_RETRY_MESSAGE_MAX
+//     nextAt: string | null, // ISO-8601 timestamp of the next scheduled try, or null
+//     count: number,         // total retry events recorded for this run (>= 1)
+//     firstAt: string,       // ISO-8601 timestamp of the first retry recorded
+//     lastAt: string,        // ISO-8601 timestamp of the latest retry recorded
+//     pending: boolean,      // true while retrying without a completed turn result; false once recovered
+//   }
+//
+// How callers watch or read retries in-process (e.g. lib/skills/evals.js):
+//   - Polling a dispatcher view: `openCodeRunRetry(dispatcher.get(runId))` reads
+//     `view.runtime.retry` first, falling back to the bounded live store by `view.runId`.
+//   - Direct by runId: `openCodeRunRetry(runId)`.
+//   - Event-driven wakeup: `const stop = watchOpenCodeRetries(runId, (retry, meta) => { ... })`
+//     (pass `{ replay: true }` to receive an already-recorded snapshot immediately; pass `'*'`
+//     to watch every run).
+//   - Via `NativeLoopRuntime.subscribe`: provider events with `provider === 'opencode'` and
+//     `eventType === OPENCODE_RETRY_EVENT` (`'synabun.retry'`), carrying `event.retry`.
+export const OPENCODE_RETRY_MESSAGE_MAX = 300;
+export const OPENCODE_RETRY_EVENT = 'synabun.retry';
+const MAX_TRACKED_RETRY_RUNS = 200;
+const MAX_LIVE_RETRY_NOTES = 3;
+
+const openCodeRetryStore = new Map();     // runId → { retry, sessionId }
+const openCodeRetryWatchers = new Map();  // runId | '*' → Set<Function>
+
+function retryIso(value) {
+  if (value === undefined || value === null || value === '') return null;
+  let ms = NaN;
+  if (typeof value === 'number') ms = value;
+  else if (typeof value === 'string') {
+    const asNum = Number(value);
+    ms = Number.isFinite(asNum) ? asNum : Date.parse(value);
+  }
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const date = new Date(ms);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+function retryNowIso(nowMs) {
+  const ms = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const date = new Date(ms);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : new Date().toISOString();
+}
+
+/** Scrub live run tokens first, then generic secret shapes BEFORE clipping so a cut never leaves half a key. */
+export function sanitizeOpenCodeRetryMessage(raw, max = OPENCODE_RETRY_MESSAGE_MAX) {
+  const cap = Math.max(16, Math.floor(Number(max) || OPENCODE_RETRY_MESSAGE_MAX));
+  const scrubbed = redactSecrets(scrubTokenText(String(raw ?? '')));
+  const text = scrubbed.replace(/\s+/g, ' ').trim();
+  if (!text) return 'Retrying';
+  return text.length > cap ? `${text.slice(0, cap - 1)}…` : text;
+}
+
+/** Fold one `session.status` retry payload into the prior retry snapshot (or null when not a retry status). */
+export function nextOpenCodeRetryState(prev, status, nowMs = Date.now()) {
+  if (!status || typeof status !== 'object' || status.type !== 'retry') return null;
+  const at = retryNowIso(nowMs);
+  const count = (Number(prev?.count) || 0) + 1;
+  const rawAttempt = Number(status.attempt);
+  const attempt = Number.isFinite(rawAttempt) && rawAttempt > 0 ? Math.floor(rawAttempt) : count;
+  return {
+    attempt,
+    message: sanitizeOpenCodeRetryMessage(status.message),
+    nextAt: retryIso(status.next ?? status.at),
+    count,
+    firstAt: typeof prev?.firstAt === 'string' && prev.firstAt ? prev.firstAt : at,
+    lastAt: at,
+    pending: true,
+  };
+}
+
+/**
+ * Format a retry snapshot for `entry.notes` / `entry.error` (`{ ended: true }`) or transcript tail lines
+ * (`{ ended: false }`, default). Always scrubs and clips the message.
+ */
+export function formatOpenCodeRetryNote(retry, { ended = false } = {}) {
+  if (!retry || typeof retry !== 'object') return '';
+  const count = Math.max(1, Math.floor(Number(retry.count) || 1));
+  const attempt = Math.max(1, Math.floor(Number(retry.attempt) || count));
+  const message = sanitizeOpenCodeRetryMessage(retry.message);
+  if (ended) {
+    return `OpenCode ended without a result while retrying (attempt ${attempt}, ${count} ${count === 1 ? 'retry' : 'retries'}): ${message}`;
+  }
+  const next = typeof retry.nextAt === 'string' && retry.nextAt ? `, next ${retry.nextAt}` : '';
+  return `retrying (attempt ${attempt}${next}): ${message}`;
+}
+
+/** Stateful retry tracker for one OpenCode worker run. Pure (no I/O). */
+export function createOpenCodeRetryTracker({ now = Date.now, onChange = null } = {}) {
+  let state = null;
+  let notedEndCount = 0;
+  const clone = () => (state ? { ...state } : null);
+  const notify = () => {
+    if (typeof onChange !== 'function' || !state) return;
+    try { onChange({ ...state }); } catch { /* observers never break a run */ }
+  };
+  return {
+    /** Record a `session.status` retry event; returns the updated snapshot, or null for non-retry events. */
+    observe(eventType, event) {
+      if (!/^session[.:]status$/i.test(String(eventType || ''))) return null;
+      const next = nextOpenCodeRetryState(state, event?.status, now());
+      if (!next) return null;
+      state = next;
+      notify();
+      return clone();
+    },
+    /** Clear `pending` (and `nextAt`) once a turn completes with a result or a new turn begins; preserves counts. */
+    clearPending() {
+      if (!state || !state.pending) return clone();
+      state = { ...state, pending: false, nextAt: null };
+      notify();
+      return clone();
+    },
+    /** Return the end-without-result note ONCE for the current pending retry count, else null. */
+    endWithoutResult() {
+      if (!state?.pending || notedEndCount === state.count) return null;
+      notedEndCount = state.count;
+      return formatOpenCodeRetryNote(state, { ended: true });
+    },
+    snapshot: clone,
+  };
+}
+
+function storeOpenCodeRetry(runId, retry, sessionId = null) {
+  if (!runId || !retry) return;
+  if (openCodeRetryStore.has(runId)) openCodeRetryStore.delete(runId);
+  while (openCodeRetryStore.size >= MAX_TRACKED_RETRY_RUNS) {
+    let victim = null;
+    for (const [id, entry] of openCodeRetryStore) {
+      if (!entry.retry?.pending) { victim = id; break; }
+    }
+    openCodeRetryStore.delete(victim ?? openCodeRetryStore.keys().next().value);
+  }
+  const saved = { ...retry };
+  openCodeRetryStore.set(runId, { retry: saved, sessionId: sessionId || null });
+  const meta = { runId, sessionId: sessionId || null };
+  for (const key of [runId, '*']) {
+    const group = openCodeRetryWatchers.get(key);
+    if (!group) continue;
+    for (const listener of [...group]) {
+      try { listener({ ...saved }, meta); } catch { /* observers never break a run */ }
+    }
+  }
+}
+
+/**
+ * Latest recorded OpenCode retry snapshot for a dispatcher run view (`view.runtime.retry`, falling back
+ * to the bounded in-process store by `view.runId`) or a `runId` string. Returns a shallow copy, or null.
+ */
+export function openCodeRunRetry(runOrId) {
+  if (!runOrId) return null;
+  if (typeof runOrId === 'object') {
+    const projected = runOrId.runtime?.retry;
+    if (projected && typeof projected === 'object') return { ...projected };
+    const id = typeof runOrId.runId === 'string' && runOrId.runId ? runOrId.runId : null;
+    if (!id) return null;
+    const held = openCodeRetryStore.get(id)?.retry;
+    return held ? { ...held } : null;
+  }
+  const id = String(runOrId);
+  if (!id) return null;
+  const held = openCodeRetryStore.get(id)?.retry;
+  return held ? { ...held } : null;
+}
+
+/**
+ * Subscribe to OpenCode retry snapshots for `runId` (or `'*'` for every run).
+ * Callback: `(retry, { runId, sessionId }) => void`. Pass `{ replay: true }` to receive an
+ * already-recorded snapshot synchronously. Returns an unsubscribe function.
+ */
+export function watchOpenCodeRetries(runId, listener, { replay = false } = {}) {
+  const key = String(runId || '');
+  if (!key || typeof listener !== 'function') return () => {};
+  let group = openCodeRetryWatchers.get(key);
+  if (!group) { group = new Set(); openCodeRetryWatchers.set(key, group); }
+  group.add(listener);
+  if (replay) {
+    if (key === '*') {
+      for (const [id, entry] of openCodeRetryStore) {
+        if (entry?.retry) { try { listener({ ...entry.retry }, { runId: id, sessionId: entry.sessionId }); } catch {} }
+      }
+    } else {
+      const entry = openCodeRetryStore.get(key);
+      if (entry?.retry) { try { listener({ ...entry.retry }, { runId: key, sessionId: entry.sessionId }); } catch {} }
+    }
+  }
+  return () => {
+    const current = openCodeRetryWatchers.get(key);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) openCodeRetryWatchers.delete(key);
+  };
+}
+
 /** Use a loop-owned OpenCode serve while retaining one native session. */
 export async function createOpenCodeNativeLoopAdapter(options = {}) {
   const {
@@ -1295,7 +1501,7 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
     // SynaBun's own port, the run's own serve port and the band SynaBun keeps for its serves (a guarded worker's shell
     // may call none of them).
     guardMode = WORKER_GUARD_DEFAULT, scratchDir = null, serverPort = null, localPortRange = null, servePort = null,
-    onNote = null,
+    onNote = null, onRetry = null, now = Date.now,
   } = options;
   if (!client?.session?.create || (!client?.session?.promptAsync && !client?.session?.prompt)) {
     throw new Error('OpenCode native loop requires an isolated SDK client');
@@ -1382,6 +1588,33 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
   };
   const eventSource = client.onEvent ? client : client.event;
   let sessionId = null;
+  const retryKey = typeof runId === 'string' && runId ? runId : null;
+  if (retryKey && !options.resumeSessionId) openCodeRetryStore.delete(retryKey);
+  const liveRetryMessages = new Set();
+  let sawAssistantOutputSinceRetry = false;
+  let textBeforeRetry = '';
+  const retries = createOpenCodeRetryTracker({
+    now: typeof now === 'function' ? now : Date.now,
+    onChange: (snapshot) => {
+      if (retryKey) storeOpenCodeRetry(retryKey, snapshot, sessionId);
+      if (typeof onRetry === 'function') {
+        try { onRetry({ ...snapshot }); } catch { /* observers never break a run */ }
+      }
+    },
+  });
+  const clearPendingRetry = () => {
+    const wasPending = retries.snapshot()?.pending === true;
+    const cleared = retries.clearPending();
+    if (wasPending && cleared) {
+      onEvent({ provider: 'opencode', runId, eventType: OPENCODE_RETRY_EVENT, event: { type: OPENCODE_RETRY_EVENT, sessionID: sessionId, retry: cleared } });
+    }
+    return cleared;
+  };
+  const noteEndedWithoutResult = () => {
+    const note = retries.endWithoutResult();
+    if (note) { try { onNote?.(note); } catch {} }
+    return note;
+  };
   // Assistant text assembled from the SSE stream (message.updated gives roles,
   // message.part.updated gives text parts keyed by message id, message.part.delta
   // the text a part grows by between them).
@@ -1477,8 +1710,20 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
     if (!turn || turn.mode !== 'async' || turn.sent === false || turn.settled || turn.finishing) return;
     turn.finishing = true;
     fetchAssistantText()
-      .then((text) => settleActiveTurn(null, { text, result: { text }, ...turnMedia() }))
-      .catch(() => settleActiveTurn(null, { text: '', result: { text: '' }, ...turnMedia() }));
+      .then((text) => {
+        if (turn.settled) return;
+        const media = turnMedia();
+        if (sawAssistantOutputSinceRetry || media.media?.length || (text && text !== textBeforeRetry)) clearPendingRetry();
+        else noteEndedWithoutResult();
+        settleActiveTurn(null, { text, result: { text }, ...media });
+      })
+      .catch(() => {
+        if (turn.settled) return;
+        const media = turnMedia();
+        if (sawAssistantOutputSinceRetry || media.media?.length) clearPendingRetry();
+        else noteEndedWithoutResult();
+        settleActiveTurn(null, { text: '', result: { text: '' }, ...media });
+      });
   };
   const unsubscribe = eventSource?.onEvent?.((envelope) => {
     const event = envelope?.event || {};
@@ -1495,9 +1740,31 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
       }
       return;
     }
-    if (/^message[.:]updated$/i.test(eventType)) rememberMessage(event.info || event.message?.info || null);
-    if (/^message[.:]part[.:]updated$/i.test(eventType)) { rememberPart(event.part || null); rememberPermissionTool(event.part); noteCodeModeCall(event.part); }
-    if (/^message[.:]part[.:]delta$/i.test(eventType)) rememberDelta(event);
+    if (/^message[.:]updated$/i.test(eventType)) {
+      const info = event.info || event.message?.info || null;
+      rememberMessage(info);
+      if (info?.role === 'assistant' && Number(info?.tokens?.output) > 0) sawAssistantOutputSinceRetry = true;
+    }
+    if (/^message[.:]part[.:]updated$/i.test(eventType)) {
+      const part = event.part || null;
+      rememberPart(part);
+      rememberPermissionTool(part);
+      noteCodeModeCall(part);
+      if (part?.messageID && messageRoles.get(part.messageID) !== 'user') {
+        if ((part.type === 'text' && typeof part.text === 'string' && part.text.trim().length > 0)
+          || (part.type === 'tool' && (part.state?.status === 'running' || part.state?.status === 'completed'))
+          || part.type === 'file') {
+          sawAssistantOutputSinceRetry = true;
+        }
+      }
+    }
+    if (/^message[.:]part[.:]delta$/i.test(eventType)) {
+      rememberDelta(event);
+      const deltaMid = event?.partID ? textPartMessages.get(event.partID) : null;
+      if (deltaMid && messageRoles.get(deltaMid) !== 'user' && (!event.field || event.field === 'text') && typeof event.delta === 'string' && event.delta.trim().length > 0) {
+        sawAssistantOutputSinceRetry = true;
+      }
+    }
     if (/question\.asked/i.test(eventType)) {
       const requestID = event.id || event.requestID;
       if (requestID && !held && permissionBroker?.request && client.question?.reply) {
@@ -1557,13 +1824,33 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
       onEvent({ provider: 'opencode', runId, eventType, event, steerEcho: true });
       return;
     }
+    if (ownsTurnEvent && /^session[.:]status$/i.test(eventType) && event.status?.type === 'retry') {
+      sawAssistantOutputSinceRetry = false;
+      textBeforeRetry = latestAssistantText();
+      const snapshot = retries.observe(eventType, event);
+      if (snapshot) {
+        if (!liveRetryMessages.has(snapshot.message) && liveRetryMessages.size < MAX_LIVE_RETRY_NOTES) {
+          liveRetryMessages.add(snapshot.message);
+          try { onNote?.(`OpenCode retrying: ${snapshot.message}`); } catch {}
+        }
+        const safeEvent = { ...event, status: { ...event.status, message: snapshot.message } };
+        onEvent({ provider: 'opencode', runId, eventType, event: safeEvent });
+        onEvent({ provider: 'opencode', runId, eventType: OPENCODE_RETRY_EVENT, event: { type: OPENCODE_RETRY_EVENT, sessionID: sessionId, retry: snapshot } });
+        return;
+      }
+    }
     if (ownsTurnEvent && /^session[.:]idle$/i.test(eventType)) finishTurnWithText();
     if (ownsTurnEvent && /^session[.:]error$/i.test(eventType)) {
-      const detail = providerErrorMessage(
+      const rawDetail = providerErrorMessage(
         event.error || event.info?.error || event.data?.error || event,
-        'OpenCode session failed',
+        '',
       );
-      settleActiveTurn(new Error(String(detail)));
+      const pending = retries.snapshot();
+      const retryNote = pending?.pending ? noteEndedWithoutResult() : null;
+      const detail = rawDetail || retryNote || (pending?.pending ? formatOpenCodeRetryNote(pending, { ended: true }) : 'OpenCode session failed');
+      const err = new Error(String(detail));
+      if (pending?.pending) err.retry = pending;
+      settleActiveTurn(err);
     }
     onEvent({ provider: 'opencode', runId, eventType, event });
   }) || (() => {});
@@ -1611,6 +1898,8 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
   return {
     identity: () => ({ providerSessionId: sessionId }),
     isAlive: () => alive,
+    /** Latest sanitized OpenCode retry snapshot `{ attempt, message, nextAt, count, firstAt, lastAt, pending }`, or null. */
+    retry: () => retries.snapshot(),
     describe: () => ({ provider: 'opencode', permissionPolicy, capability, askMode, ...(held ? { confinement: held.kind, root: held.root, ...(evaluated ? { role: evaluated.role } : {}) } : {}), ...(guard ? { guard: { mode: guard.mode, capability: guard.capability, writable: [...guard.writable] } } : {}) }),
     /** { children(sessionId) → sessions, messages(sessionId) → [{ info }] } on this run's own serve. */
     usageFetchers: () => ({
@@ -1684,10 +1973,22 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
         activeTurn = turn;
         try {
           await checkReady();
+          clearPendingRetry();
+          sawAssistantOutputSinceRetry = false;
+          textBeforeRetry = latestAssistantText();
           turn.sent = true;
           const response = await client.session.promptAsync(request);
           validateResponse(response);
           return await completion;
+        } catch (error) {
+          if (error?.message !== 'steered') {
+            const pending = retries.snapshot();
+            if (pending?.pending) {
+              noteEndedWithoutResult();
+              if (error && typeof error === 'object' && !error.retry) error.retry = pending;
+            }
+          }
+          throw error;
         } finally {
           if (activeTurn === turn) activeTurn = null;
           activeAbort = null;
@@ -1698,11 +1999,26 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
       activeTurn = turn;
       try {
         await checkReady();
+        clearPendingRetry();
+        sawAssistantOutputSinceRetry = false;
+        textBeforeRetry = latestAssistantText();
         const response = await client.session.prompt(request);
         validateResponse(response);
         const text = extractOpenCodeText(response);
         const replyParts = Array.isArray(response?.data?.parts) && response?.data?.info?.role !== 'user' ? response.data.parts : [];
-        return { providerSessionId: sessionId, text, result: { text }, ...turnMedia(replyParts) };
+        const media = turnMedia(replyParts);
+        if (sawAssistantOutputSinceRetry || media.media?.length || (text && text !== textBeforeRetry)) clearPendingRetry();
+        else noteEndedWithoutResult();
+        return { providerSessionId: sessionId, text, result: { text }, ...media };
+      } catch (error) {
+        if (error?.message !== 'steered') {
+          const pending = retries.snapshot();
+          if (pending?.pending) {
+            noteEndedWithoutResult();
+            if (error && typeof error === 'object' && !error.retry) error.retry = pending;
+          }
+        }
+        throw error;
       } finally {
         if (activeTurn === turn) activeTurn = null;
         activeAbort = null;
@@ -1712,8 +2028,12 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
       // Only a turn the serve already has ends there with an echo (a prompt not sent yet has nothing to stop).
       const sentTurn = !!activeTurn && (activeTurn.mode === 'sync' || activeTurn.sent);
       steerEcho = reason === 'steered' && sentTurn ? { until: Date.now() + 10_000, error: false } : null;
-      if (activeAbort) activeAbort.abort(asAbortError(reason));
-      settleActiveTurn(asAbortError(reason));
+      const pending = reason === 'steered' ? null : retries.snapshot();
+      if (pending?.pending) noteEndedWithoutResult();
+      const abortErr = asAbortError(reason);
+      if (pending?.pending) abortErr.retry = pending;
+      if (activeAbort) activeAbort.abort(abortErr);
+      settleActiveTurn(abortErr);
       try {
         // A worker's or a loop's stop ends its run whatever OpenCode answers, so a command in the background it
         // cannot end is given up on with `force` (Stop anyway, lib/opencode2-client.js): still removed in the
@@ -1731,8 +2051,12 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
     },
     async dispose() {
       alive = false;
-      if (activeAbort) activeAbort.abort(asAbortError('disposed'));
-      settleActiveTurn(asAbortError('disposed'));
+      const pending = retries.snapshot();
+      if (pending?.pending) noteEndedWithoutResult();
+      const disposeErr = asAbortError('disposed');
+      if (pending?.pending) disposeErr.retry = pending;
+      if (activeAbort) activeAbort.abort(disposeErr);
+      settleActiveTurn(disposeErr);
       try { unsubscribe(); } catch {}
       await settleWithin(release());
     },

@@ -45,12 +45,13 @@ import { AGENT_DENSITY_LABELS, DEFAULT_AGENT_DENSITY, maxWorkers, normalizeAgent
 import { splitTitle } from '../agents/split.js';
 import { sessionRecipient } from '../coordination/store.js';
 import {
-  PEER_NOTICE, TEAM_ACTION_KINDS, TEAM_MESSAGE_KINDS, conflictFollowUp, peerMessagesText, teamBrief, testsFailedFollowUp,
+  PEER_NOTICE, TEAM_ACTION_KINDS, TEAM_MESSAGE_KINDS, conflictFollowUp, peerMessagesText, reopenFollowUp, teamBrief, testsFailedFollowUp,
   unresolvedFollowUp,
 } from './brief.js';
 import {
   BRANCH_PREFIX, INTEGRATION_SLICE_ID, worktreePath, branchName, integrationBranchName, isTeamSlug, normalizeRelPath, normalizeTeamPlan, pathOwner, validateTeamPlan,
 } from './schema.js';
+import { GROUP_JOIN_LIMITS } from './integration.js';
 import { TERMINAL_TEAM_STATES } from './state.js';
 import { TEAM_TEST_TIMEOUT_MS } from './test-runner.js';
 import { testCommandOf } from './worktrees.js';
@@ -60,6 +61,9 @@ export const TEAM_EVENTS = Object.freeze({
   team_started:    { kind: 'team.started',          priority: 'low',      mailbox: false },
   slice_started:   { kind: 'team.slice_started',    priority: 'low',      mailbox: false },
   slice_done:      { kind: 'team.slice_done',       priority: 'low',      mailbox: false },
+  // The lead reopened a joined slice for a new worker (agent_team reopen). Its re-join is the normal `integrated`,
+  // which then reaches the lead's mailbox (the lead asked for that work).
+  slice_reopened:  { kind: 'team.slice_reopened',   priority: 'low',      mailbox: false },
   integrated:      { kind: 'team.integrated',       priority: 'low',      mailbox: false },
   // Sent back to the slice's worker: logged. Once the retries are used up (`final`), critical and told.
   conflict:        { kind: 'team.conflict',         priority: 'normal',   mailbox: false },
@@ -108,7 +112,11 @@ export const TEAM_SCHEDULER_LIMITS = Object.freeze({
   /** The status answer's timeline. */
   timeline: 100,
   titleChars: 80,
+  /** The lead's task of a reopen (agent_team reopen). */
+  reopenTaskChars: 8000,
 });
+/** A reopen whose worker has not joined the slice again yet. */
+const REOPEN_ACTIVE = new Set(['pending', 'working']);
 
 const iso = (ms) => new Date(ms).toISOString();
 const isObject = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -118,6 +126,38 @@ const clip = (value, max) => {
 };
 const refuse = (code, message, extra = {}) => ({ ok: false, code, message, ...extra });
 const slugOf = (value, max = 30) => String(value || '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, max).replace(/-+$/, '');
+
+/** The gate records both ID lists even when a command error stops it before the baseline. */
+function currentTestVerdict(tests, journal) {
+  return tests?.ok === false && Array.isArray(tests.newFailureIds) && Array.isArray(tests.knownFailureIds) &&
+    JSON.stringify(tests.command) === JSON.stringify(journal.testCommand) &&
+    (tests.baselineCommit === journal.baseCommit || (!tests.baselineCommit && !!tests.error));
+}
+
+/**
+ * The gate refused a join only because a failing test could not be confirmed: no test failed in two runs that
+ * executed it, and at least one failed once and never ran again (the command stopped before its suite, its file
+ * stopped early). Nothing in such a verdict says the slice broke anything, so there is nothing for its worker to
+ * repair: the lead decides, and `integrate` runs the gate again. An oversized verdict keeps the counts, not the lists.
+ */
+function unconfirmedOnly(tests) {
+  const count = (key) => Number(tests?.failureIdCounts?.[key]) || (Array.isArray(tests?.[`${key}FailureIds`]) ? tests[`${key}FailureIds`].length : 0);
+  return tests?.ok === false && !count('new') && count('unconfirmed') > 0;
+}
+
+/** The lead's one short line about such a verdict: where the chain stopped first, what to do, then the tests. */
+function notConfirmedMessage(sliceId, tests) {
+  const found = isObject(tests.notConfirmed) ? tests.notConfirmed : {};
+  const n = Number(tests.failureIdCounts?.unconfirmed) || tests.unconfirmedFailureIds?.length || Number(found.count) || 0;
+  const reasons = (Array.isArray(found.reasons) ? found.reasons : []).map(String).filter(Boolean);
+  const names = (Array.isArray(found.tests) ? found.tests : []).map(String).filter(Boolean);
+  return [
+    `Slice ${sliceId} was not joined and no worker was sent to repair it: ${n} failing ${n === 1 ? 'test' : 'tests'} could not be confirmed (no second run executed ${n === 1 ? 'it' : 'them'}).`,
+    reasons.length ? `${clip(reasons.join('; '), 230)}.` : (tests.error ? clip(tests.error, 230) : ''),
+    'Its commit and branch are unchanged: agent_team integrate runs the gate on it again.',
+    names.length ? `Not confirmed: ${names.join('; ')}${n > names.length ? `; and ${n - names.length} more` : ''}.` : '',
+  ].filter(Boolean).join(' ');
+}
 
 /**
  * The dispatch settings a team's workers run with, from what `start` was given: only fields a dispatch takes, in
@@ -217,6 +257,14 @@ export function createTeamScheduler({
 
   // ── the scheduler's own record ─────────────────────────────────────────────
   const fileOf = (teamId) => join(dir, `${teamId}.json`);
+  function forgetClosedTeamRoute(record) {
+    if (!record.routeId || !CLOSED_STATUSES.has(record.status)) return;
+    const { routeId, sessionId, teamId } = record;
+    const router = routerOf();
+    try {
+      if (typeof router?.forgetTeamRoute === 'function') router.forgetTeamRoute({ routeId, sessionId, teamId });
+    } catch (error) { say('teams:route-cleanup-failed', { teamId, routeId, error: error?.message || String(error) }); }
+  }
   function save(record) {
     if (removedTeams.has(record.teamId)) return record;
     record.updatedAt = iso(now());
@@ -229,6 +277,7 @@ export function createTeamScheduler({
     } catch (error) {
       say('teams:record-write-failed', { teamId: record.teamId, error: error?.message || String(error) });
     }
+    forgetClosedTeamRoute(record);
     return record;
   }
   function index(record) {
@@ -246,6 +295,7 @@ export function createTeamScheduler({
         if (!isObject(record) || !isTeamSlug(record.teamId) || !isObject(record.slices)) continue;
         records.set(record.teamId, record);
         index(record);
+        forgetClosedTeamRoute(record);
       } catch (error) {
         say('teams:record-unreadable', { file: name, error: error?.message || String(error) });
       }
@@ -359,7 +409,9 @@ export function createTeamScheduler({
   const sliceOfRun = (runId) => (runId ? runIndex.get(String(runId))?.sliceId || null : null);
   function eventView(event) {
     const payload = isObject(event.payload) ? event.payload : {};
-    return { seq: event.seq, id: event.id, at: event.createdAt, event: payload.kind || null, priority: event.priority, sliceId: payload.sliceId || null, runId: event.runId || null, text: payload.text || null, final: payload.final === true, code: payload.code || null };
+    return { seq: event.seq, id: event.id, at: event.createdAt, event: payload.kind || null, priority: event.priority, sliceId: payload.sliceId || null, runId: event.runId || null, text: payload.text || null, final: payload.final === true, code: payload.code || null,
+      // A group join: the slices that were joined (or refused) together.
+      ...(Array.isArray(payload.group) ? { group: payload.group } : {}) };
   }
   function messageView(event) {
     const payload = isObject(event.payload) ? event.payload : {};
@@ -402,6 +454,18 @@ export function createTeamScheduler({
         dirty: at?.dirty ?? null, head: at?.head || entry.head || null,
         cleanup: entry.cleanup || null,
         attempts: { ...(mine.attempts || {}) }, lastReport: mine.lastReport || null,
+        // The lead's last reopen of this slice (agent_team reopen): where it is, and the message that asked for it.
+        reopen: mine.reopen ? { n: mine.reopen.n, status: mine.reopen.status, at: mine.reopen.at, runId: mine.reopen.runId || null, fromMessage: mine.reopen.request?.id || null, joinedAt: mine.reopen.joinedAt || null } : null,
+        // A group join it is part of (agent_team integrate with slice_ids): joined together on one commit with one
+        // test result, or kept for its group after a join that did not go through.
+        group: mine.group ? { sliceIds: [...(mine.group.sliceIds || [])], status: mine.group.status, commit: mine.group.commit || null, at: mine.group.at || null } : null,
+        // Its finished head was taken from its branch after its worker ended (no worker was started for the join).
+        adopted: mine.adopted ? { head: mine.adopted.head || null, at: mine.adopted.at || null, uncommitted: [...(mine.adopted.uncommitted || [])] } : null,
+        // What the journal has of its join: the commit it is on, and the test result of that commit.
+        joined: entry.state === 'integrated' ? {
+          commit: entry.integrationCommit || null, head: entry.integratedHead || null, method: entry.method || null, group: Array.isArray(entry.group) ? entry.group : null,
+          tests: entry.tests ? { ok: entry.tests.ok === true, commit: entry.tests.commit || null, exitCode: entry.tests.exitCode ?? null, at: entry.tests.at ?? null, ...(entry.tests.note ? { note: entry.tests.note } : {}) } : null,
+        } : null,
       };
     });
     let claims = [];
@@ -435,9 +499,15 @@ export function createTeamScheduler({
         branch: integrationBranchName(record.teamId), head: seen?.integration?.head || journal?.integration?.head || null,
         lastGood: journal?.integration?.lastGood || null, moved: seen?.integration?.moved ?? null,
         ready: journal?.state === 'ready' || journal?.state === 'merged',
-        tests: tests ? { ok: tests.ok === true, commit: tests.commit || null, command: tests.command ?? null, at: tests.at || null, exitCode: tests.exitCode ?? null, output: tests.output ? String(tests.output).slice(-2000) : null } : null,
+        tests,
         under: journal?.integrating ? { ...journal.integrating, elapsedMs: Math.max(0, now() - journal.integrating.startedAt) } : null,
         testCommand: journal?.testCommand ?? null,
+        // Group joins asked for so far (integrate with slice_ids): the slices, how often the join failed (one
+        // attempt for the group, none per slice), the commit each slice was joined from, the last report.
+        groups: Object.values(isObject(record.groups) ? record.groups : {}).map((group) => ({
+          sliceIds: [...(group.sliceIds || [])], status: group.status || null, attempts: Number(group.attempts) || 0, commit: group.commit || null,
+          heads: isObject(group.heads) ? group.heads : {}, lastReport: group.lastReport || null,
+        })),
       },
       landing: {
         state: journal?.state === 'merged' ? 'landed' : (record.landing?.refused ? 'refused' : 'none'),
@@ -585,33 +655,65 @@ export function createTeamScheduler({
     const started = await teamStep(record, () => startReady(record));
     return { ok: true, teamId: record.teamId, workflowId: record.workflowId, density: checked.density, setup: made.setup || [], started, team: (await status(record.teamId, { timeline: 20 })) };
   }
+
+  // Teams created before the router persisted approvals can recover one from an accepted slice run.
+  function priorTeamRoute(record) {
+    const { teamId, workflowId, sessionId, routeId } = record;
+    if (!routeId || !OPEN_STATUSES.has(record.status)) return null;
+    for (const { id } of record.plan.slices) {
+      const mine = record.slices[id];
+      if (!mine) continue;
+      for (const runId of mine.runIds?.length ? mine.runIds : [mine.runId]) {
+        const run = runOf(runId);
+        if (run?.team?.teamId !== teamId || run.team.sliceId !== id ||
+            run.workflowId !== workflowId || run.assistantSessionId !== sessionId) continue;
+        const route = run.route;
+        if (route?.status === 'approved' && route.routeId === routeId && route.sessionId === sessionId &&
+            route.target?.kind === 'dispatch' && route.plannedSplit?.flow === 'team') {
+          return { ...route, teamId, workflowId };
+        }
+      }
+    }
+    return null;
+  }
+
   /**
    * Dispatch a worker for a slice. `rework`: the slice has been worked on (a conflict, failed tests, a worker that
    * ended); `task` then says what is left to do, in front of the slice's own task.
    */
-  async function dispatchSlice(record, sliceId, { rework = false, lead = '', resolve = false } = {}) {
+  async function dispatchSlice(record, sliceId, { rework = false, lead: givenLead = '', resolve = false, repairTests = false, reopen = false } = {}) {
     const dispatcher = dispatcherOf();
     const mine = record.slices[sliceId];
     const slice = record.plan.slices.find((each) => each.id === sliceId);
     if (!dispatcher || !mine || !slice) return refuse('DISPATCH_UNAVAILABLE', 'Runs are not available on this server.');
     const runId = newRunId();
-    // The slice's worktree is prepared and its claims are put in the run's name before the worker exists.
+    // The slice's worktree is prepared and its claims are put in the run's name before the worker exists. A reopen
+    // of a joined slice first brings its branch to the integration head (once: a reopen already journaled, which a
+    // restart or a refused dispatch left without a worker, starts like any slice being reworked).
+    const reopening = reopen && sliceStateOf(await journalOf(record.teamId), sliceId) === 'integrated';
     const started = resolve
       ? await teams.resolveInSlice(record.teamId, sliceId, { runId })
-      : await teams.startSlice(record.teamId, sliceId, { runId });
+      : reopening
+        ? await teams.reopenSlice(record.teamId, sliceId, { runId })
+        : await teams.startSlice(record.teamId, sliceId, { runId });
     if (!started.ok) return started;
     const worktree = started.worktree;
     const journal = await journalOf(record.teamId);
-    const brief = teamBrief(journal, sliceId, { title: record.title, worktree, rework: rework || resolve, startCommit: started.startCommit || '' });
+    // `lead` may depend on where the slice started (a reopen names the integration head it was brought to).
+    const lead = typeof givenLead === 'function' ? givenLead(started, journal) : givenLead;
+    const brief = teamBrief(journal, sliceId, { title: record.title, worktree, rework: rework || resolve || reopen, startCommit: started.startCommit || '' });
+    const routeSnapshot = priorTeamRoute(record);
+    if (routeSnapshot) brief.routeSnapshot = routeSnapshot;
     const attempt = (mine.runIds || []).length + 1;
     // A slice that runs as one of the owner's agents runs on what that agent runs on: the team's own provider,
     // model, effort and account are for the slices that name none. (An approved route binds every slice all the same:
     // the router writes its target over the spec after the agent was applied.)
     const { provider: _provider, model: _model, effort: _effort, accountId: _accountId, ...shared } = record.dispatch || {};
     const defaults = slice.agentRef && slice.agentRef !== 'none' ? shared : (record.dispatch || {});
+    // A replacement test worker receives the repair report as its assignment.
+    const task = lead && !repairTests ? `${lead}\n\nYOUR SLICE'S TASK (as first given):\n${slice.task}` : lead || slice.task;
     const spec = {
-      ...defaults,
-      task: lead ? `${lead}\n\nYOUR SLICE'S TASK (as first given):\n${slice.task}` : slice.task,
+      ...defaults, task,
       title: clip(slice.title || `${record.title}: ${sliceId}`, 80),
       cwd: worktree,
       // A slice is confined to its worktree and its own files whatever it is given (lib/worker-confinement.js).
@@ -627,6 +729,8 @@ export function createTeamScheduler({
     };
     mine.runId = runId;
     mine.handledTurn = 0;
+    // A worker has the slice again: what was taken from its branch without one is its to finish now.
+    delete mine.adopted;
     mine.runIds = [...(mine.runIds || []), runId];
     mine.phase = 'dispatched';
     mine.startedAt = iso(now());
@@ -635,8 +739,8 @@ export function createTeamScheduler({
     try {
       const out = await dispatcher.dispatch(spec, { assistantSessionId: record.sessionId, origin: 'assistant', team: brief, runId });
       mine.phase = out.queued ? 'queued' : 'working';
-      await emit(record, 'slice_started', { sliceId, runId, text: `${slice.title || sliceId}${rework || resolve ? ' (sent back)' : ''}${out.queued ? ' (queued for a free slot)' : ''}`, rework: rework || resolve, queued: out.queued === true });
-      return { ok: true, sliceId, runId, queued: out.queued === true, worktree };
+      await emit(record, 'slice_started', { sliceId, runId, text: `${slice.title || sliceId}${reopen ? ' (reopened)' : rework || resolve ? ' (sent back)' : ''}${out.queued ? ' (queued for a free slot)' : ''}`, rework: rework || resolve || reopen, ...(reopen ? { reopened: true } : {}), queued: out.queued === true });
+      return { ok: true, sliceId, runId, queued: out.queued === true, worktree, startCommit: started.startCommit || null, previousHead: started.previousHead || null };
     } catch (error) {
       mine.phase = 'failed';
       mine.lastReport = { code: error?.code || 'DISPATCH_FAILED', message: clip(error?.message || String(error), 600), at: iso(now()) };
@@ -664,20 +768,42 @@ export function createTeamScheduler({
   }
 
   // ── needs attention ────────────────────────────────────────────────────────
-  /** The team cannot go on by itself: say so once, to the session that runs it, as critical. */
-  async function attention(record, { code, sliceId = null, message, report = null, event = 'needs_attention' } = {}) {
-    record.status = 'needs_attention';
-    record.attention = { code, sliceId, message: clip(message, 600), at: iso(now()) };
-    if (sliceId && record.slices[sliceId]) record.slices[sliceId].lastReport = { code, message: clip(message, 600), at: iso(now()), ...(report ? { report } : {}) };
-    await emit(record, event, { sliceId, code, text: message, final: true, ...(report ? { report: reportBrief(report) } : {}) }, { critical: true, mailbox: true });
+  // Status cards and timeline rows show one short line. Keep the named findings ahead of the retry message.
+  function reportMessage(report, message) {
+    const output = report?.tests?.output;
+    if (typeof output !== 'string' || !output) return message;
+    // That message already names the tests and where the chain stopped (notConfirmedMessage).
+    if (unconfirmedOnly(report.tests)) return message;
+    const [head] = output.split('\nOutput tail:', 1);
+    const names = head.split('\n').filter(line => line.startsWith('- [NEW] ')).map(line => line.slice(2));
+    return `${clip(names.length ? names.join(', ') : head, 300)} · ${message}`;
   }
-  /** A report as an event carries it: the files and the test result's end, never whole blobs. */
+  /** The team cannot go on by itself: say so once, to the session that runs it, as critical. */
+  async function attention(record, { code, sliceId = null, message, report = null, event = 'needs_attention', sliceIds = null, detail = {}, plain = false } = {}) {
+    record.status = 'needs_attention';
+    // `plain`: the message names its own findings (a group join's: the group first, then the tests).
+    const summary = clip(plain ? message : reportMessage(report, message), 600);
+    record.attention = { code, sliceId, ...(sliceIds ? { sliceIds: [...sliceIds] } : {}), message: summary, at: iso(now()) };
+    // A group join's trouble is every listed slice's: each shows it, none is singled out.
+    for (const id of sliceIds || (sliceId ? [sliceId] : [])) {
+      if (record.slices[id]) record.slices[id].lastReport = { code, message: summary, at: iso(now()), ...(sliceIds ? { sliceIds: [...sliceIds] } : {}), ...(report ? { report: sliceIds ? reportBrief(report) : report } : {}) };
+    }
+    await emit(record, event, { sliceId, ...(sliceIds ? { sliceIds: [...sliceIds] } : {}), code, text: summary, final: true, ...detail, ...(report ? { report: reportBrief(report) } : {}) }, { critical: true, mailbox: true });
+  }
+  /** A report as an event carries it: the files and the gate's already bounded test report. */
   function reportBrief(report) {
     if (!isObject(report)) return null;
     const out = {};
     if (Array.isArray(report.files)) out.files = report.files.slice(0, 20).map((file) => (isObject(file) ? { path: file.path, owner: file.owner ?? null } : { path: String(file) }));
-    if (isObject(report.tests)) out.tests = { ok: report.tests.ok === true, exitCode: report.tests.exitCode ?? null, timedOut: report.tests.timedOut === true, output: report.tests.output ? String(report.tests.output).slice(-1200) : null };
+    if (isObject(report.tests)) {
+      const { command, ...verdict } = report.tests;
+      out.tests = verdict;
+    }
     for (const key of ['candidate', 'before', 'integrationHead', 'sliceHead', 'integrationBranch', 'stoppedAt']) if (report[key] !== undefined) out[key] = report[key];
+    // A group join: the slices judged together and the commit each was joined from.
+    if (Array.isArray(report.sliceIds)) out.sliceIds = report.sliceIds.slice(0, 6).map(String);
+    if (Array.isArray(report.group)) out.group = report.group.slice(0, 6).map(String);
+    if (isObject(report.heads)) out.heads = Object.fromEntries(Object.entries(report.heads).slice(0, 6).map(([id, head]) => [id, String(head)]));
     if (Array.isArray(report.violations)) out.violations = report.violations.slice(0, 20);
     if (Array.isArray(report.stray)) out.stray = report.stray.slice(0, 20);
     return out;
@@ -685,7 +811,7 @@ export function createTeamScheduler({
 
   // ── a worker's turn ended ──────────────────────────────────────────────────
   /** Send a slice's worker a follow-up; when the worker is gone, a new one takes the slice up with the same text. */
-  async function sendBack(record, sliceId, text, { resolve = false, origin = 'team' } = {}) {
+  async function sendBack(record, sliceId, text, { resolve = false, origin = 'team', repairTests = false } = {}) {
     const dispatcher = dispatcherOf();
     const mine = record.slices[sliceId];
     const run = runOf(mine.runId);
@@ -702,7 +828,7 @@ export function createTeamScheduler({
       }
     }
     // Its worker ended (or cannot take a follow-up): the slice goes to a new one, with what is left to do.
-    const out = await dispatchSlice(record, sliceId, { rework: true, lead: text, resolve });
+    const out = await dispatchSlice(record, sliceId, { rework: true, lead: text, resolve, repairTests });
     return out.ok ? { ok: true, runId: out.runId, via: 'new-worker' } : out;
   }
 
@@ -799,7 +925,8 @@ export function createTeamScheduler({
     mine.attempts = mine.attempts || {};
     const used = Number(mine.attempts[kind]) || 0;
     const event = kind === 'tests' ? 'tests_failed' : 'conflict';
-    mine.lastReport = { code: kind === 'tests' ? 'TESTS_FAILED' : 'CONFLICT', message: clip(message || '', 600), at: iso(now()), ...(report ? { report: reportBrief(report) } : {}) };
+    const summary = reportMessage(report, message || '');
+    mine.lastReport = { code: kind === 'tests' ? 'TESTS_FAILED' : 'CONFLICT', message: clip(summary, 600), at: iso(now()), ...(report ? { report: reportBrief(report) } : {}) };
     if (used >= limits.maxRetries) {
       mine.phase = kind === 'tests' ? 'tests_failed' : 'conflict';
       return await attention(record, {
@@ -811,8 +938,8 @@ export function createTeamScheduler({
     mine.phase = kind === 'tests' ? 'tests_failed' : 'conflict';
     save(record);
     const body = typeof text === 'function' ? text(used + 1) : text;
-    const sent = await sendBack(record, sliceId, body, { resolve });
-    await emit(record, event, { sliceId, runId: mine.runId, attempt: used + 1, of: limits.maxRetries, text: `${clip(message || '', 300)} Sent back to its worker (${sent.ok ? sent.via : 'could not be sent'}).`, ...(report ? { report: reportBrief(report) } : {}) });
+    const sent = await sendBack(record, sliceId, body, { resolve, repairTests: kind === 'tests' });
+    await emit(record, event, { sliceId, runId: mine.runId, attempt: used + 1, of: limits.maxRetries, text: `${clip(summary, 300)} Sent back to its worker (${sent.ok ? sent.via : 'could not be sent'}).`, ...(report ? { report: reportBrief(report) } : {}) });
     if (!sent.ok) await attention(record, { code: sent.code || 'SLICE_NOT_SENT_BACK', sliceId, message: `Slice ${sliceId} could not be sent back to a worker: ${sent.message}`, report });
   }
 
@@ -822,7 +949,20 @@ export function createTeamScheduler({
       mine.phase = 'integrated';
       mine.integratedAt = iso(now());
       mine.lastReport = null;
-      await emit(record, 'integrated', { sliceId: result.sliceId, runId: mine.runId, commit: result.commit, method: result.method, tests: result.tests ? { ok: result.tests.ok === true, exitCode: result.tests.exitCode ?? null } : null, text: `${result.method || 'joined'}${result.tests ? (result.tests.ok ? ', tests passed' : ', tests failed') : ', not tested (no test command)'}` });
+      const tests = result.tests;
+      const outcome = tests?.note || (tests ? (tests.ok ? 'tests passed' : 'tests failed') : 'not tested (no test command)');
+      // A reopened slice joined again: the lead asked for this work, so the lead hears it (the slices that waited
+      // for it are not changed by this: the lead takes them up with integrate).
+      const reopened = REOPEN_ACTIVE.has(mine.reopen?.status) && !result.already;
+      if (reopened) Object.assign(mine.reopen, { status: 'joined', joinedAt: iso(now()), commit: result.commit || null });
+      await emit(record, 'integrated', {
+        sliceId: result.sliceId, runId: mine.runId, commit: result.commit, method: result.method,
+        tests: tests ? { ok: tests.ok === true, exitCode: tests.exitCode ?? null, ...(tests.note ? { note: tests.note } : {}) } : null,
+        text: reopened
+          ? `Reopened slice ${result.sliceId} joined again (${result.method || 'joined'}, ${outcome}). Slices that waited for it are unchanged: take them up with agent_team integrate.`
+          : `${result.method || 'joined'}, ${outcome}`,
+        ...(reopened ? { reopened: true } : {}),
+      }, reopened ? { mailbox: true } : {});
       release(record, result.sliceId, 'team_integrated');
       return;
     }
@@ -848,6 +988,20 @@ export function createTeamScheduler({
       return;
     }
     if (result.code === 'TESTS_FAILED') {
+      const tests = result.report?.tests;
+      if (unconfirmedOnly(tests)) {
+        // No test failed twice: nothing shows the slice at fault, so its worker has nothing to repair. The slice
+        // stays as it is (its commit, its branch, `tests-failed` in the journal) and the lead is told as critical,
+        // with the tests and where the chain stopped. `integrate` runs the gate on the same commit again.
+        mine.phase = 'tests_failed';
+        await attention(record, { code: 'TESTS_NOT_CONFIRMED', sliceId: result.sliceId, message: notConfirmedMessage(result.sliceId, tests), report: result.report, event: 'tests_failed' });
+        return;
+      }
+      if (mine.phase === 'rechecking' && !(tests?.failureIdCounts?.new || tests?.newFailureIds?.length)) {
+        mine.phase = 'tests_failed';
+        await attention(record, { code: 'TEST_RECHECK_FAILED', sliceId: result.sliceId, message: result.message, report: result.report, event: 'tests_failed' });
+        return;
+      }
       const mineRun = runOf(mine.runId);
       // The slice is the worker's again (its claims with it) before it is told: a live worker keeps its run.
       if (runLive(mineRun) && (Number(mine.attempts?.tests) || 0) < limits.maxRetries) {
@@ -868,9 +1022,17 @@ export function createTeamScheduler({
     if (!OPEN_STATUSES.has(record.status)) return null;
     const joinSlice = (teamId, sliceId) => inSlice(record, sliceId, async () => {
       const mine = record.slices[sliceId];
+      // A slice of a group join that did not go through is joined with its group again (or alone, once the lead
+      // says so with integrate): never one by one by itself, which is what the group was for.
+      if (heldForGroup(mine, record)) return { ok: false, skipped: 'group' };
+      // Kept for a group whose other slices were all joined since: there is nothing left to wait for.
+      if (mine.group && mine.group.status !== 'joined') { delete mine.group; save(record); }
+      // A finished head can be rechecked after its worker stopped, including an interrupted run; so can a head
+      // taken from the branch of a slice whose worker ended (mine.adopted).
+      const endedBeforeRecheck = (mine.phase === 'rechecking' || !!mine.adopted) && runOf(mine.runId)?.terminal;
       const isCurrent = () => {
         const run = runOf(mine.runId);
-        return !run || (canFinish(run) && (!mine.handledTurn || run.resultTurn === mine.handledTurn));
+        return !run || (endedBeforeRecheck && run.terminal) || (canFinish(run) && (!mine.handledTurn || run.resultTurn === mine.handledTurn));
       };
       if (!isCurrent()) return { ok: false, skipped: 'worker' };
       const result = await teams.integrate(teamId, sliceId, { isCurrent });
@@ -908,13 +1070,39 @@ export function createTeamScheduler({
     }
     healed(record);
     if (record.status === 'running') await withAllSlices(record, () => startReady(record));
+    await tellGroupWaiting(record);
     return joined;
+  }
+
+  /**
+   * A slice of a group join that did not go through went back to a worker (integrate with slice_id) and is finished
+   * again: it is not joined alone, so the team waits for the lead, who is told once.
+   */
+  async function tellGroupWaiting(record) {
+    if (!OPEN_STATUSES.has(record.status)) return;
+    const reworked = Object.entries(record.slices).filter(([, mine]) => ['rework', 'failed'].includes(mine.group?.status) && heldForGroup(mine, record));
+    if (!reworked.length) return;
+    const journal = await journalOf(record.teamId);
+    for (const [id, mine] of reworked) {
+      const entry = journal?.slices?.[id] || {};
+      if (entry.state !== 'done' || mine.phase !== 'done') continue;
+      // Not sent back by integrate, but finished at a new commit all the same (the lead's hint to its worker).
+      if (mine.group.status === 'failed' && (!mine.group.head || !entry.head || entry.head === mine.group.head)) continue;
+      const members = [...(mine.group.sliceIds || [])];
+      Object.assign(mine.group, { status: 'waiting', at: iso(now()) });
+      save(record);
+      await attention(record, {
+        code: 'GROUP_WAITING', sliceId: id, sliceIds: members, plain: true, detail: { group: members },
+        message: `Slice ${id} is finished again and waits for its group ${members.join(' + ')}: it was not joined by itself. agent_team integrate with slice_ids joins the group together and tests once; integrate with slice_id ${id} joins this slice alone.`,
+      });
+    }
   }
 
   /** What the team needed attention for is settled (the slice joined, or is at work again): it runs on. */
   function healed(record) {
     if (record.status !== 'needs_attention') return;
-    const stuck = Object.values(record.slices).some((mine) => ['failed', 'conflict', 'tests_failed', 'rejected'].includes(mine.phase));
+    // A finished slice that waits for its group is the lead's to join: the team does not run on by itself.
+    const stuck = Object.values(record.slices).some((mine) => ['failed', 'conflict', 'tests_failed', 'rejected'].includes(mine.phase) || mine.group?.status === 'waiting');
     if (stuck) return;
     record.status = 'running';
     record.attention = null;
@@ -960,10 +1148,11 @@ export function createTeamScheduler({
     }
     if (['failed', 'rejected', 'conflict', 'tests_failed'].includes(mine.phase)) return;
     if (run.terminal) {
-      if (state === 'done' && canFinish(run)) return;
+      // Finished by its worker, being rechecked, or taken from its branch after the worker ended: nothing is lost.
+      if (state === 'done' && (canFinish(run) || mine.phase === 'rechecking' || mine.adopted)) return;
       mine.phase = 'failed';
       await attention(record, { code: 'SLICE_WORKER_ENDED', sliceId,
-        message: run.completionReason === 'browser_unavailable' && run.error ? run.error : `The worker of slice ${sliceId} ended (${run.completionReason || run.state}) before its slice was done. Its files are in its worktree. agent_team integrate gives the slice to a new worker; agent_team discard gives the team up.` });
+        message: run.completionReason === 'browser_unavailable' && run.error ? run.error : `The worker of slice ${sliceId} ended (${run.completionReason || run.state}) before its slice was done. Its files are in its worktree. agent_team integrate joins what is committed on its branch, or gives the slice to a new worker when nothing is; agent_team discard gives the team up.` });
     } else if (run.outcome !== 'done') {
       mine.phase = 'blocked';
       mine.lastReport = { code: 'WORKER_BLOCKED', message: clip(run.lastResult?.summary || run.lastResult?.question || run.outcome || 'no result', 400), at: iso(now()) };
@@ -1096,17 +1285,447 @@ export function createTeamScheduler({
     });
   }
 
+  // ── reopen a joined slice ──────────────────────────────────────────────────
+  /** A message of the team's channel by its id (a messages[] row of status), as messageView reads it; null when it is no message of this team. */
+  async function teamMessage(teamId, id) {
+    const key = String(id || '').trim();
+    if (!key || key.length > 400) return null;
+    let event = null;
+    try { event = await store.get(key); } catch { event = null; }
+    if (!event || event.teamId !== teamId || event.kind !== TEAM_MESSAGE_LOG_KIND) return null;
+    return messageView(event);
+  }
+
+  /** The reopened worker's lead text: the reopen's task and request, then (dispatchSlice adds it) the slice's first task. */
+  const reopenLead = (record, sliceId, { takeover = false } = {}) => (started) => {
+    const reopen = record.slices[sliceId]?.reopen || {};
+    return reopenFollowUp({
+      teamId: record.teamId, sliceId, task: reopen.task, request: reopen.request || null, takeover,
+      integrationHead: started?.reopened?.integrationHead || reopen.integrationHead || '',
+    });
+  };
+
+  /**
+   * Give a reopened slice its worker (the reopen's first, a restart's, or one that takes over from a worker that
+   * ended): its branch goes to the integration head when the journal still has it joined, then one worker is
+   * dispatched the way every slice's is (the team's approved route, its agent, its owned paths), with the reopen's
+   * task in front of the slice's own. → dispatchSlice's answer.
+   */
+  async function startReopen(record, sliceId, { takeover = false } = {}) {
+    const mine = record.slices[sliceId];
+    const out = await dispatchSlice(record, sliceId, { reopen: true, lead: reopenLead(record, sliceId, { takeover }) });
+    if (out.ok) {
+      Object.assign(mine.reopen, { status: 'working', runId: out.runId, startedAt: iso(now()), ...(out.startCommit && !takeover ? { integrationHead: out.startCommit } : {}), ...(out.previousHead ? { previousHead: out.previousHead } : {}) });
+      save(record);
+    }
+    return out;
+  }
+
+  /**
+   * The lead reopens a joined slice for a new worker (agent_team reopen): a change a slice that is already joined
+   * owns, which another slice needs (its request_change found "no worker now"), or a fix the lead found. Only an
+   * `integrated` slice of an open code team; a slice still at work, failed or in conflict has integrate and assign.
+   * The slice's worktree is brought to the integration head, one worker is dispatched on the team's approved route
+   * with `task` (and the quoted request of `fromMessage`, a team message id) in front of the slice's first task, and
+   * its done work is committed and joined again like any slice's: the same gate, the same retries, the normal
+   * `integrated` at the end. The slices that waited for it are not changed; the lead takes them up with integrate.
+   * `by` { kind: 'assistant', sessionId }: only the session that runs the team.
+   */
+  function reopen(teamId, { sliceId = null, task = '', fromMessage = null, by = { kind: 'owner' } } = {}) {
+    const record = records.get(String(teamId || ''));
+    if (!record) return Promise.resolve(refuse('TEAM_NOT_FOUND', `No team named "${teamId}" is known here.`, { status: 404 }));
+    if (by?.kind === 'assistant' && String(by.sessionId || '') !== String(record.sessionId || '')) return Promise.resolve(refuse('TEAM_FORBIDDEN', 'That team belongs to another Assistant session.', { status: 403 }));
+    if (record.plan.readOnly) return Promise.resolve(refuse('TEAM_READ_ONLY', 'Research and review teams have read-only slices: nothing is joined, so nothing is reopened.', { status: 409 }));
+    const id = String(sliceId ?? '').trim();
+    if (!id || !record.slices[id]) return Promise.resolve(refuse('SLICE_NOT_FOUND', `Team "${record.teamId}" has no slice "${id}". Its slices: ${Object.keys(record.slices).join(', ')}.`, { status: 404 }));
+    const text = String(task ?? '').replace(/\r\n?/g, '\n').trim();
+    if (!text) return Promise.resolve(refuse('REOPEN_TASK_REQUIRED', 'task is required: what the reopened slice\'s new worker must do (for a request_change, the request itself).', { status: 400 }));
+    if (text.length > limits.reopenTaskChars) return Promise.resolve(refuse('REOPEN_TASK_TOO_LONG', `task is at most ${limits.reopenTaskChars} characters.`, { status: 400 }));
+    if (!OPEN_STATUSES.has(record.status)) return Promise.resolve(refuse('TEAM_NOT_ACTIVE', `Team "${record.teamId}" is ${record.status}: only a team that is not landed, discarded or over can have a slice reopened.`, { status: 409, teamStatus: record.status }));
+    if (!dispatcherOf()) return Promise.resolve(refuse('DISPATCH_UNAVAILABLE', 'Runs are not available on this server yet.', { status: 503 }));
+    return teamStep(record, async () => {
+      // Asked again inside the team's step: a landing or a discard queued before this one has run by now.
+      if (!OPEN_STATUSES.has(record.status)) return refuse('TEAM_NOT_ACTIVE', `Team "${record.teamId}" is ${record.status}: only a team that is not landed, discarded or over can have a slice reopened.`, { status: 409, teamStatus: record.status });
+      const journal = await journalOf(record.teamId);
+      if (!journal || journal.removed || TERMINAL_TEAM_STATES.includes(journal.state)) return refuse('TEAM_NOT_ACTIVE', `Team "${record.teamId}" is ${journal?.removed ? 'removed' : journal?.state || 'unknown'} in the journal.`, { status: 409 });
+      if (!['running', 'ready'].includes(journal.state)) return refuse('TEAM_NEEDS_RECOVERY', `Team "${record.teamId}" is recorded as ${journal.state}: restart SynaBun so its recovery runs first.`, { status: 409, state: journal.state });
+      const mine = record.slices[id];
+      const current = sliceStateOf(journal, id);
+      if (current !== 'integrated') {
+        if (REOPEN_ACTIVE.has(mine.reopen?.status)) return refuse('SLICE_REOPEN_UNDER_WAY', `Slice "${id}" is reopened already (${current}); its worker is on it. agent_team status shows where it is; agent_send gives it a hint.`, { status: 409, state: current, runId: mine.runId || null });
+        return refuse('SLICE_NOT_INTEGRATED', `Slice "${id}" is ${current}, not joined: only an integrated slice is reopened. A slice at work gets a hint with agent_send; a failed, conflicting or lost one is taken up with agent_team integrate; an unowned path is given with agent_team assign.`, { status: 409, state: current });
+      }
+      let request = null;
+      if (fromMessage !== null && fromMessage !== undefined && String(fromMessage).trim()) {
+        const message = await teamMessage(record.teamId, fromMessage);
+        if (!message) return refuse('TEAM_MESSAGE_NOT_FOUND', `No message "${clip(fromMessage, 120)}" on the channel of team "${record.teamId}" (agent_team status lists its messages with their ids).`, { status: 404 });
+        request = { id: message.id, kind: message.kind, fromSlice: message.fromSlice || null, path: message.path || null, text: clip(message.text, limits.messageChars), at: message.at || null };
+      }
+      const before = { status: record.status, attention: record.attention, phase: mine.phase, released: mine.released, attempts: mine.attempts, stray: mine.stray, deferrals: mine.deferrals, lastReport: mine.lastReport, group: mine.group || null, adopted: mine.adopted || null };
+      const count = (Number(mine.reopens) || 0) + 1;
+      mine.reopens = count;
+      mine.reopen = { n: count, status: 'pending', task: text, request, at: iso(now()), by: by?.kind || 'owner', runId: null, previousRunId: mine.runId || null };
+      // The slice is at work again: a fresh retry budget, nothing of the last round's report, its run events heard.
+      Object.assign(mine, { phase: 'reopening', released: false, attempts: {}, stray: [], deferrals: 0, lastReport: null, group: null, adopted: null });
+      if (record.status === 'ready') { record.status = 'running'; record.attention = null; }
+      save(record);
+      await emit(record, 'slice_reopened', {
+        sliceId: id, text: `Slice ${id} reopened for a new worker${request?.fromSlice ? ` at the request of slice ${request.fromSlice}` : ''}: ${clip(text, 300)}`,
+        ...(request ? { fromMessage: request.id, fromSlice: request.fromSlice } : {}), reopen: count, by: by?.kind || 'owner',
+      });
+      const out = await startReopen(record, id);
+      if (!out.ok) {
+        const after = sliceStateOf(await journalOf(record.teamId), id);
+        if (after === 'integrated') {
+          // Nothing moved (the library refused before the branch or the journal changed): the slice is as it was.
+          Object.assign(mine, before);
+          mine.reopen.status = 'refused';
+          mine.reopen.refused = { code: out.code || null, message: clip(out.message, 400), at: iso(now()) };
+          if (before.status === 'ready' && record.status === 'running') { record.status = 'ready'; record.attention = before.attention; }
+          save(record);
+          return out;
+        }
+        // The slice is reopened in the journal but no worker took it: integrate gives it one with the reopen's task.
+        mine.phase = 'failed';
+        save(record);
+        await attention(record, { code: out.code || 'SLICE_NOT_STARTED', sliceId: id, message: `Slice ${id} was reopened but no worker could start: ${out.message} agent_team integrate with slice_id "${id}" tries again with the same task.` });
+        return { ...out, reopened: true, next: `Call agent_team integrate with team_id "${record.teamId}" and slice_id "${id}" to give the reopened slice a worker.` };
+      }
+      return {
+        ok: true, teamId: record.teamId, sliceId: id, runId: out.runId, queued: out.queued === true, worktree: out.worktree,
+        integrationHead: mine.reopen.integrationHead || out.startCommit || null, previousHead: mine.reopen.previousHead || null,
+        request: request ? { id: request.id, fromSlice: request.fromSlice, path: request.path } : null,
+        next: `Wait with agent_wait on workflow_id "${record.workflowId}". When slice ${id} is joined again (an integrated event in your mailbox), call agent_team integrate for the slices that waited for it.`,
+      };
+    });
+  }
+
+  /** After a restart: carry a cut-off reopen on, or tell the lead why it could not be. */
+  async function resumeReopen(record, sliceId) {
+    const mine = record.slices[sliceId];
+    const out = await startReopen(record, sliceId);
+    if (out.ok) return out;
+    if (sliceStateOf(await journalOf(record.teamId), sliceId) === 'integrated') {
+      Object.assign(mine, { phase: 'integrated', released: true });
+      mine.reopen.status = 'refused';
+      mine.reopen.refused = { code: out.code || null, message: clip(out.message, 400), at: iso(now()) };
+      await attention(record, { code: out.code || 'SLICE_NOT_REOPENED', sliceId, message: `The reopen of slice ${sliceId} was cut off by a restart and could not be carried on: ${out.message} The slice is still joined as it was; call agent_team reopen again when the cause is fixed.` });
+    } else {
+      mine.phase = 'failed';
+      await attention(record, { code: out.code || 'SLICE_NOT_STARTED', sliceId, message: `Slice ${sliceId} was reopened but no worker could start after the restart: ${out.message} agent_team integrate with slice_id "${sliceId}" tries again with the same task.` });
+    }
+    return out;
+  }
+
+  // ── a slice's committed head, a group of slices ────────────────────────────
+  /**
+   * Is the slice kept for a group join that has not gone through? Then nothing joins it alone by itself. With the
+   * team's `record`: only while another slice of that group is still not joined (a group whose other slices were
+   * all joined since is no group to wait for).
+   */
+  function heldForGroup(mine, record = null) {
+    if (!mine?.group || mine.group.status === 'joined') return false;
+    if (!record) return true;
+    return (mine.group.sliceIds || []).some((id) => record.slices[id] && record.slices[id] !== mine && record.slices[id].phase !== 'integrated');
+  }
+  const groupKey = (ids) => [...ids].sort().join('+');
+  const shortHead = (head) => String(head || '').slice(0, 12);
+
+  /** Has the integration branch moved since the slice's failed verdict was made on it? Then the verdict is about another join. */
+  function verdictOutrun(journal, entry) {
+    return !!entry?.testedOn && !!journal?.integration?.head && entry.testedOn !== journal.integration.head;
+  }
+
+  /**
+   * Did the gate, or a conflict, already refuse this very commit of the slice, on the integration branch as it is
+   * now? Then it needs work before it is joined again. A verdict made before the integration branch moved on (another
+   * slice was joined since) refuses nothing: the commit is joined again, and the gate decides afresh.
+   */
+  function refusedHead(journal, sliceId, head) {
+    const entry = journal?.slices?.[sliceId] || {};
+    const conflict = entry.conflict;
+    if (conflict?.sliceHead && conflict.sliceHead === head && (!conflict.integrationHead || !journal?.integration?.head || conflict.integrationHead === journal.integration.head)) return true;
+    const tests = entry.tests;
+    if (tests?.ok !== false) return false;
+    // `testedHead` says which commit of the slice a verdict is about; an entry from before it says so by its times.
+    const judged = entry.testedHead ? entry.testedHead === head : (entry.head === head && !(Number(entry.finishedAt) > Number(entry.testsFailedAt)));
+    return judged && !verdictOutrun(journal, entry) && currentTestVerdict(tests, journal) && !unconfirmedOnly(tests);
+  }
+
+  /**
+   * A slice whose worker ended: what it left committed on its branch is the slice's finished work, joined from
+   * there with no new worker. Refused with SLICE_NOTHING_TO_JOIN when its branch has no commit beyond where its
+   * work starts, or when that commit was already refused by the gate or a conflict (`force`: a group join, which is
+   * that commit's new try together with others). Uncommitted files in its worktree stay there and are never joined.
+   */
+  async function adoptEnded(record, sliceId, { journal = null, force = false } = {}) {
+    const nothing = (message) => refuse('SLICE_NOTHING_TO_JOIN', message, { sliceId });
+    if (typeof teams.adoptCommitted !== 'function' || typeof teams.joinable !== 'function') return nothing('This server cannot join a branch without a worker.');
+    const mine = record.slices[sliceId];
+    const work = await teams.joinable(record.teamId, sliceId);
+    if (!work.ok) return work;
+    if (!work.head || (work.ahead === 0 && work.state !== 'done')) return nothing(`Slice ${sliceId} has no commit beyond where its work starts.`);
+    if (!force && refusedHead(journal || await journalOf(record.teamId), sliceId, work.head)) return nothing(`The commit of slice ${sliceId} (${shortHead(work.head)}) was already refused: it needs work first.`);
+    const out = await teams.adoptCommitted(record.teamId, sliceId);
+    if (!out.ok) return out;
+    const left = work.uncommitted || [];
+    Object.assign(mine, { phase: 'done', doneAt: iso(now()), lastReport: null });
+    mine.adopted = { head: out.head, at: iso(now()), uncommitted: left.slice(0, 30) };
+    save(record);
+    await emit(record, 'slice_done', {
+      sliceId, runId: mine.runId, head: out.head, adopted: true, uncommitted: left.length,
+      text: `Taken from its branch at ${shortHead(out.head)} (${work.ahead} ${work.ahead === 1 ? 'commit' : 'commits'}): its worker ended and no new worker was started.${left.length ? ` ${left.length} uncommitted ${left.length === 1 ? 'file' : 'files'} in its worktree ${left.length === 1 ? 'stays' : 'stay'} out of the join.` : ''}`,
+    });
+    return { ...out, uncommitted: left };
+  }
+
+  /** The tests the gate called new, by name (its report's [NEW] lines; the ids' last part when the report has none). */
+  function newFailureNames(tests) {
+    const [head] = String(tests?.output || '').split('\nOutput tail:', 1);
+    const named = head.split('\n').filter((row) => row.startsWith('- [NEW] ')).map((row) => clip(row.slice(8), 200));
+    if (named.length) return named.slice(0, 20);
+    return (Array.isArray(tests?.newFailureIds) ? tests.newFailureIds : []).slice(0, 20).map((id) => {
+      try { const parts = JSON.parse(id); return clip(Array.isArray(parts) ? parts.filter(Boolean).join(' > ') : String(id), 200); } catch { return clip(id, 200); }
+    });
+  }
+  const testsView = (tests) => (isObject(tests) ? {
+    ok: tests.ok === true, exitCode: tests.exitCode ?? null, commit: tests.commit || null,
+    ...(tests.note ? { note: tests.note } : {}), ...(tests.error ? { error: clip(tests.error, 400) } : {}),
+    newFailures: newFailureNames(tests), logPath: tests.logPath || null,
+  } : null);
+
+  /** What a group join that did not go through leaves on the record, and what the lead is told (once, critical). */
+  async function groupFailed(record, group, order, { code, message, sliceId = null, report = null, counts = false, phases = () => null, view = {} } = {}) {
+    if (counts) group.attempts = (Number(group.attempts) || 0) + 1;
+    const at = iso(now());
+    const heads = isObject(view.heads) ? view.heads : {};
+    for (const id of order) {
+      const mine = record.slices[id];
+      const phase = phases(id);
+      if (phase) mine.phase = phase;
+      mine.group = { key: group.key, sliceIds: [...order], status: 'failed', code, at, head: heads[id] || null };
+    }
+    Object.assign(group, { status: 'failed', failedAt: at, heads, lastReport: { code, sliceId, message: clip(message, 600), at, ...(report ? { report: reportBrief(report) } : {}) } });
+    save(record);
+    await attention(record, {
+      code, sliceId, sliceIds: order, message, report, plain: true,
+      detail: { group: [...order], heads, attempt: group.attempts, ...(view.tests ? { tests: view.tests } : {}) },
+    });
+    return { joined: false, group: { sliceIds: [...order], joined: false, code, message: clip(message, 600), attempt: group.attempts, commit: null, before: null, heads, tests: null, conflict: null, workers: 'none started', ...view } };
+  }
+
+  /** The answer of the library's group join, on the scheduler's record and to whoever reads the team. */
+  async function handleGroupJoin(record, group, ids, result) {
+    const order = Array.isArray(result?.sliceIds) && result.sliceIds.length ? result.sliceIds : ids;
+    const names = order.join(' + ');
+    const branch = integrationBranchName(record.teamId);
+    const heads = isObject(result?.heads) ? result.heads : (isObject(result?.report?.heads) ? result.report.heads : {});
+    const headsText = order.filter((id) => heads[id]).map((id) => `${id} ${shortHead(heads[id])}`).join(', ');
+    const before = result?.before || result?.report?.before || result?.report?.integrationHead || null;
+    const at = iso(now());
+    if (result?.ok) {
+      const tests = result.tests;
+      const outcome = tests?.note || (tests ? (tests.ok ? 'tests passed' : 'tests failed') : 'not tested (no test command, or nothing new)');
+      Object.assign(group, { status: 'joined', joinedAt: at, commit: result.commit, heads, lastReport: null });
+      for (const each of result.slices || order.map((id) => ({ sliceId: id }))) {
+        const mine = record.slices[each.sliceId];
+        Object.assign(mine, { phase: 'integrated', integratedAt: at, lastReport: null });
+        mine.group = { key: group.key, sliceIds: [...order], status: 'joined', commit: result.commit, at };
+        // A reopened slice joined again: the lead asked for that work and hears it, as after a single join.
+        const reopened = REOPEN_ACTIVE.has(mine.reopen?.status);
+        if (reopened) Object.assign(mine.reopen, { status: 'joined', joinedAt: at, commit: result.commit || null });
+        await emit(record, 'integrated', {
+          sliceId: each.sliceId, runId: mine.runId, commit: result.commit, method: each.method || null, head: each.head || heads[each.sliceId] || null, group: [...order],
+          tests: tests ? { ok: tests.ok === true, exitCode: tests.exitCode ?? null, commit: tests.commit || null, ...(tests.note ? { note: tests.note } : {}) } : null,
+          text: `${reopened ? `Reopened slice ${each.sliceId} joined again` : 'Joined'} together with ${order.filter((id) => id !== each.sliceId).join(', ')} (${each.method || 'joined'}); the tests ran once on ${shortHead(result.commit)}: ${outcome}`,
+          ...(reopened ? { reopened: true } : {}),
+        }, reopened ? { mailbox: true } : {});
+        release(record, each.sliceId, 'team_integrated');
+      }
+      save(record);
+      return { joined: true, group: {
+        sliceIds: [...order], joined: true, code: null, attempt: Number(group.attempts) || 0, commit: result.commit, before, heads, tests: testsView(tests), conflict: null, workers: 'none started',
+        message: `Slices ${names} are joined on ${branch} at ${shortHead(result.commit)}; the tests ran once on that commit: ${outcome}.`,
+      } };
+    }
+    if (result?.skipped) {
+      // A worker of the group took a new turn while the join ran: nothing was joined and nothing counts against the
+      // group. Its slice is at work again; the group is joined once it is done.
+      const stale = Array.isArray(result.superseded) ? result.superseded : [];
+      Object.assign(group, { status: 'superseded', lastReport: { code: 'SLICE_WORKER_BUSY', sliceIds: stale, at } });
+      for (const id of order) {
+        const mine = record.slices[id];
+        if (stale.includes(id)) mine.phase = 'working';
+        mine.group = { key: group.key, sliceIds: [...order], status: 'superseded', at };
+      }
+      save(record);
+      const message = `Group ${names} was not joined: the worker of ${stale.length === 1 ? `slice ${stale[0]}` : `slices ${stale.join(', ') || '(unknown)'}`} took a new turn while the join ran. Nothing was joined and ${branch} is where it was. Wait for that worker, then call agent_team integrate with slice_ids again.`;
+      return { joined: false, group: { sliceIds: [...order], joined: false, code: 'SLICE_WORKER_BUSY', message, attempt: Number(group.attempts) || 0, commit: null, before, heads, tests: null, conflict: null, workers: 'none started' } };
+    }
+    const again = 'No worker was sent to repair it. Decide what happens next: agent_team integrate with slice_ids joins the group again (after a hint with agent_send, or with another slice in it); integrate with slice_id hands one slice back to a worker, and its rework then waits for the group; agent_team discard gives the team up.';
+    if (result?.code === 'TESTS_FAILED') {
+      const tests = result.report?.tests;
+      const view = testsView(tests);
+      const unconfirmed = unconfirmedOnly(tests);
+      const failing = view?.newFailures?.length ? `New failing tests: ${view.newFailures.slice(0, 6).join('; ')}${view.newFailures.length > 6 ? `; and ${view.newFailures.length - 6} more` : ''}.` : (tests?.error ? clip(tests.error, 240) : 'The gate named no new failing test.');
+      const candidate = result.report?.candidate || tests?.commit || '';
+      return groupFailed(record, group, order, {
+        // A verdict that only could not confirm a test says nothing against the slices: it is not an attempt.
+        code: unconfirmed ? 'TESTS_NOT_CONFIRMED' : 'TESTS_FAILED', counts: !unconfirmed, report: result.report, phases: () => 'tests_failed',
+        view: { heads, before, tests: view },
+        message: `Group ${names} was not joined: the tests ${unconfirmed ? 'could not be confirmed' : 'failed'} on ${shortHead(candidate)}, the commit that holds all of them (${unconfirmed ? 'not counted as an attempt' : `attempt ${(Number(group.attempts) || 0) + 1} of the group`}). ${failing} Heads: ${headsText}. ${branch} is back at ${shortHead(before)}, the last good commit. ${again}`,
+      });
+    }
+    if (result?.code === 'CONFLICT') {
+      const files = (result.report?.files || []).map((file) => (isObject(file) ? file.path : String(file))).filter(Boolean);
+      return groupFailed(record, group, order, {
+        code: 'CONFLICT', counts: true, sliceId: result.sliceId || null, report: { ...(result.report || {}), sliceIds: order, heads },
+        phases: (id) => (id === result.sliceId ? 'conflict' : 'done'),
+        view: { heads, before, conflict: { sliceId: result.sliceId || null, files: files.slice(0, 20) } },
+        message: `Group ${names} was not joined: slice ${result.sliceId} conflicts in ${files.slice(0, 5).join(', ')}${files.length > 5 ? '…' : ''} (attempt ${(Number(group.attempts) || 0) + 1} of the group). Heads: ${headsText}. The join was aborted and ${branch} is unchanged at ${shortHead(before)}; nothing was resolved. ${again}`,
+      });
+    }
+    return groupFailed(record, group, order, {
+      code: result?.code || 'INTEGRATION_FAILED', sliceId: result?.sliceId || null, report: result?.report || null,
+      phases: (id) => (!result?.sliceId || id === result.sliceId ? 'failed' : null),
+      view: { heads, before },
+      message: `Group ${names} was not joined: ${result?.message || 'the join failed'} Nothing of the group was joined.${headsText ? ` Heads: ${headsText}.` : ''}`,
+    });
+  }
+
+  /**
+   * The group join itself, inside the team's step and the listed slices' own: every slice is looked at first and a
+   * refusal changes nothing; then each one's finished head is made ready (a worker's waiting report is taken, a
+   * slice whose worker ended is taken from its branch's committed head) and the library joins them together.
+   * → { refusal } | { joined, group }
+   */
+  async function joinGroup(record, ids) {
+    const teamId = record.teamId;
+    const refusal = (code, message, extra = {}) => ({ refusal: refuse(code, message, { status: 409, ...extra }) });
+    const quote = (list) => list.map((id) => `"${id}"`).join(', ');
+    const many = (list, one, more) => (list.length === 1 ? `Slice ${quote(list)} ${one}` : `Slices ${quote(list)} ${more}`);
+    if (!OPEN_STATUSES.has(record.status)) return refusal('TEAM_NOT_ACTIVE', `Team "${teamId}" is ${record.status}.`);
+    if (typeof teams.integrateGroup !== 'function') return refusal('TEAMS_UNAVAILABLE', 'This server cannot join several slices together yet: restart it.', { status: 503 });
+    const journal = await journalOf(teamId);
+    if (!journal || journal.removed || TERMINAL_TEAM_STATES.includes(journal.state)) return refusal('TEAM_NOT_ACTIVE', `Team "${teamId}" is ${journal?.removed ? 'removed' : journal?.state || 'unknown'} in the journal.`);
+    if (!['planned', 'running', 'ready'].includes(journal.state)) return refusal('TEAM_NEEDS_RECOVERY', `Team "${teamId}" is recorded as ${journal.state}: a join is under way, or a restart has to run its recovery first.`, { state: journal.state });
+
+    const plans = new Map();
+    const already = [];
+    const busy = [];
+    const nothing = [];
+    for (const id of ids) {
+      const mine = record.slices[id];
+      const state = sliceStateOf(journal, id);
+      const run = runOf(mine.runId);
+      if (state === 'integrated') { already.push(id); continue; }
+      if (runLive(run) && !runIdle(run)) { busy.push(id); continue; }
+      if (state === 'done') { plans.set(id, runLive(run) || canFinish(run) ? 'finished' : 'adopt'); continue; }
+      // Its worker reported done and the report was not taken yet: its files are committed first, as always.
+      if (['running', 'rejected'].includes(state) && runIdle(run) && canFinish(run)) { plans.set(id, 'finish'); continue; }
+      const work = ['running', 'rejected', 'conflict', 'tests-failed'].includes(state) && typeof teams.joinable === 'function' ? await teams.joinable(teamId, id) : null;
+      if (work?.ok && work.head && work.ahead > 0) { plans.set(id, 'adopt'); continue; }
+      nothing.push(id);
+    }
+    if (already.length) return refusal('SLICE_ALREADY_JOINED', `${many(already, 'is', 'are')} joined already. Name only slices that are not on ${integrationBranchName(teamId)} yet; a joined slice takes more work through agent_team reopen.`, { sliceIds: already });
+    if (nothing.length) return refusal('SLICE_NOTHING_TO_JOIN', `${many(nothing, 'has', 'have')} no commit beyond where the work starts and no worker that finished: there is nothing to join. agent_team integrate with slice_id gives such a slice a worker.`, { sliceIds: nothing, states: Object.fromEntries(nothing.map((id) => [id, sliceStateOf(journal, id)])) });
+    if (busy.length) return refusal('SLICE_WORKER_BUSY', `${many(busy, 'has a worker', 'have workers')} in the middle of a turn: wait for ${busy.length === 1 ? 'it' : 'them'} (agent_wait) or stop ${busy.length === 1 ? 'it' : 'them'}, then join the group.`, { sliceIds: busy });
+    const waiting = [...new Set(ids.flatMap((id) => (journal.plan.slices.find((slice) => slice.id === id)?.dependsOn || []).filter((dep) => !ids.includes(dep) && sliceStateOf(journal, dep) !== 'integrated')))];
+    if (waiting.length) return refusal('DEPENDENCIES_NOT_INTEGRATED', `The group is joined after ${waiting.join(', ')}: join ${waiting.length === 1 ? 'it' : 'them'} first, or name ${waiting.length === 1 ? 'it' : 'them'} in slice_ids.`, { waiting });
+
+    // From here on the group is under way: its slices are kept for it until it is joined or the lead says otherwise.
+    const key = groupKey(ids);
+    record.groups = isObject(record.groups) ? record.groups : {};
+    const group = record.groups[key] || (record.groups[key] = { key, sliceIds: [...ids].sort(), attempts: 0 });
+    Object.assign(group, { status: 'joining', startedAt: iso(now()) });
+    if (record.status === 'needs_attention') { record.status = 'running'; record.attention = null; }
+    for (const id of ids) record.slices[id].group = { key, sliceIds: [...group.sliceIds], status: 'joining', at: iso(now()) };
+    save(record);
+
+    for (const id of ids) {
+      const mine = record.slices[id];
+      const how = plans.get(id);
+      if (how === 'finish') {
+        const done = await sliceReportedDone(record, id, mine.runId);
+        if (done === true) continue;
+        const told = record.status === 'needs_attention' && record.attention?.sliceId === id;
+        return groupFailed(record, group, ids, {
+          code: told ? record.attention.code : 'SLICE_WORKER_BUSY', sliceId: id,
+          message: `Group ${ids.join(' + ')} was not joined: slice ${id} could not be finished for it${told ? ` (${record.attention.message})` : ' (its worker was handed a follow-up first: wait for it, then join the group again)'}. Nothing was joined.`,
+        });
+      }
+      if (how === 'adopt') {
+        const out = await adoptEnded(record, id, { journal, force: true });
+        if (out.ok) continue;
+        return groupFailed(record, group, ids, {
+          code: out.code || 'SLICE_NOT_JOINABLE', sliceId: id, report: out.violations ? { violations: out.violations } : null, phases: (each) => (each === id ? 'failed' : null),
+          message: `Group ${ids.join(' + ')} was not joined: what is committed on the branch of slice ${id} could not be taken (${out.message}). Nothing was joined.`,
+        });
+      }
+    }
+
+    // A worker that takes a new turn while the join runs has its slice again: the join is rolled back for all.
+    const runs = new Map(ids.map((id) => [id, record.slices[id].runId || null]));
+    const isCurrent = (id) => {
+      const mine = record.slices[id];
+      if (!mine || (mine.runId || null) !== runs.get(id)) return false;
+      const run = runOf(mine.runId);
+      return !run || run.terminal || (runIdle(run) && !coordination.followUps?.cachedCount(run.runId));
+    };
+    let result;
+    try {
+      result = await teams.integrateGroup(teamId, ids, { isCurrent });
+    } catch (error) {
+      result = refuse('INTEGRATION_FAILED', `${error?.message || String(error)}. Inspect the integration worktree before retrying.`);
+    }
+    return handleGroupJoin(record, group, ids, result);
+  }
+
+  /**
+   * Join several named slices together (the Assistant's `integrate` with `slice_ids`, instead of `slice_id`): their
+   * finished heads go onto the integration branch in dependency order, the test command runs once on the commit
+   * that holds them all, and all of them are joined or none is. For slices whose changes only pass together.
+   * A slice whose worker ended is joined from its branch's committed head: no worker is started for the join.
+   * Refused, with nothing changed: INVALID_SLICE_IDS, SLICE_IDS_UNKNOWN, SLICE_ALREADY_JOINED,
+   * SLICE_NOTHING_TO_JOIN, SLICE_WORKER_BUSY, DEPENDENCIES_NOT_INTEGRATED. A join that ran answers with the team's
+   * status and `group` ({ joined, code, message, attempt, heads, tests, … }): a conflict or failed tests leave the
+   * integration branch where it was, count one attempt for the group (none per slice) and tell the lead once.
+   */
+  function integrateGroup(record, sliceIds, { by = { kind: 'owner' } } = {}) {
+    const teamId = record.teamId;
+    const ids = Array.isArray(sliceIds) ? sliceIds.map((id) => (typeof id === 'string' ? id.trim() : '')) : null;
+    if (!ids || ids.some((id) => !id) || new Set(ids).size !== ids.length || ids.length < GROUP_JOIN_LIMITS.min || ids.length > GROUP_JOIN_LIMITS.max) {
+      return Promise.resolve(refuse('INVALID_SLICE_IDS', `slice_ids is a list of ${GROUP_JOIN_LIMITS.min} to ${GROUP_JOIN_LIMITS.max} different slice ids of the team (for one slice use slice_id).`, { status: 400 }));
+    }
+    const unknown = ids.filter((id) => !record.slices[id]);
+    if (unknown.length) {
+      return Promise.resolve(refuse('SLICE_IDS_UNKNOWN', `Team "${teamId}" has no slice ${unknown.map((id) => `"${id}"`).join(', ')}. Its slices: ${Object.keys(record.slices).join(', ')}.`, { status: 404, unknown, slices: Object.keys(record.slices) }));
+    }
+    return inTurn(teamId, async () => {
+      const outcome = await enqueue(ids.map((id) => `${teamId}/${id}`), () => (removedTeams.has(teamId) ? { refusal: gone(teamId) } : joinGroup(record, ids)));
+      if (outcome.refusal) return outcome.refusal;
+      // The slices that waited for the group start now, and a team whose every slice is joined is ready.
+      if (outcome.joined && OPEN_STATUSES.has(record.status)) await joinFinished(record);
+      save(record);
+      const view = await status(teamId, { timeline: 30, by });
+      return view.ok ? { ...view, group: outcome.group } : view;
+    });
+  }
+
   // ── retry, land, discard ───────────────────────────────────────────────────
   /**
    * Take a team that needs attention up again (the Assistant's `integrate`): every slice is looked at as the
-   * journal has it. A finished slice is joined; one in conflict or with failed tests goes back to a worker with a
-   * fresh count; one whose worker ended gets a new one.
+   * journal has it. Recheck an obsolete test verdict on the finished head, and one that only could not confirm a
+   * failing test (the gate runs again on the same commit). A current failure or a conflict
+   * goes back to a worker with a fresh retry count. An unfinished slice whose worker ended gets a new one.
    */
-  function integrate(teamId, { sliceId = null, by = { kind: 'owner' } } = {}) {
+  function integrate(teamId, { sliceId = null, sliceIds = null, by = { kind: 'owner' } } = {}) {
     const record = records.get(String(teamId || ''));
     if (!record) return Promise.resolve(refuse('TEAM_NOT_FOUND', `No team named "${teamId}" is known here.`, { status: 404 }));
     if (record.plan.readOnly) return Promise.resolve(refuse('TEAM_READ_ONLY', 'Research/review teams have no integration or landing.', { status: 409 }));
     if (!OPEN_STATUSES.has(record.status)) return Promise.resolve(refuse('TEAM_NOT_ACTIVE', `Team "${teamId}" is ${record.status}.`, { status: 409 }));
+    // Several named slices: joined together and tested once, all of them or none (`slice_ids`, instead of `slice_id`).
+    if (sliceIds !== null && sliceIds !== undefined) return integrateGroup(record, sliceIds, { by });
     if (sliceId && !record.slices[sliceId]) return Promise.resolve(refuse('SLICE_NOT_FOUND', `Team "${teamId}" has no slice "${sliceId}".`, { status: 404 }));
     return inTurn(record.teamId, async () => {
       await withAllSlices(record, async () => {
@@ -1116,27 +1735,68 @@ export function createTeamScheduler({
           if (sliceId && slice.id !== sliceId) continue;
           const mine = record.slices[slice.id];
           const state = sliceStateOf(journal, slice.id);
+          // A slice kept for a group join that did not go through. What the lead has joined or rechecked by itself
+          // here is no longer kept. What goes back to a worker stays with its group: its rework is not joined alone
+          // (alone is what the group was for); once it is finished the lead joins the group again, or this slice
+          // by itself with one more integrate.
+          const kept = mine.group && mine.group.status !== 'joined' ? mine.group : null;
+          const held = kept && heldForGroup(mine, record) ? kept : null;
+          if (kept) { delete mine.group; save(record); }
+          const keepForGroup = () => { if (held) { mine.group = { ...held, status: 'rework', at: iso(now()) }; save(record); } };
           if (state === 'integrated' || (state === 'done' && mine.phase !== 'failed')) continue;
           if (mine.phase === 'waiting') continue;
           mine.attempts = {};
           const run = runOf(mine.runId);
+          const entry = journal?.slices[slice.id];
+          // A refused replacement dispatch already reopened the failed slice but never supplied a worker.
+          const failedRepair = state === 'running' && !run && mine.phase === 'failed' &&
+            entry.tests?.ok === false && mine.lastReport?.report?.tests;
           if (state === 'conflict') {
             const report = journal.slices[slice.id]?.conflict || {};
             let conflicts = [];
             let resolved = null;
             if (runLive(run)) { resolved = await teams.resolveInSlice(record.teamId, slice.id, { runId: mine.runId }); conflicts = resolved.ok ? resolved.conflicts || [] : []; }
             if (resolved && !resolved.ok) { await attention(record, { code: resolved.code, sliceId: slice.id, message: `Slice ${slice.id}: ${resolved.message}` }); continue; }
+            keepForGroup();
             await retry(record, slice.id, 'conflict', { report, message: 'Conflicts with the integration branch.', resolve: !resolved, text: (attempt) => conflictFollowUp({ teamId: record.teamId, sliceId: slice.id, report, conflicts, attempt, maxAttempts: limits.maxRetries }) });
-          } else if (state === 'tests-failed') {
-            const report = { tests: journal.slices[slice.id]?.tests || {} };
-            if (runLive(run)) { const again = await teams.startSlice(record.teamId, slice.id, { runId: mine.runId }); if (!again.ok) { await attention(record, { code: again.code, sliceId: slice.id, message: `Slice ${slice.id}: ${again.message}` }); continue; } }
-            await retry(record, slice.id, 'tests', { report, message: 'The integration tests failed.', text: (attempt) => testsFailedFollowUp({ teamId: record.teamId, sliceId: slice.id, report, attempt, maxAttempts: limits.maxRetries }) });
+          } else if (state === 'tests-failed' || failedRepair) {
+            // Its worker is gone and the integration branch moved on since the verdict (another slice was joined):
+            // its committed head is joined again from there, with no new worker; a new failure goes to one.
+            const outrun = state === 'tests-failed' && !runLive(run) && verdictOutrun(journal, entry);
+            if (outrun || !currentTestVerdict(entry.tests, journal) || mine.lastReport?.code === 'TEST_RECHECK_FAILED' || unconfirmedOnly(entry.tests)) {
+              // The slice was already finished and ownership checked. Requeue that commit for joinFinished,
+              // which verifies the branch still points to it and runs the gate in dependency order. A verdict
+              // that only could not confirm a test is never sent to a worker: the gate runs again.
+              mine.phase = 'rechecking';
+              save(record);
+              await teams.modules.state.writeSlice(record.teamId, slice.id, 'done', {}, entry.runId);
+              if (failedRepair) await teams.modules.claims.release(record.teamId, slice.id);
+            } else {
+              // A verdict of a group join is each of its slices' to repair: its worker is told which slices it ran with.
+              keepForGroup();
+              await handleJoin(record, { code: 'TESTS_FAILED', sliceId: slice.id, report: { tests: entry.tests, ...(Array.isArray(entry.group) ? { group: entry.group } : {}) }, message: 'The integration tests failed.' });
+            }
           } else if (state === 'rejected') {
             if (canFinish(run)) await sliceReportedDone(record, slice.id, mine.runId);
-            else await sendBack(record, slice.id, `Your slice ${slice.id} of team ${record.teamId} was not committed the last time (it changed files it does not own). Leave every file that is not yours as it is on your branch, finish your own files, and end with your ## Result block.`);
+            else keepForGroup();
+            if (!canFinish(run)) await sendBack(record, slice.id, `Your slice ${slice.id} of team ${record.teamId} was not committed the last time (it changed files it does not own). Leave every file that is not yours as it is on your branch, finish your own files, and end with your ## Result block.`);
           } else if (!runLive(run)) {
-            // Its worker is gone and the slice is not finished: a new worker takes it up where the files are.
-            const out = await dispatchSlice(record, slice.id, { rework: true, lead: `You take over slice ${slice.id} of team ${record.teamId} from a worker that ended before it was done. What it changed so far is in your worktree, uncommitted: read it (git status, git diff) and finish the slice.` });
+            // Its worker is gone. What it left committed on its branch is joined from there, with no new worker,
+            // unless the gate (or a conflict) already refused that very commit: then the slice needs work.
+            const adopted = await adoptEnded(record, slice.id, { journal });
+            if (adopted.ok) continue;
+            if (adopted.code !== 'SLICE_NOTHING_TO_JOIN') {
+              mine.phase = 'failed';
+              await attention(record, { code: adopted.code || 'SLICE_NOT_JOINABLE', sliceId: slice.id, message: `Slice ${slice.id}: what is committed on its branch could not be taken for the join: ${adopted.message}`, report: adopted.violations ? { violations: adopted.violations } : null });
+              continue;
+            }
+            // Nothing committed to join (or that commit was refused): a new worker takes it up where the files
+            // are. A reopened slice's new worker gets the reopen's task again, not only the slice's first one.
+            keepForGroup();
+            const takeover =`You take over slice ${slice.id} of team ${record.teamId} from a worker that ended before it was done. What it changed so far is in your worktree, uncommitted: read it (git status, git diff) and finish the slice.`;
+            const out = REOPEN_ACTIVE.has(mine.reopen?.status)
+              ? await startReopen(record, slice.id, { takeover: true })
+              : await dispatchSlice(record, slice.id, { rework: true, lead: takeover });
             if (!out.ok) await attention(record, { code: out.code || 'SLICE_NOT_STARTED', sliceId: slice.id, message: `Slice ${slice.id} could not be given to a new worker: ${out.message}` });
           } else if (canFinish(run)) {
             await sliceReportedDone(record, slice.id, mine.runId);
@@ -1238,18 +1898,29 @@ export function createTeamScheduler({
       let listed = null;
       try { listed = dispatcher?.teamRuns?.(record.teamId, record.workflowId); } catch {}
       const pending = [];
+      // A run id the dispatcher has no record of at all (lost across a restart, or a terminal run its retention
+      // dropped: active runs are always kept and the registry loads when the dispatcher is made) cannot be running:
+      // once the team is landed it is reported as gone and does not block. A lookup that fails is never "gone".
+      const gone = [];
+      const landed = record.status === 'landed';
       if (Array.isArray(listed)) {
         for (const run of listed) ids.add(run.runId);
         for (const id of ids) {
-          const run = runOf(id);
+          let run = null;
+          let lookupFailed = typeof dispatcher?.get !== 'function';
+          if (!lookupFailed) { try { run = dispatcher.get(id) || null; } catch { lookupFailed = true; } }
+          if (!run && !lookupFailed && landed) { gone.push(id); continue; }
           const outcome = run?.outcome || run?.lastResult?.status;
           if (run?.active !== false || run.state === 'running' || run.state === 'queued' || (!superseded.has(id) && outcome !== 'done')) {
-            pending.push(`${id}: ${run?.state || 'unknown'} / ${outcome || 'unknown'}`);
+            pending.push(`${id}: ${run?.state || (lookupFailed ? 'lookup failed' : 'unknown')} / ${outcome || 'unknown'}`);
           }
         }
       }
+      const goneNote = gone.length ? `no record (gone): ${gone.join(', ')}` : '';
       checks.push({ name: 'runs ended', ok: Array.isArray(listed) && pending.length === 0,
-        detail: Array.isArray(listed) ? pending.join(', ') || 'All team runs ended and final workers reported done.' : 'Complete team run inventory unavailable.' });
+        detail: !Array.isArray(listed) ? 'Complete team run inventory unavailable.'
+          : pending.length ? [pending.join(', '), goneNote].filter(Boolean).join('; ')
+            : ['All team runs ended and final workers reported done.', goneNote].filter(Boolean).join(' ') });
       const preflight = await teams.modules.worktrees.remove(record.teamId, { guarded: true, checkOnly: true });
       checks.push(...(preflight.checks || []));
       const failed = checks.find(c => !c.ok);
@@ -1260,7 +1931,7 @@ export function createTeamScheduler({
       record.cleanedAt = iso(now());
       record.cleanup = { complete: true, removed: out.removed, by: owner ? 'owner' : 'assistant' };
       await emit(record, 'team_cleaned', { text: owner ? 'The owner cleaned up the team\'s worktrees and branches from Agents Studio.' : 'Confirmed cleanup removed the team worktrees and branches.', by: owner ? 'owner' : 'assistant' });
-      return { ok: true, teamId: record.teamId, removed: out.removed, ...(!owner && !verified ? { confirmation: 'unverified' } : {}) };
+      return { ok: true, teamId: record.teamId, removed: out.removed, ...(gone.length ? { goneRuns: gone } : {}), ...(!owner && !verified ? { confirmation: 'unverified' } : {}) };
     });
   }
 
@@ -1588,7 +2259,8 @@ export function createTeamScheduler({
   function liveMembers(record, { except = null } = {}) {
     const out = [];
     for (const [sliceId, mine] of Object.entries(record.slices)) {
-      if (!mine.runId || mine.runId === except) continue;
+      // A released slice's worker is done (its run is being completed): nobody is addressed through it any more.
+      if (!mine.runId || mine.runId === except || mine.released) continue;
       if (runLive(runOf(mine.runId))) out.push({ sliceId, runId: mine.runId });
     }
     return out;
@@ -1624,7 +2296,7 @@ export function createTeamScheduler({
    * recipient's own mailbox; a recipient that waits warm gets it as a follow-up at once, a working one at its next
    * `team` call or when its turn ends.
    */
-  async function post(runId, { to = 'board', kind = 'note', text = '', path = null, id = null } = {}) {
+  async function post(runId, { to = 'board', kind = 'note', text = '', path = null, id = null } = {}, { owner = null } = {}) {
     const who = member(runId);
     if (!who) return noMember();
     const record = records.get(who.teamId);
@@ -1670,7 +2342,13 @@ export function createTeamScheduler({
       }
       // The lead (the Assistant) hears what is addressed to it, and a question or change request nobody else got.
       if (target === 'lead' || (toLead && !recipients.length && TEAM_ACTION_KINDS.includes(messageKind))) {
-        await emit(record, 'team_message', { sliceId: who.sliceId, runId: String(runId), messageKind, text: `[${messageKind}] from slice ${who.sliceId}: ${body}`, untrusted: true, ...(path ? { path: String(path).slice(0, 400) } : {}) });
+        // `owner` (request's own, never a worker's input): the slice that owns the file and the state it is in, so
+        // the lead's mailbox can name the next step (a joined owner is reopened) by the message's id.
+        await emit(record, 'team_message', {
+          sliceId: who.sliceId, runId: String(runId), messageKind, messageId: out.id, text: `[${messageKind}] from slice ${who.sliceId}: ${body}`, untrusted: true,
+          ...(path ? { path: String(path).slice(0, 400) } : {}),
+          ...(owner ? { ownerSliceId: owner.sliceId, ownerState: owner.state } : {}),
+        });
         delivered.push({ sliceId: null, how: 'lead' });
       } else {
         try { broadcast({ type: TEAM_CHANGED, teamId: record.teamId, event: 'message', status: record.status, sliceId: who.sliceId }); } catch { /* no page is listening */ }
@@ -1764,17 +2442,30 @@ export function createTeamScheduler({
     const who = member(runId);
     if (!who) return noMember();
     const record = records.get(who.teamId);
-    const plan = (await journalOf(who.teamId))?.plan || record.plan;
+    const journal = await journalOf(who.teamId);
+    const plan = journal?.plan || record.plan;
     const rel = normalizeRelPath(String(path || ''));
     if (!rel) return refuse('TEAM_PATH_REQUIRED', 'path is required: the file you need changed, relative to the project.', { status: 400 });
     const body = String(text ?? '').trim();
     if (!body) return refuse('TEAM_TEXT_REQUIRED', 'text is required: exactly what should change in that file, and why.', { status: 400 });
     const owner = pathOwner(plan, rel);
     if (owner === who.sliceId) return refuse('TEAM_OWN_FILE', `${rel} is your own file: change it yourself.`, { status: 400, owner });
-    const open = owner ? liveMembers(record).some((each) => each.sliceId === owner) : false;
-    const sent = await post(runId, { to: open ? owner : 'lead', kind: 'request_change', path: rel, text: open ? body : `${owner ? `The owner of ${rel} (slice ${owner}) has no worker now` : `No slice owns ${rel}`}. Requested change: ${body}` });
+    const ownerState = owner ? sliceStateOf(journal, owner) : null;
+    // A joined owner's worker has nothing left to do (it is being released): the request goes to the lead.
+    const open = owner && ownerState !== 'integrated' ? liveMembers(record).some((each) => each.sliceId === owner) : false;
+    // A joined owner with no worker is reopened by the lead (agent_team reopen); say so, with the slice's id.
+    const lead = !owner ? `No slice owns ${rel}`
+      : ownerState === 'integrated'
+        ? `The owner of ${rel} (slice ${owner}) has no worker now: it is joined (integrated). Next step for the lead: agent_team reopen with team_id "${who.teamId}", slice_id "${owner}" and the request as task (from_message: the id of this message)`
+        : `The owner of ${rel} (slice ${owner}) has no worker now`;
+    const sent = await post(runId, { to: open ? owner : 'lead', kind: 'request_change', path: rel, text: open ? body : `${lead}. Requested change: ${body}` }, open || !owner ? {} : { owner: { sliceId: owner, state: ownerState } });
     if (!sent.ok) return sent;
-    return { ...sent, path: rel, owner: owner || null, askedOf: open ? `slice ${owner}` : 'lead', note: open ? `Slice ${owner} was asked. Wait for its answer with the team tool (wait, kinds ["answer"]) or go on with what does not depend on it.` : 'The team lead (the Assistant) was asked: go on with what does not depend on it, and say in your ## Result block what is still open.' };
+    return {
+      ...sent, path: rel, owner: owner || null, askedOf: open ? `slice ${owner}` : 'lead',
+      note: open ? `Slice ${owner} was asked. Wait for its answer with the team tool (wait, kinds ["answer"]) or go on with what does not depend on it.`
+        : ownerState === 'integrated' ? `Slice ${owner} is already joined and has no worker: the team lead (the Assistant) was asked to reopen it for this change. Go on with what does not depend on it, and say in your ## Result block what is still open.`
+          : 'The team lead (the Assistant) was asked: go on with what does not depend on it, and say in your ## Result block what is still open.',
+    };
   }
 
   // ── start-up, shutdown ─────────────────────────────────────────────────────
@@ -1809,9 +2500,42 @@ export function createTeamScheduler({
           for (const slice of record.plan.slices) {
             const mine = record.slices[slice.id];
             const state = sliceStateOf(journal, slice.id);
-            if (state === 'integrated') { mine.phase = 'integrated'; continue; }
+            // A reopen the stop cut off before its worker was dispatched (the branch moved and the journal written,
+            // or not yet): it is carried on. A worker of it the dispatcher knows is its worker, whatever came after.
+            if (mine.reopen?.status === 'pending' && !record.plan.readOnly && ['integrated', 'running'].includes(state)) {
+              const fresh = state === 'running' && mine.runId && mine.runId !== mine.reopen.previousRunId && runOf(mine.runId);
+              if (fresh) {
+                Object.assign(mine.reopen, { status: 'working', runId: mine.runId });
+                save(record);
+              } else {
+                await resumeReopen(record, slice.id);
+                continue;
+              }
+            }
+            if (state === 'integrated') {
+              mine.phase = 'integrated';
+              // Its group's join had gone through when the stop came (the journal has it): the record says so too.
+              if (mine.group?.status === 'joining') {
+                mine.group = { ...mine.group, status: 'joined', commit: journal.slices[slice.id]?.integrationCommit || null };
+                if (isObject(record.groups) && record.groups[mine.group.key]) Object.assign(record.groups[mine.group.key], { status: 'joined', commit: mine.group.commit });
+              }
+              continue;
+            }
+            // A group join the stop cut off: the library's recovery put the integration branch back and its slices
+            // are finished as before. Nothing joins them one by one; the lead is told to join the group again.
+            if (mine.group?.status === 'joining') {
+              const cut = mine.group;
+              const members = (cut.sliceIds || []).filter((id) => record.slices[id]);
+              for (const id of members) if (record.slices[id].group?.key === cut.key) record.slices[id].group = { ...record.slices[id].group, status: 'interrupted' };
+              if (isObject(record.groups) && record.groups[cut.key]) Object.assign(record.groups[cut.key], { status: 'interrupted' });
+              save(record);
+              await attention(record, {
+                code: 'GROUP_JOIN_INTERRUPTED', sliceIds: members, plain: true, detail: { group: members },
+                message: `Group ${members.join(' + ')} was not joined: a restart cut the join off. Nothing was joined and ${integrationBranchName(record.teamId)} is where it was. Call agent_team integrate with slice_ids again.`,
+              });
+            }
             if (state === 'done') {
-              mine.phase = 'done';
+              if (mine.phase !== 'rechecking') mine.phase = 'done';
               const run = runOf(mine.runId);
               if (mine.handledTurn && run?.resultTurn > mine.handledTurn) await reconcileRun(record, slice.id, mine.runId);
               continue;
@@ -1870,7 +2594,7 @@ export function createTeamScheduler({
 
   return Object.freeze({
     limits,
-    plan, start, status, list, get, ownedBy, assign, setTestCommand, integrate, land, cleanup, discard,
+    plan, start, status, list, get, ownedBy, assign, setTestCommand, reopen, integrate, land, cleanup, discard,
     // a closed team's record (the owner's, from Agents Studio)
     removability, remove, clearFinished,
     // what the Studio's list says beside a summary; a ready team whose work is on its base branch already

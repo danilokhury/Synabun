@@ -64,7 +64,16 @@ export const CONTROL_KINDS = Object.freeze({
   // The Assistant proposes a change of one task class's saved route (lib/assistant-route-proposals.js): the user
   // approves it here, or not now. Answered over REST by the owner's page, never over the panel's socket.
   ROUTE_CHANGE: 'route_change',
+  VIDEO_GATE: 'video_gate',
 });
+
+export const VIDEO_GATE_MODES = Object.freeze(['manual', 'assisted', 'auto']);
+
+export function isVideoGatePayload(payload) {
+  return /^vsp_[0-9a-f]{16}$/.test(payload?.projectId) && Number.isSafeInteger(payload.revision)
+    && ['storyboard', 'frames', 'clips', 'cut'].includes(payload.gate) && VIDEO_GATE_MODES.includes(payload.mode)
+    && ['open', 'approved', 'another-round'].includes(payload.state);
+}
 
 const CODEX_APPROVAL_METHODS = new Set([
   'item/commandExecution/requestApproval',
@@ -330,6 +339,10 @@ export function normalizeControlRequest(packet, { origin = null } = {}) {
 
   if (isRouteControlPacket(packet)) {
     return { ...base, provider: 'synabun', kind: CONTROL_KINDS.ROUTE, toolName: 'route', title: 'Route this request', detail: str(req.summary), input: req, route: req };
+  }
+  if (req.subtype === CONTROL_KINDS.VIDEO_GATE || req.kind === CONTROL_KINDS.VIDEO_GATE) {
+    return { ...base, provider: 'synabun', kind: CONTROL_KINDS.VIDEO_GATE, toolName: 'video_review',
+      title: 'Video review', detail: str(req.question), input: req };
   }
   if (isRouteChangeControlPacket(packet)) {
     return {
@@ -626,6 +639,7 @@ export function elicitationContent(questions, lists) {
 export function buildControlResponse(normalized, decision = {}) {
   if (!normalized) return null;
   if (normalized.kind === CONTROL_KINDS.ROUTE) return null; // asst-route.js builds route answers
+  if (normalized.kind === CONTROL_KINDS.VIDEO_GATE) return null; // Owner decisions use the gate's own HTTP route.
   // What the panel posts to the proposal's own answer route (never a socket message): approve, or not now.
   if (normalized.kind === CONTROL_KINDS.ROUTE_CHANGE) {
     return { kind: CONTROL_KINDS.ROUTE_CHANGE, provider: 'synabun', decision: decision.behavior === 'allow' ? 'approve' : 'later' };
@@ -739,6 +753,7 @@ export function controlActions(normalized) {
   const n = normalized;
   if (!n) return [];
   if (n.kind === CONTROL_KINDS.ROUTE) return [];
+  if (n.kind === CONTROL_KINDS.VIDEO_GATE) return [];
   // A saved-route change: the user's own approval saves it; "not now" leaves the row as it is.
   if (n.kind === CONTROL_KINDS.ROUTE_CHANGE) {
     return [
@@ -852,6 +867,39 @@ export function renderControlCard(container, normalized, hooks = {}) {
 
   const body = el('div', 'asst-control-body');
   card.appendChild(body);
+  if (n.kind === CONTROL_KINDS.VIDEO_GATE) {
+    if (!isVideoGatePayload(n.input)) return null;
+    status.setAttribute('role', 'status');
+    status.hidden = false;
+    status.textContent = t('common.loading', 'Loading...');
+    // The panel can receive a resolution while the review module is still loading.
+    const entry = {
+      el: card,
+      resolved: false,
+      lock(label) {
+        entry.resolved = true;
+        card.classList.remove('active');
+        card.classList.add('resolved');
+        for (const field of body.querySelectorAll('button, input, textarea')) field.disabled = true;
+        status.textContent = label;
+        status.hidden = false;
+      },
+    };
+    if (n.input.state === 'approved') entry.lock(t('assistant.videoGate.approved', 'Approved'));
+    if (n.input.state === 'another-round') entry.lock(t('assistant.videoGate.requested', 'Another round requested'));
+    container?.appendChild(card);
+    import('./asst-video-gate.js').then(({ renderVideoGate }) => {
+      if (!entry.resolved) status.hidden = true;
+      renderVideoGate({ entry, body, status, payload: n.input, hooks });
+    }).catch(() => {
+      body.replaceChildren();
+      if (!entry.resolved) {
+        status.textContent = t('assistant.control.videoGateLoadFailed', 'Could not load the video review. Reload the page to try again.');
+        status.hidden = false;
+      }
+    });
+    return entry;
+  }
 
   const state = { resolved: false, answers: n.questions.map(() => ({ selected: new Set(), custom: '' })), bashInput: null, denyMsg: null, checkedSuggestions: new Set() };
   // Back to the message box (Esc in the card, and after an answer the card had focus for).

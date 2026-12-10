@@ -8040,6 +8040,8 @@
         "warning": "Codex can read files on this Mac while it tests; only use it on skills you trust.",
         "ask": "Codex runs this version only after you allow it.",
         "askBoth": "Codex runs this version, and the earlier one it is compared with, only after you allow them.",
+        "askGrader": "Codex grades this version only after you allow it.",
+        "askGraderBoth": "Codex grades this version, and the earlier one it is compared with, only after you allow them.",
         "confirm": "Allow Codex for this version",
         "confirmed": "Codex is allowed for this version.",
         "confirmedAt": "Codex was allowed for this version {when}.",
@@ -8102,10 +8104,15 @@
           "trigger": "Triggers"
         },
         "runtime": "Runtime",
+        "pickRuntime": "Choose provider and model…",
+        "runtimeHint": "Pick the provider and model that will answer before running. No model is preselected.",
+        "noModelSummary": "No model picked",
+        "loadingModels": "Loading models…",
+        "noModels": "No models available",
+        "catalogError": "Could not load models",
+        "catalogErrorHint": "Could not load the model catalog. Reload the page to pick a provider and model.",
         "addRuntime": "Compare on another runtime",
         "removeRuntime": "Remove this runtime",
-        "providerDefault": "{provider} · cheapest model",
-        "providerDefaultModel": "{provider} · {model} (cheapest)",
         "providerOff": "{provider} · {reason}",
         "baseline": "Compare with",
         "baselines": {
@@ -8121,16 +8128,30 @@
         "minutes": "Time ceiling",
         "minutesN": "{n} min",
         "more": "More options",
-        "moreHelp": "Repeats make a reading steadier (a trigger passes at a rate of half or more). The grader is another provider than the one that wrote the skill when one is available.",
+        "moreHelp": "Repeats make a reading steadier (a trigger passes at a rate of half or more). Grading uses your saved Review route unless you pick another model.",
         "taskReps": "Task repeats",
         "triggerReps": "Trigger repeats",
         "grader": "Graded by",
-        "graderAuto": "Automatic (independent)",
+        "graderReviewRoute": "Review route · {grader}",
+        "graderReviewLoading": "Review route (checking…)",
+        "graderReviewMissing": "Review route (not set — pick a model)",
+        "graderReviewMissingModel": "Review route (no model — pick one)",
+        "graderReviewUnsupported": "Review route ({provider} can't grade — pick a model)",
+        "graderReviewUnavailable": "Review route ({provider} unavailable — pick a model)",
+        "graderFromRoute": "From your saved Review route ({grader}). Pick another model to override.",
+        "graderOverride": "Using your explicit grader override.",
+        "graderOverrideOf": "Manual override (saved Review route: {grader}).",
+        "graderNotNeeded": "No model grading is needed for the selected cases.",
+        "graderHintMissing": "No Review route is saved. Pick a grader model here or save a Review route first.",
+        "graderHintMissingModel": "Your saved Review route has no model set. Pick a grader model here or set a model on the Review route.",
+        "graderHintUnsupported": "Your saved Review route ({route}) cannot grade evaluations. Pick another grader model.",
+        "graderHintUnavailable": "Your saved Review route ({route}) cannot start here right now. Pick another grader model.",
         "judge": "Compare answers side by side where a case asks"
       },
       "estimate": {
         "working": "Estimating…",
         "none": "The estimate appears here.",
+        "pickModel": "Pick a provider and model above to see the estimate.",
         "runs": {
           "one": "{count} run",
           "other": "{count} runs"
@@ -8142,8 +8163,10 @@
         "minutes": "about {low}–{high} min",
         "minutesOne": "about {n} min",
         "grader": "Graded by {grader}.",
+        "graderReviewRoute": "Graded by {grader} (Review route).",
+        "graderOverride": "Graded by {grader} (override).",
         "graderSame": "not independent: the same provider wrote the skill",
-        "notIndependent": "No other provider can grade here, so {provider} grades its own skill: the grades are marked as not independent.",
+        "notIndependent": "{provider} also wrote this skill, so its grades are marked as not independent.",
         "contamination": "{provider} also finds a skill with this name outside the test ({paths}): the baseline may see it.",
         "skipped": {
           "shell": "{caseId} needs a shell, which this runtime has only under the macOS sandbox: it is skipped.",
@@ -8164,13 +8187,16 @@
         "fixFirst": "Fix the test prompts first.",
         "onlyHeld": "Every case is held out: add train or validation cases to run evals.",
         "noRuntime": "No runtime can run here: install Claude Code, Codex or OpenCode.",
+        "pickModel": "Pick a provider and model first — no model is preselected.",
+        "pickGrader": "Pick a grader model or save a Review route before running.",
         "raiseCeiling": "Raise the ceiling to run this.",
         "final": "Final check",
         "finalHelp": "Runs only the held-out cases, once, to confirm a version before you publish it. Using them to choose edits wears them out.",
         "optimise": "Improve description",
         "optimiseHelp": "Rewrites the description at most four times on the train triggers, keeps the best on validation and checks it once on the held-out set. The result is a candidate version: nothing changes by itself.",
         "guest": "Running tests is the owner's.",
-        "codexFirst": "Allow Codex for this version first, or pick another runtime."
+        "codexFirst": "Allow Codex for this version first, or pick another runtime.",
+        "codexGraderFirst": "Allow Codex for this version first, or pick another grader model."
       },
       "state": {
         "queued": "Waiting",
@@ -8218,8 +8244,10 @@
           "final": "Final check (held-out)",
           "optimise": "Description optimisation"
         },
-        "none": "No evaluation has run for this skill yet. Press Run evals: the defaults are cheap.",
+        "none": "No evaluation has run for this skill yet. Pick a runtime model, check the grader and press Run evals.",
         "facts": "On {runtimes}, {when}",
+        "gradedBy": "graded by {grader}",
+        "gradedByRoute": "graded by {grader} (Review route)",
         "queued": {
           "one": "Waiting: {count} evaluation ahead",
           "other": "Waiting: {count} evaluations ahead"
@@ -8258,6 +8286,19 @@
         "pairs": {
           "one": "{count} pair",
           "other": "{count} pairs"
+        },
+        "ungraded": "Ungraded",
+        "ungradedCount": {
+          "one": "{count} ungraded",
+          "other": "{count} ungraded"
+        },
+        "graderFailedFallback": {
+          "one": "The grader failed on {count} trial: its model-graded assertions were not graded and are left out of the scores.",
+          "other": "The grader failed on {count} trials: their model-graded assertions were not graded and are left out of the scores."
+        },
+        "badge": {
+          "partial": "partial",
+          "ungraded": "ungraded"
         },
         "queriesRight": "queries read right",
         "polarity": "should pick: {pos} · near-misses: {neg}",
@@ -8382,6 +8423,8 @@
         "others": "it named other skills: {names}",
         "grades": "Assertions: {passed} of {total} passed",
         "gradedBy": "graded by {grader}",
+        "gradedByRoute": "graded by {grader} (Review route)",
+        "graderError": "Grader failed: {error}",
         "previous": "The previous run's answer",
         "previousNote": "Your note on it: {note}",
         "contamination": "a same-named skill was in reach",
@@ -8437,7 +8480,16 @@
         "cancel": "It could not be cancelled: {error}",
         "compare": "The runs could not be compared: {error}",
         "sealed": "The held-out cases run only in a final check.",
-        "codex": "Codex runs a version only after you allow it here."
+        "codex": "Codex runs a version only after you allow it here.",
+        "runtimeModelRequired": "Pick a provider and model for each runtime before running. No model is chosen automatically.",
+        "graderCodexNotAllowed": "Codex cannot grade this version until you allow it. Use “Allow Codex for this version” above, or pick another grader model.",
+        "allowCodexAction": "Go to “Allow Codex for this version”",
+        "graderChoiceRequired": "No usable grader is set on your Review route. Pick a grader model in Run setup or save a Review route first.",
+        "graderModelRequired": "Pick an explicit model for the grader before running. No model is chosen automatically.",
+        "graderRouteMissing": "No Review route is saved to grade this run. Pick a grader model in Run setup or save a Review route first.",
+        "graderRouteModelMissing": "Your saved Review route has no model set. Pick a grader model in Run setup or add a model to the Review route.",
+        "graderRouteUnsupported": "Your saved Review route cannot grade evaluations here. Pick a supported grader model in Run setup.",
+        "graderRouteUnavailable": "The runtime on your saved Review route is not available right now. Pick another grader model in Run setup."
       }
     },
     "edit": {
@@ -10041,6 +10093,7 @@
       "review": "Review",
       "research": "Research",
       "browser": "Browser",
+      "shopping": "Shopping",
       "computer": "Computer",
       "automation": "Automation",
       "design": "Design",
@@ -11306,6 +11359,7 @@
         "plan": "Plan",
         "memory": "Memory",
         "runs": "Runs",
+        "shop": "Shopping",
         "computer": "Computer",
         "mcp": "Tools"
       },
@@ -11719,6 +11773,8 @@
       "templateComputer": "Use my Mac to {caret}",
       "suggestWeb": "Look up … on the web",
       "templateWeb": "Look up {caret} on the web",
+      "suggestShopping": "I want to buy…",
+      "templateShopping": "I want to buy {caret}",
       "suggestFix": "Fix … in {project}",
       "templateFix": "Fix {caret} in {project}",
       "suggestSkill": "Create Skill",
@@ -12044,6 +12100,7 @@
         "review": "Reviewing",
         "research": "Researching",
         "browser": "Browsing",
+        "shopping": "Shopping",
         "computer": "Using the computer",
         "automation": "Automating",
         "design": "Designing",
@@ -12150,6 +12207,8 @@
       "computer": "Control your Mac?",
       "computerBody": "Asked on the owner’s phone, from a WhatsApp conversation. Only a yes from that phone lets the assistant use the mouse and keyboard, until this task ends. You can deny it here.",
       "route_change": "Route change",
+      "video_gate": "Video review",
+      "videoGateLoadFailed": "Could not load the video review. Reload the page to try again.",
       "assuming": "Otherwise I'll assume: {list}",
       "skipNote": "Anything the assistant should know (optional)…",
       "relayed": "from run {id}",
@@ -12371,6 +12430,56 @@
       "conversation": "This conversation",
       "label": "Assistant controls"
     },
+    "videoGate": {
+      "storyboard": "Approve the storyboard and its quota budget?",
+      "frames": "Which frames should be used for the clips?",
+      "clips": "Which clip attempts and segments should be used in the edit?",
+      "cut": "Approve this proxy for the final render?",
+      "sheet": "Contact sheet",
+      "noSheet": "Contact sheet unavailable",
+      "proxy": "Cut preview",
+      "noProxy": "Cut preview unavailable",
+      "picture": "{row} · candidate {candidate}",
+      "modelPick": "Model pick",
+      "noRows": "No candidates are ready for review.",
+      "waitingPick": "Waiting for a recorded model pick for every row.",
+      "note": "Note for {row}",
+      "repeat": "Include {row} in another round",
+      "anotherRound": "Another round",
+      "requested": "Another round requested",
+      "approve": "Approve",
+      "approved": "Approved",
+      "saving": "Saving…",
+      "failed": "Could not save the review. {reason}",
+      "stale": "The project changed. Review the latest version before answering.",
+      "refresh": "Refresh review",
+      "refreshFailed": "Could not refresh the review. {reason}",
+      "wholeStoryboard": "Storyboard",
+      "concept": "Concept",
+      "framePrompt": "Frame prompt",
+      "motionPrompt": "Motion prompt",
+      "shots": "Shot list",
+      "shot": "{id} · {scene} · beats {start}–{end}",
+      "segment": "{id} · {start}–{end} s",
+      "budget": "Quota estimate",
+      "reviseBudget": "Revise the budget for another round",
+      "maxWindows": "Maximum Gemini quota windows",
+      "maxCredits": "Maximum Flow credits",
+      "cost": "{surface} · estimated {expected} · available {left}",
+      "upperBound": "up to {value}",
+      "unknown": "unknown",
+      "credits": "{value} credits",
+      "count": "{value} generations",
+      "percent": "{value}%",
+      "windows": "Quota windows: {count}",
+      "skipped": "Skipped surfaces",
+      "gaveUp": "Plan adjustments",
+      "replan": "Generate a new plan to review its quota estimate.",
+      "mode": "Project mode on approval",
+      "manual": "Manual",
+      "assisted": "Assisted",
+      "auto": "Automatic"
+    },
     "routeChange": {
       "phone": {
         "identify": "Use Reply on the route card, or include its full ID with your answer.",
@@ -12480,6 +12589,50 @@
         "jev_incomplete": "Jev returned an incomplete split",
         "nothing_left": "No budget left"
       }
+    },
+    "shopping": {
+      "ledger": "Shopping comparison",
+      "loading": "Loading shopping comparison…",
+      "missing": "This shopping request is no longer available.",
+      "loadError": "Could not load the shopping comparison.",
+      "progress": "Shopping progress",
+      "stage": {
+        "country": "Country",
+        "sources": "Sources",
+        "search": "Search",
+        "stores": "Stores",
+        "ranking": "Ranking",
+        "done": "Done"
+      },
+      "status": {
+        "researching": "Researching",
+        "searching": "Searching",
+        "checking": "Checking stores",
+        "ranking": "Ranking",
+        "done": "Done",
+        "failed": "Failed",
+        "cancelled": "Cancelled"
+      },
+      "best": "Best pick",
+      "noPick": "No offer was recommended.",
+      "alternatives": "Alternatives",
+      "risky": "Cheaper but risky",
+      "stores": "Stores checked",
+      "evidence": "Evidence",
+      "score": "Score {score}/100",
+      "verdict": {
+        "trusted": "Trusted",
+        "caution": "Caution",
+        "avoid": "Avoid",
+        "unknown": "Unknown"
+      },
+      "captured": "Captured {time}",
+      "pricesChange": "Prices and availability can change.",
+      "total": "Total {price}",
+      "shippingUnknown": "Shipping unknown",
+      "pix": "{price} with Pix",
+      "interestFree": "{count} × {price} interest-free",
+      "installments": "{count} × {price}"
     },
     "routes": {
       "budgetDecision": "budget re-route",
@@ -12598,6 +12751,7 @@
         "review": "Review",
         "research": "Research",
         "browser": "Browser",
+        "shopping": "Shopping",
         "computer": "Computer use",
         "automation": "Automation",
         "design": "Design",
@@ -12612,6 +12766,7 @@
         "review": "Use this choice for review tasks",
         "research": "Use this choice for research tasks",
         "browser": "Use this choice for browser tasks",
+        "shopping": "Use this choice for shopping tasks",
         "computer": "Use this choice for computer use tasks",
         "automation": "Use this choice for automation tasks",
         "design": "Use this choice for design tasks",
@@ -12625,6 +12780,8 @@
       "cancelling": "Cancelling…",
       "expiresIn": "Expires in {time}",
       "invalid": "That route is not available. Pick another option.",
+      "useBrowserRoute": "Use Browser route",
+      "needsBrowser": "Needs the browser",
       "brainDecides": "Assistant chooses",
       "resetAll": "Reset all",
       "whenToAsk": "When to ask",
@@ -12856,6 +13013,10 @@
         "browser": {
           "label": "Browser",
           "desc": "Web tasks in the SynaBun browser"
+        },
+        "shopping": {
+          "label": "Shopping",
+          "desc": "Find the best deal and check the store is reliable"
         },
         "computer": {
           "label": "Computer use",
@@ -14796,6 +14957,14 @@
     "youtube": {
       "label": "YouTube",
       "purpose": "YouTube Studio in the browser: find and download trailers, upload, edit, schedule, playlists and analytics"
+    },
+    "shopping": {
+      "label": "Shopping",
+      "purpose": "Compare offers and check retailers using country-specific public evidence"
+    },
+    "video_studio": {
+      "label": "Video Studio",
+      "purpose": "Plan storyboards, generate frames and clips, edit on the beat and render videos"
     },
     "discord": {
       "label": "Discord",

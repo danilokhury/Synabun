@@ -117,7 +117,7 @@ export const MASCOT_VIEWBOX = '0 0 280 140';
 
 /** One pose per tool kind (shared with the activity rack's kind ids). */
 export const MASCOT_KINDS = Object.freeze(['shell', 'read', 'edit', 'search', 'web', 'subagent', 'plan', 'memory', 'runs', 'computer', 'think', 'mcp']);
-export const MASCOT_STATES = Object.freeze(['idle', 'sleep', 'watch', 'wait', 'success', 'error', 'blocked', 'offline']);
+export const MASCOT_STATES = Object.freeze(['idle', 'sleep', 'watch', 'wait', 'success', 'error', 'blocked', 'offline', 'shopping', 'shopping-found']);
 /** The Assistant's cards the mascot presents (asst-ask.js): next steps and confirms, decisions, questions. */
 export const MASCOT_CARD_POSES = Object.freeze(['present', 'pick', 'ask']);
 export const MASCOT_POSES = Object.freeze([...MASCOT_KINDS, ...MASCOT_STATES, 'project', 'budget', 'skill', ...MASCOT_CARD_POSES]);
@@ -233,6 +233,7 @@ const PROP_BOX = Object.freeze({
   read: [65, 20, 150, 88],
   edit: [188, 93, 56, 44],
   search: [215, 31, 48, 46],
+  shopping: [0, 0, 24, 24],
   web: [216, 10, 44, 40],
   subagent: [216, 38, 68, 44],
   plan: [14, 17, 50, 67],
@@ -399,6 +400,10 @@ const MINIS = [
  * look: follows look(), easing with this time constant (ms).
  */
 const POSES = {
+  __proto__: null, // An incoming pose name can only select a registered pose.
+  // The drawn GIF owns all eight cels, so the rig can sleep during playback.
+  shopping: { motion: 'still', frame: blankFrame },
+  'shopping-found': { motion: 'once', settle: 0, hold: 1200, frame: blankFrame },
   // Empty-state controls: host-directed gaze, the same ticker and prop painter as tool kinds.
   project: {
     motion: 'loop', blinks: true, look: 70,
@@ -931,6 +936,11 @@ export function reactionFrame(frame, name, p) {
 // ── Props: small, currentColor, in the face's pill geometry ──
 
 const PROPS = {
+  shopping: { // Standalone glyph for the starter and the shopping ledger row.
+    markup: () => '<g fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M5 8h14l1 13H4z"/><path d="M8 9V7a4 4 0 0 1 8 0v2"/></g>',
+    refs: () => ({}),
+    update() {},
+  },
   project: {
     markup: () => '<g fill="none" stroke="currentColor" stroke-opacity=".7" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M208 117V84q0-4 4-4h15l7 8h25v29z"/><path class="syna-folder-front" d="M208 117l5-23h49l-5 23z"/><path class="syna-folder-paper" d="M223 93V85h22v8M229 89h10"/></g>',
     refs: g => ({ front: g.querySelector('.syna-folder-front'), paper: g.querySelector('.syna-folder-paper') }),
@@ -1976,7 +1986,7 @@ function createPainter(svg, uid) {
 export function paintMascotProp(svg, kind) {
   if (!svg || !PROP_BOX[kind]) return;
   const frame = stillFrame(kind);
-  paintMascot(svg, markStill({ ...frame, face: { dx: 0, dy: 0, rot: 0, op: 1 }, prop: { ...frame.prop, dx: 0, dy: 0 } }));
+  paintMascot(svg, markStill({ ...frame, face: { dx: 0, dy: 0, rot: 0, op: 1 }, prop: { ...frame.prop, name: kind, dx: 0, dy: 0 } }));
 }
 
 const painters = new WeakMap();

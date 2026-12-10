@@ -24,7 +24,7 @@
 import { fork } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { ADDRESS_KEYS, CONN, ERR, EV, LIMITS, OP, PROTOCOL_VERSION, pickPrefs, validateEvent } from './protocol.js';
+import { ADDRESS_KEYS, CONN, ERR, EV, LIMITS, OP, PROTOCOL_VERSION, pickPrefs, validateEvent, validateOp } from './protocol.js';
 import { resolveWhatsAppPaths } from './paths.js';
 import { redactLogLine, redactWa } from './redact.js';
 
@@ -122,6 +122,7 @@ export function createWhatsAppManager({
   hostPath = HOST_PATH,
   forkImpl = fork,
   loadRuntime = undefined,
+  bindGatePictureSender,
   log = () => {},
   now = () => Date.now(),
   respawnBackoffMs = [1000, 5000, 15000, 60000, 300000],
@@ -649,6 +650,14 @@ export function createWhatsAppManager({
     listeners.get(name).add(fn);
     return () => listeners.get(name)?.delete(fn);
   }
+
+  // Only the in-process gate service gets this sender. It is absent from the manager's public operations.
+  bindGatePictureSender?.((png, caption) => {
+    const check = validateOp({ op: OP.GATE_PICTURE, png, caption });
+    if (!check.ok) return Promise.resolve(fail(check.code, check.message));
+    if (!ready) return Promise.resolve(fail(ERR.HOST_UNAVAILABLE, 'the WhatsApp host is not running'));
+    return request(OP.GATE_PICTURE, { png: Buffer.from(png), caption }, { timeoutMs: sendFileTimeoutMs });
+  });
 
   return {
     start,

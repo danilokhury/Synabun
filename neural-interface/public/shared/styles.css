@@ -20805,6 +20805,7 @@
   .sx-test-case-id { font: 500 var(--fs-xs)/1.4 var(--ff-mono, 'JetBrains Mono', monospace); color: var(--t-bright); overflow-wrap: anywhere; }
   .sx .sx-tag--train, .sx .sx-tag--validation, .sx .sx-tag--test { font-size: var(--sx-meta); padding: 0 6px; }
   .sx .sx-tag--test { color: var(--sx-gold); border-color: color-mix(in oklab, var(--sx-gold) 40%, transparent); }
+  .sx .sx-tag--warn { font-size: var(--sx-meta); padding: 0 6px; color: var(--sx-warn); border-color: color-mix(in oklab, var(--sx-warn) 40%, transparent); background: color-mix(in oklab, var(--sx-warn) 8%, transparent); }
   .sx-test-dots { display: inline-flex; flex-wrap: wrap; gap: 3px; }
   .sx-test-dot { width: 10px; height: 10px; border-radius: 3px; background: var(--s-medium); border: 1px solid var(--b-light); }
   .sx-test-dot--running { background: var(--sx-info); animation: sx-ai-pulse 1.6s ease-in-out infinite; }
@@ -20825,6 +20826,7 @@
   .sx-test-delta--up { color: var(--sx-ok); }
   .sx-test-delta--down { color: var(--sx-err); }
   .sx-test-delta--flat, .sx-test-delta--none { color: var(--t-secondary); }
+  .sx-test-delta--warn { color: var(--sx-warn); }
   .sx-test-table { width: 100%; border-collapse: collapse; font-size: var(--fs-xs); }
   .sx-test-table th, .sx-test-table td { padding: 6px 8px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--b-subtle); }
   .sx-test-table thead th { font-weight: 500; color: var(--t-secondary); border-bottom-color: var(--b-light); }

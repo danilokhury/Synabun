@@ -73,9 +73,10 @@
 // worker IN-FOLDER confinement off macOS is therefore best-effort, not a guarantee. See docs/assistant.md → Worker
 // confinement → "Protected-worker in-folder confinement off macOS is NOT equivalent to macOS".
 
-import { chmodSync, existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { constants as fsConstants, chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { OPENCODE_EVAL_CONFIG_FILE, OPENCODE_EVAL_CONFIG_TEXT } from './skills/eval-confinement.js';
 
 export const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 /**
@@ -163,6 +164,57 @@ function metadataAncestors(allowPaths, denyPaths) {
   return [...out];
 }
 
+const OPENCODE_EVAL_CONFIG_BYTES = Buffer.from(OPENCODE_EVAL_CONFIG_TEXT, 'utf8');
+
+/**
+ * True when canonical path `target` sits strictly inside canonical directory `root`.
+ */
+function insideDir(target, root) {
+  const base = root === '/' ? '/' : root.replace(/\/+$/, '');
+  return base ? target !== base && target.startsWith(base === '/' ? '/' : `${base}/`) : false;
+}
+
+/**
+ * An OpenCode skill-eval serve reads `OPENCODE_CONFIG = <trialDir>/opencode-eval.json`, written beside the job folder
+ * (`work/`) by lib/skills/eval-confinement.js openCodeEvalEnv right before server.js workerOsIsolation runs. Because
+ * workerAllowBacks allows back `work/` (never `<trialDir>`), the data-home deny blocks that file with EPERM. Return
+ * its canonical path for a read-only `(literal …)` allow-back when — and ONLY when — `cwd` is itself allowed back,
+ * the sibling sits strictly inside a denied tree (and is not already covered by an allow-back), and the entry is a
+ * single-link regular file holding the exact OPENCODE_EVAL_SETTINGS JSON bytes (never following symlinks or blocking
+ * on FIFOs, never widening `<trialDir>` or exposing arbitrary files).
+ */
+function siblingOpenCodeEvalConfig(cwd, denyPaths, allowPaths) {
+  if (typeof cwd !== 'string' || !cwd) return null;
+  const cCwd = canonicalPath(cwd);
+  const allows = (allowPaths || []).filter((p) => typeof p === 'string' && p).map(canonicalPath);
+  if (!allows.includes(cCwd)) return null;
+  const trialDir = dirname(cCwd);
+  if (trialDir === cCwd) return null;
+  const candidate = join(trialDir, OPENCODE_EVAL_CONFIG_FILE);
+  const denies = (denyPaths || []).filter((p) => typeof p === 'string' && p).map(canonicalPath);
+  if (!denies.some((d) => insideDir(candidate, d))) return null;
+  if (allows.some((a) => candidate === a || insideDir(candidate, a))) return null;
+  let fd = null;
+  try {
+    const lst = lstatSync(candidate);
+    if (!lst.isFile() || lst.nlink !== 1 || lst.size !== OPENCODE_EVAL_CONFIG_BYTES.length) return null;
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0);
+    fd = openSync(candidate, flags);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1 || st.size !== OPENCODE_EVAL_CONFIG_BYTES.length) return null;
+    const buf = Buffer.alloc(OPENCODE_EVAL_CONFIG_BYTES.length + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const n = readSync(fd, buf, total, buf.length - total, total);
+      if (n <= 0) break;
+      total += n;
+    }
+    return total === OPENCODE_EVAL_CONFIG_BYTES.length && buf.subarray(0, total).equals(OPENCODE_EVAL_CONFIG_BYTES) ? candidate : null;
+  } catch { return null; } finally {
+    if (fd !== null) { try { closeSync(fd); } catch {} }
+  }
+}
+
 /**
  * The Seatbelt profile for a guarded worker tree.
  * @param {object} o
@@ -177,6 +229,10 @@ function metadataAncestors(allowPaths, denyPaths) {
  * @param {string[]} [o.allowPaths] folders allowed back AFTER the denies (the run's own scratch / cwd / config), so
  *                               a path under a denied tree the run truly needs survives. Canonicalised; placed last
  *                               (last match wins).
+ * @param {string[]} [o.allowReadFiles] individual files allowed back READ-ONLY (`(literal …)`) AFTER the denies (e.g.
+ *                               an OpenCode eval serve's `<trialDir>/opencode-eval.json`), without opening their
+ *                               parent folder or granting writes. Canonicalised; denied ancestors receive
+ *                               metadata-only lookup grants alongside `allowPaths`.
  * @param {number[]} [o.denyLocalPorts] ports blocked OUTBOUND on this computer's own addresses only (`localhost:<port>`):
  *                               a relay found on an internet port (22, 53, 80, 443), and local SSH.
  * @param {{ allowPorts:number[] }} [o.strictLocal] relay detection FAILED for this run: no outbound connection at all
@@ -192,7 +248,7 @@ function metadataAncestors(allowPaths, denyPaths) {
  * @param {string} [o.note] a short comment line (the run id), for readability in a log.
  * @returns {string} the profile text (ends with a newline).
  */
-export function buildWorkerSandboxProfile({ denyPorts = [], denyLocalPorts = [], denyPortRange = null, denyPaths = [], allowPaths = [], note = '', strictLocal = null } = {}) {
+export function buildWorkerSandboxProfile({ denyPorts = [], denyLocalPorts = [], denyPortRange = null, denyPaths = [], allowPaths = [], allowReadFiles = [], note = '', strictLocal = null } = {}) {
   const localOnly = new Set(cleanPorts(denyLocalPorts));
   // A port the internet needs is never denied on every host: it goes to the local-only list instead.
   const ports = cleanPorts(denyPorts).filter((p) => { if (INTERNET_PORTS.includes(p)) { localOnly.add(p); return false; } return true; });
@@ -200,6 +256,7 @@ export function buildWorkerSandboxProfile({ denyPorts = [], denyLocalPorts = [],
     ? { from: Math.max(1, Number(denyPortRange.from)), to: Math.min(65535, Number(denyPortRange.to)) } : null;
   const denies = [...new Set((denyPaths || []).filter((p) => typeof p === 'string' && p).map(canonicalPath))];
   const allows = [...new Set((allowPaths || []).filter((p) => typeof p === 'string' && p).map(canonicalPath))];
+  const readFiles = [...new Set((allowReadFiles || []).filter((p) => typeof p === 'string' && p).map(canonicalPath))];
   const channelPorts = strictLocal ? cleanPorts(strictLocal.allowPorts) : [];
   const lines = ['(version 1)'];
   if (note) lines.push(`; ${String(note).replace(/[\r\n]+/g, ' ').slice(0, 200)}`);
@@ -241,10 +298,12 @@ export function buildWorkerSandboxProfile({ denyPorts = [], denyLocalPorts = [],
   // Allowed back LAST (last match wins): the run's own scratch folder, its cwd when that is inside the data home
   // (skill-drafting workspaces), and its OpenCode config folder — everything the run legitimately needs there.
   for (const path of allows) lines.push(`(allow file-read* file-write* (subpath ${sexpr(path)}))`);
+  // Single read-only files (literal, never subpath and never write): e.g. an OpenCode eval serve's opencode-eval.json.
+  for (const file of readFiles) lines.push(`(allow file-read* (literal ${sexpr(file)}))`);
   // Metadata-only on the denied ancestors of each allow-back, so `node scratch/probe.mjs` can lstat its way in
   // (without this, a denied data-home ancestor fails EPERM before the script runs). Directory nodes only (literal),
   // placed after the file allow-backs so this metadata grant is the last match for those paths.
-  for (const dir of metadataAncestors(allows, denies)) lines.push(`(allow file-read-metadata (literal ${sexpr(dir)}))`);
+  for (const dir of metadataAncestors([...allows, ...readFiles], denies)) lines.push(`(allow file-read-metadata (literal ${sexpr(dir)}))`);
   return `${lines.join('\n')}\n`;
 }
 
@@ -300,9 +359,9 @@ export function writeWorkerSandbox({ dir, profile, realExecutable = null, nodeRu
  * falls back to the in-code guard and says so.
  * @param {{ allowPorts:number[] }} [o.strictLocal] the relay detection failed: the strict profile (see
  *   buildWorkerSandboxProfile), with `allowPorts` the worker channel.
- * @returns {{ denyPorts:number[], denyLocalPorts:number[], denyPortRange:{from,to}|null, denyPaths:string[], allowPaths:string[], note:string, strictLocal:object|null } | null}
+ * @returns {{ denyPorts:number[], denyLocalPorts:number[], denyPortRange:{from,to}|null, denyPaths:string[], allowPaths:string[], allowReadFiles:string[], note:string, strictLocal:object|null } | null}
  */
-export function workerSandboxPlan({ confinement, serverPort = null, reservedPortRange = null, extraDenyPorts = [], denyPaths = [], allowPaths = [], strictLocal = null, platform = process.platform } = {}) {
+export function workerSandboxPlan({ confinement, serverPort = null, reservedPortRange = null, extraDenyPorts = [], denyPaths = [], allowPaths = [], allowReadFiles = [], strictLocal = null, platform = process.platform } = {}) {
   if (!sandboxSupported(platform)) return null;
   if (!confinement || !confinement.enforced) return null; // only an enforced guard (read-only / workspace) is wrapped
   const denyPorts = [];
@@ -316,6 +375,9 @@ export function workerSandboxPlan({ confinement, serverPort = null, reservedPort
     if (INTERNET_PORTS.includes(n)) denyLocalPorts.push(n); else denyPorts.push(n);
   }
   const strictAllow = strictLocal ? cleanPorts(strictLocal.allowPorts) : [];
+  const readFiles = [...new Set((allowReadFiles || []).filter((p) => typeof p === 'string' && p))];
+  const evalConfig = siblingOpenCodeEvalConfig(confinement.cwd, denyPaths, allowPaths);
+  if (evalConfig && !readFiles.some((p) => canonicalPath(p) === evalConfig)) readFiles.push(evalConfig);
   return {
     denyPorts: [...new Set(denyPorts)],
     denyLocalPorts: [...new Set(denyLocalPorts)],
@@ -323,6 +385,7 @@ export function workerSandboxPlan({ confinement, serverPort = null, reservedPort
       ? { from: Number(reservedPortRange.from), to: Number(reservedPortRange.to) } : null,
     denyPaths: [...new Set((denyPaths || []).filter(Boolean))],
     allowPaths: [...new Set((allowPaths || []).filter(Boolean))],
+    allowReadFiles: readFiles,
     note: `synabun worker ${confinement.capability} (${confinement.mode})${strictLocal ? ' strict' : ''}`,
     strictLocal: strictLocal ? { allowPorts: strictAllow } : null,
   };

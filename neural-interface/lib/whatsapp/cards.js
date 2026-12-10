@@ -179,6 +179,9 @@ function isApprovalElicitation(normalized) {
  */
 export function cardFromPacket(packet, { sessionId = null, level = 'ask', now = Date.now() } = {}) {
   if (!packet || typeof packet !== 'object') return null;
+  // Studio gates have their own authenticated event, picture and revision-bound answer.
+  const request = packet.request ?? packet.event?.request;
+  if (request?.subtype === 'video_gate' || request?.kind === 'video_gate') return null;
   let normalized = null;
   let source = 'brain';
   let runId = null;

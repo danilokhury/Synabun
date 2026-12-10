@@ -70,7 +70,7 @@ import { createAskTail } from './asst-ask-tail.js';
 import { limitFromText } from './asst-limit.js';
 import { createLimitDock } from './asst-limit-dock.js';
 import { createLimitWait } from './asst-limit-wait.js';
-import { synabunToolKey, synabunToolLabel } from '../synabun-tools.js';
+import { synabunToolKey, synabunToolLabel, synabunToolSummary } from '../synabun-tools.js';
 import { normalizeToolHeartbeat } from '../tool-heartbeat.js';
 import { createStickyScrollController } from '../ui-scroll-follow.js';
 import { createShownGate } from '../sidepanel-shown.js';
@@ -119,7 +119,22 @@ export const ICON_ASSISTANT = '<svg viewBox="0 0 24 24" fill="currentColor"><rec
 const ICON_MEMORY = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="8" y="5.5" width="11" height="5" rx="2.5" transform="rotate(-12 13.5 8)"/><rect x="4.5" y="12.5" width="11" height="5" rx="2.5" transform="rotate(-12 10 15)"/></svg>';
 const ICON_ESCALATE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
 // SynaBun's own MCP tools: Claude/Codex `mcp__SynaBun__x`, OpenCode `SynaBun_x` (synabun-tools.js, every panel's).
-export function synabunToolName(name) { return synabunToolKey(name); }
+export function synabunToolName(name) {
+  // A dynamic tool call can carry just the tool name; dotted tool namespaces occur in host transcripts.
+  const raw = String(name || '').replace(/^(?:functions|tools)\./, '');
+  const key = synabunToolKey(raw);
+  if (key) return key;
+  const shopping = /^(?:synabun\.)?(shopping(?:_extract)?)$/i.exec(raw);
+  return shopping ? shopping[1].toLowerCase() : null;
+}
+
+/** The tool appends its own marker after any quoted evidence in the body. */
+export function shoppingRequestId(name, text) {
+  if (synabunToolName(name) !== 'shopping') return null;
+  let id = null;
+  for (const marker of text.matchAll(/^shopping_request: (shp_[a-z0-9]+)\r?$/gm)) id = marker[1];
+  return id;
+}
 const RESULT_ERRORS = { error_max_turns: 'Stopped: the turn limit was reached.', error_max_budget_usd: 'Stopped: the budget cap was reached.', error_during_execution: 'The turn failed.', error_max_structured_output_retries: 'Stopped: structured output kept failing.' };
 const INTERRUPTED_RE = /\b(?:interrupted|aborted|cancell?ed)\b/i;
 
@@ -584,7 +599,7 @@ const MAX_DIFF_LINES = 400; // an edit's mini diff draws this many lines; "Show 
 // The empty state's suggestions (asst-panel.js ids) and the kind each one is about.
 // A tool result that only says its command went on in the background (OpenCode 2.3): none of the output is in it.
 const isBackgroundNotice = (result) => typeof result === 'string' && /^Command moved to the background \(shell ID: /.test(result);
-const SUGGESTION_KINDS = { computer: 'computer', web: 'web', fix: 'edit', skill: 'skill', schedule: 'plan', remember: 'memory' };
+const SUGGESTION_KINDS = { computer: 'computer', web: 'web', shopping: 'shopping', fix: 'edit', skill: 'skill', schedule: 'plan', remember: 'memory' };
 
 /**
  * createRenderer(transcriptEl, hooks)
@@ -685,6 +700,7 @@ export function createRenderer(transcriptEl, hooks = {}) {
   // ledger with one row per tool kind, a receipt once it settles. The state
   // lives on the DOM tail, so the live path and a replayed journal agree.
   const racks = new Set();
+  const shoppingCards = new Map(); // request id → its transcript row and current read
   const stepsById = new Map(); // tool_use id → step (updates are idempotent across racks)
   const headers = new WeakMap(); // station header → { rack, st }
   let rackSeq = 0;
@@ -751,6 +767,8 @@ export function createRenderer(transcriptEl, hooks = {}) {
   /** What a step says; a call still streaming its input says "…" until the input arrives. */
   const sayOf = (step) => {
     const say = sayCall(step, sayCtx);
+    const key = synabunToolName(step.name);
+    if (key === 'shopping' || key === 'shopping_extract') say.detail = synabunToolSummary(key, step.input);
     if (step.ghost && step.type === 'call' && !Object.keys(step.input || {}).length) { say.text = '…'; say.detail = '…'; say.segments = null; say.mono = false; say.meta = []; }
     return say;
   };
@@ -1533,6 +1551,41 @@ export function createRenderer(transcriptEl, hooks = {}) {
     return '';
   }
 
+  function showShoppingRequest(id) {
+    let card = shoppingCards.get(id);
+    if (!card || !$msgs.contains(card.row)) {
+      const row = el('article', 'asst-shopping-card');
+      row.dataset.shoppingRequest = id;
+      row.tabIndex = 0;
+      row.setAttribute('aria-label', t('assistant.shopping.ledger', 'Shopping comparison'));
+      row.textContent = t('assistant.shopping.loading', 'Loading shopping comparison…');
+      card = { row, read: null, found: false };
+      shoppingCards.set(id, card);
+      append(row);
+    }
+    card.read?.abort();
+    const read = new AbortController();
+    card.read = read;
+    const liveTurn = muted || replayDraw ? null : turnSeq;
+    // A history window may include many results for this request at once.
+    import('./asst-shopping.js').then(async ({ refreshShoppingCard }) => {
+      if (read.signal.aborted) return;
+      const found = await refreshShoppingCard(card.row, id, t, read.signal);
+      if (read.signal.aborted) return;
+      if (found && !card.found) {
+        card.found = true;
+        if (liveTurn === turnSeq && !calm()) {
+          const target = visibleMascot();
+          const free = (target?.kind === 'stage' && !newestStage()?.held) || (target?.kind === 'working' && !workingFace?.held);
+          if (free && target.el.getClientRects?.().length) target.rig.setPose?.('shopping-found', { then: 'idle' });
+        }
+      }
+      scrollEnd();
+    }).catch(() => {
+      if (!read.signal.aborted) card.row.textContent = t('assistant.shopping.loadError', 'Could not load the shopping comparison.');
+    });
+  }
+
   function updateToolResult(ev) {
     const id = ev?.tool_use_id;
     const step = id ? stepsById.get(id) : null;
@@ -1540,6 +1593,8 @@ export function createRenderer(transcriptEl, hooks = {}) {
     const text = resultText(ev.content);
     // The same result again (a replay of what is on screen): nothing changes, not even the clock.
     if (step.state !== 'running' && !step.stale && step.result === text) return;
+    const requestId = shoppingRequestId(step.name, text);
+    if (requestId) showShoppingRequest(requestId);
     step.result = text;
     step.stale = false;
     let outcome = callOutcome(step, text, !!ev.is_error, t, ev.detail || null);
@@ -2254,7 +2309,7 @@ export function createRenderer(transcriptEl, hooks = {}) {
     const poseKey = `${kind}|${opts ? JSON.stringify(opts) : ''}`;
     if (rack.pose === poseKey) return;
     const wasStep = rack.poseStep;
-    rack.rig.setPose?.(kind, opts);
+    rack.rig.setPose?.(kind === 'shop' ? 'shopping' : kind, opts);
     rack.pose = poseKey;
     rack.poseStep = step;
     // A new call answers with a small gesture: the computer clicks, the plan ticks a box.
@@ -2616,8 +2671,9 @@ export function createRenderer(transcriptEl, hooks = {}) {
     const mode = rack.live && rack.awakeKey === st.key ? 'eyes' : 'prop';
     if (st.faceMode === mode) return;
     st.faceMode = mode;
-    if (mode === 'eyes') mountStill(st.face, st.kind, KIND_SPECS[st.kind]?.glyph || '#', { staticGlyph: true });
-    else mountProp(st.face, st.kind, KIND_SPECS[st.kind]?.glyph || '#');
+    const pose = st.kind === 'shop' ? 'shopping' : st.kind;
+    if (mode === 'eyes') mountStill(st.face, pose, KIND_SPECS[st.kind]?.glyph || '#', { staticGlyph: true });
+    else mountProp(st.face, pose, KIND_SPECS[st.kind]?.glyph || '#');
   }
 
   /**
@@ -2803,7 +2859,7 @@ export function createRenderer(transcriptEl, hooks = {}) {
     if (step.kind === 'computer') { const base = computerToolName(step.name) || 'computer'; return t(`assistant.computer.tool.${base}`, COMPUTER_TOOL_TITLES[base] || 'Computer'); }
     // A SynaBun tool by the name every panel gives it ('Bluesky · Post'); any other MCP tool by its words.
     const sbKey = synabunToolName(step.name);
-    if (sbKey != null) return synabunToolLabel(sbKey);
+    if (sbKey != null) return synabunToolLabel(sbKey, step.input);
     if (step.kind === 'mcp') return toolWords(step.name);
     return step.name || 'tool';
   }
@@ -4556,6 +4612,8 @@ export function createRenderer(transcriptEl, hooks = {}) {
     for (const rack of [...racks]) dropRack(rack);
     stopTicker();
     stepsById.clear();
+    for (const card of shoppingCards.values()) card.read?.abort();
+    shoppingCards.clear();
   }
 
   function clear() {

@@ -3,6 +3,7 @@ import { readStoredToolListRecord, toolListRecordForUpdate } from './lib/tool-li
 import { externalServerInventory, selectExternalServers, externalCatalogReport, mergeExternalAvailability, EXTERNAL_SERVER_LIMITATIONS, scopeOpenCodeServers, retainExternalRefs, writePrivateMcpConfig, redactMcpValues, mcpSecretValues } from './lib/mcp-external-servers.js';
 import { openCodeWorkerData } from './lib/opencode-worker-data.js';
 import { resumeSandboxPlan } from './lib/worker-resume.js';
+import { parseCronField, cronMatchesDate, getNowInTimezone, getNextCronRun, nextRunAfterFire, checkStoredNextRun, reconcileStoredNextRuns } from './lib/schedule-cron.js';
 import { waitForSynabunTools, synabunConfigured, invalidateSynabunTools, synabunToolsTimeoutText } from './lib/opencode-mcp-ready.js';
 import { connectClaudeSkin } from './lib/claude-skin-connect.js';
 import { createHistoryCollector, createChainIndex, transcriptNotFound } from './lib/claude-history.js';
@@ -30,7 +31,8 @@ import { createPageSession, fromAutomationBrowser, PAGE_SECRET_PATHS, PAGE_SECRE
 import { normalizeViewUrl } from './public/shared/view-variant.js';
 import { createPeerIdentity, debugClientPolicy, PEER_VERDICT, peerAuthority } from './lib/peer-identity.js';
 import { createOwnerAuthority, isAgentCall } from './lib/owner-authority.js';
-import { useDefaultJsonParser, parseClientDiagnostics, createClientDiagnostics } from './lib/client-diagnostics.js';
+import { useDefaultJsonParser as useDefaultJsonOutsideShopping, parseClientDiagnostics, createClientDiagnostics } from './lib/client-diagnostics.js';
+import { createShoppingApi, parseShoppingJson } from './lib/shopping/api.js';
 import { collectRelayListenerPorts, localProxyPorts } from './lib/worker-relay-ports.js';
 import { machineNames } from './lib/machine-names.js';
 import { draftConfinementSupport } from './lib/skills/draft-confinement.js';
@@ -625,6 +627,9 @@ let _assistantRuntime = null;
 // The greeting engine (lib/greeting/): one greeting for every agent. null until it is built (or when it did not start).
 let _greeting = null;
 let _greetingRouter = null;
+let videoStudio = null;
+let videoStudioRouter = null;
+let videoStudioError = 'starting';
 let _greetingError = null;
 let _assistantDispatcher = null;
 // The server's one coordination service (lib/coordination/service.js, DATA_HOME/data/coordination.db), once the
@@ -660,6 +665,10 @@ const requestGates = createRequestGates({
   mcpKey: () => activeMcpKey,
   settingsHint: () => ENV_PATH,
 });
+// Leave shopping bodies for the 256 KiB parser on the guarded API mount.
+function useDefaultJsonParser(req) {
+  return !/^\/api\/shopping(?:\/|$)/i.test(req.path) && useDefaultJsonOutsideShopping(req);
+}
 app.use(requestGates.host);
 app.use(express.json({ limit: '25mb', type: useDefaultJsonParser }));
 
@@ -1823,6 +1832,7 @@ async function startWhatsAppLink() {
       getDispatcher: () => _assistantDispatcher,
       getKvConfig, setKvConfig, broadcastSync, isGuestRequest,
       log: (message, level) => (level === 'warn' || level === 'error' ? console.warn(message) : console.log(message)),
+      getVideoStudio: () => videoStudio,
       getDefaultBrain: readAssistantPanelBrain,
       getLocale: () => loadUiState()['synabun-locale'],
       // "Same as the Assistant" or a model of the Assistant's own catalog (enabled models only).
@@ -2666,6 +2676,7 @@ function gracefulShutdown(reason = 'shutdown') {
 
 async function runGracefulShutdown(reason) {
   gitStatusRunner.shutdown();
+  try { await videoStudio?.stop(); } catch (err) { console.warn('[video-studio] shutdown:', err.message); }
   console.log(`[server] gracefulShutdown(${reason}) — releasing children...`);
 
   // Native automation providers own SDK subprocesses/isolated serves that are
@@ -12548,6 +12559,13 @@ app.post('/api/ui-state', (req, res) => {
 // Host that is not this server's (DNS rebinding), a write from another site's page. See lib/http-guards.js.
 // The checks in front of the routes (lib/request-gate.js) refuse the same callers; these routes do not rely on them.
 const editorOwnerGuard = ownerRouteGuard({ isGuestRequest, port: PORT, allowedOrigins: publicWebOrigins });
+function shoppingCallerGuard(req, res, next) {
+  const caller = browserCaller(req);
+  if (!caller.accepted) return refuseBrowserCaller(res, caller);
+  if (caller.status === 'verified' || skillsAssistantOf(req) || browserOwnerPageOnly(req)) return next();
+  return refuseNotOwnerPage(req, res, 'Shopping requires the owner’s page or a verified SynaBun caller.');
+}
+app.use('/api/shopping', editorOwnerGuard, shoppingCallerGuard, parseShoppingJson, createShoppingApi());
 
 // ── UI blob store — per-entry storage for fat keys (transcript snapshots, node positions, the editor's copies
 // of unsaved buffers). lib/ui-blob-api.js: GET a namespace or an entry, PUT / POST / DELETE one entry. A write
@@ -16321,73 +16339,9 @@ function boundedScheduleNumber(value, fallback, min, max) {
 }
 
 // ── Cron Parser ──
-
-function parseCronField(field, min, max) {
-  const values = new Set();
-  for (const part of field.split(',')) {
-    const trimmed = part.trim();
-    if (trimmed === '*') {
-      for (let i = min; i <= max; i++) values.add(i);
-    } else if (trimmed.includes('/')) {
-      const [range, step] = trimmed.split('/');
-      const stepNum = parseInt(step, 10);
-      let start = min, end = max;
-      if (range !== '*') {
-        if (range.includes('-')) {
-          const parts = range.split('-').map(Number);
-          start = parts[0]; end = parts[1];
-        } else {
-          start = parseInt(range, 10);
-        }
-      }
-      for (let i = start; i <= end; i += stepNum) values.add(i);
-    } else if (trimmed.includes('-')) {
-      const parts = trimmed.split('-').map(Number);
-      for (let i = parts[0]; i <= parts[1]; i++) values.add(i);
-    } else {
-      const n = parseInt(trimmed, 10);
-      if (!isNaN(n)) values.add(n);
-    }
-  }
-  return values;
-}
-
-function cronMatchesDate(cronStr, date) {
-  const fields = cronStr.trim().split(/\s+/);
-  if (fields.length !== 5) return false;
-  const [minute, hour, dayOfMonth, month, dayOfWeek] = fields;
-  return parseCronField(minute, 0, 59).has(date.getMinutes()) &&
-    parseCronField(hour, 0, 23).has(date.getHours()) &&
-    parseCronField(dayOfMonth, 1, 31).has(date.getDate()) &&
-    parseCronField(month, 1, 12).has(date.getMonth() + 1) &&
-    parseCronField(dayOfWeek, 0, 6).has(date.getDay());
-}
-
-// Get the current time in a given timezone as a Date object
-function getNowInTimezone(tz) {
-  try {
-    const str = new Date().toLocaleString('en-US', { timeZone: tz });
-    return new Date(str);
-  } catch {
-    return new Date();
-  }
-}
-
-// Compute next cron fire time (for display), up to 7 days ahead
-function getNextCronRun(cronStr, tz) {
-  const now = getNowInTimezone(tz);
-  const candidate = new Date(now);
-  candidate.setSeconds(0, 0);
-  candidate.setMinutes(candidate.getMinutes() + 1);
-  const maxIterations = 7 * 24 * 60;
-  for (let i = 0; i < maxIterations; i++) {
-    if (cronMatchesDate(cronStr, candidate)) {
-      return candidate.toISOString();
-    }
-    candidate.setMinutes(candidate.getMinutes() + 1);
-  }
-  return null;
-}
+// lib/schedule-cron.js: parseCronField, cronMatchesDate, getNowInTimezone, getNextCronRun (a schedule's cron
+// read on its own timezone's wall clock, returned as a real instant), nextRunAfterFire, checkStoredNextRun and
+// reconcileStoredNextRuns (a stored nextRun is never at or before lastRun, so a schedule cannot re-fire in a loop).
 
 // Count how many times a cron fires in a representative 24h day. Used to give
 // low-frequency schedules (e.g. a once-daily morning post) a longer mutex-deferral
@@ -16500,7 +16454,7 @@ async function launchScheduledLoop(schedule) {
     if (idx !== -1) {
       schedules[idx].lastRun = new Date().toISOString();
       schedules[idx].lastRunResult = 'template_missing';
-      schedules[idx].nextRun = getNextCronRun(schedule.cron, schedule.timezone);
+      schedules[idx].nextRun = nextRunAfterFire(schedule.cron, schedule.timezone, { lastRun: schedules[idx].lastRun });
       saveSchedules(schedules);
     }
     broadcastSync({ type: 'schedule:failed', scheduleId: schedule.id, reason: 'template_missing' });
@@ -16845,7 +16799,7 @@ async function launchScheduledLoop(schedule) {
       schedules[idx].lastRun = new Date().toISOString();
       schedules[idx].lastRunResult = 'launched';
       schedules[idx].runCount = (schedules[idx].runCount || 0) + 1;
-      schedules[idx].nextRun = getNextCronRun(schedule.cron, schedule.timezone);
+      schedules[idx].nextRun = nextRunAfterFire(schedule.cron, schedule.timezone, { lastRun: schedules[idx].lastRun });
       schedules[idx].updatedAt = new Date().toISOString();
       saveSchedules(schedules);
     }
@@ -16941,7 +16895,7 @@ async function launchScheduledLoop(schedule) {
     if (idx !== -1) {
       schedules[idx].lastRun = new Date().toISOString();
       schedules[idx].lastRunResult = `error: ${err.message}`;
-      schedules[idx].nextRun = getNextCronRun(schedule.cron, schedule.timezone);
+      schedules[idx].nextRun = nextRunAfterFire(schedule.cron, schedule.timezone, { lastRun: schedules[idx].lastRun });
       saveSchedules(schedules);
     }
     broadcastSync({ type: 'schedule:failed', scheduleId: schedule.id, reason: err.message });
@@ -17293,7 +17247,20 @@ function evaluateSchedules() {
     // *future* slot, so a schedule that slept through several slots fires once and
     // skips ahead — it never replays every missed slot and never silently drops
     // the fire (the previous "%5 stale refresh" used to discard missed fires).
-    const overdueMs = schedule.nextRun ? (Date.now() - new Date(schedule.nextRun).getTime()) : -1;
+    let overdueMs = schedule.nextRun ? (Date.now() - new Date(schedule.nextRun).getTime()) : -1;
+    // A past nextRun that is at or before lastRun, or not a slot of the cron in its timezone, is not a missed
+    // run: it is a bad value (what the old wall-clock conversion stored, which re-fired every tick all day).
+    // Repair it and never fire for it; a real cron match this minute still fires below.
+    if (overdueMs >= 0) {
+      const check = checkStoredNextRun(schedule);
+      if (check.action === 'repair') {
+        console.log(`[schedule] Repaired nextRun of "${schedule.name}" (${check.reason}: ${schedule.nextRun} → ${check.nextRun}) — not fired`);
+        schedule.nextRun = check.nextRun;
+        schedule.updatedAt = new Date().toISOString();
+        staleAdvanced = true;
+        overdueMs = -1;
+      }
+    }
     const overdue = overdueMs >= 0;
     if (enabled.length > 0 && _scheduleEvalCount % 5 === 0) {
       console.log(`[schedule]   "${schedule.name}" cron=${schedule.cron} now=${now.getHours()}:${String(now.getMinutes()).padStart(2,'0')} match=${matches} overdue=${overdue}`);
@@ -17385,32 +17352,21 @@ function startScheduleEvaluator() {
   // freshness window: a fire missed within CATCHUP_FRESHNESS_MS is caught up once;
   // an older (stale) miss is skipped and its nextRun advanced to the next future
   // slot, so restarting after an overnight sleep doesn't dump a backlog of stale
-  // runs. launchScheduledLoop resets nextRun for the ones that do fire.
+  // runs. launchScheduledLoop resets nextRun for the ones that do fire. A stored nextRun that is no missed run at
+  // all (at or before lastRun, missing, or not a slot of the cron in its timezone: what the old wall-clock
+  // conversion wrote, past or future) is recomputed and never fired (lib/schedule-cron.js reconcileStoredNextRuns).
   setTimeout(() => {
     const schedules = loadSchedules();
-    const now = Date.now();
-    let caughtUp = 0, staleAdvanced = false;
-    for (const schedule of schedules) {
-      if (!schedule.enabled || !schedule.nextRun) continue;
-      const overdueMs = now - new Date(schedule.nextRun).getTime();
-      if (overdueMs < 0) continue;
-      if (overdueMs > CATCHUP_FRESHNESS_MS) {
-        const fresh = getNextCronRun(schedule.cron, schedule.timezone);
-        if (fresh && fresh !== schedule.nextRun) {
-          schedule.nextRun = fresh;
-          schedule.updatedAt = new Date().toISOString();
-          staleAdvanced = true;
-          console.log(`[schedule] Boot: stale miss for "${schedule.name}" (overdue ${Math.round(overdueMs / 60000)}m) — skipped, advanced nextRun to ${fresh}`);
-        }
-        continue;
-      }
-      if (isSchedulePending(schedule.id)) continue;
-      console.log(`[schedule] Boot catch-up for "${schedule.name}" (was due ${schedule.nextRun})`);
-      _scheduleQueue.push(schedule);
-      caughtUp++;
+    const { changed, catchUp, notes } = reconcileStoredNextRuns(schedules, { now: Date.now(), freshnessMs: CATCHUP_FRESHNESS_MS, isPending: isSchedulePending });
+    for (const note of notes) {
+      const name = note.schedule.name;
+      if (note.kind === 'repaired') console.log(`[schedule] Boot: repaired nextRun of "${name}" (${note.reason}: ${note.from} → ${note.to}) — not fired`);
+      else if (note.kind === 'stale') console.log(`[schedule] Boot: stale miss for "${name}" (overdue ${Math.round(note.overdueMs / 60000)}m) — skipped, advanced nextRun to ${note.to}`);
+      else console.log(`[schedule] Boot catch-up for "${name}" (was due ${note.from})`);
     }
-    if (staleAdvanced) saveSchedules(schedules);
-    if (caughtUp > 0) processScheduleQueue();
+    if (changed) saveSchedules(schedules);
+    for (const schedule of catchUp) _scheduleQueue.push(schedule);
+    if (catchUp.length > 0) processScheduleQueue();
   }, 10_000);
 }
 
@@ -22348,6 +22304,18 @@ const SYNABUN_TOOL_PERMISSIONS = [
   'mcp__SynaBun__youtube_endscreen',
   'mcp__SynaBun__youtube_analytics',
   'mcp__SynaBun__youtube_channel',
+  'mcp__SynaBun__shopping',
+  'mcp__SynaBun__shopping_extract',
+  'mcp__SynaBun__video_project',
+  'mcp__SynaBun__video_surface',
+  'mcp__SynaBun__video_storyboard',
+  'mcp__SynaBun__video_frames',
+  'mcp__SynaBun__video_clips',
+  'mcp__SynaBun__video_segments',
+  'mcp__SynaBun__video_audio',
+  'mcp__SynaBun__video_edit',
+  'mcp__SynaBun__video_render',
+  'mcp__SynaBun__video_review',
 ];
 
 // Ensure base permissions structure + built-in tool permissions that SynaBun requires.
@@ -22544,6 +22512,28 @@ const SYNABUN_TOOL_CATEGORIES = [
       { key: 'mcp__SynaBun__youtube_endscreen', label: 'End screens', desc: 'Apply an end-screen template (mutating)', group: 'Publishing' },
       { key: 'mcp__SynaBun__youtube_analytics', label: 'Read analytics', desc: 'Views, watch-time, subs via the API', group: 'Analytics' },
       { key: 'mcp__SynaBun__youtube_channel', label: 'Channel / uploads', desc: 'Channel info and recent uploads (dedupe)', group: 'Analytics' },
+    ],
+  },
+  {
+    id: 'shopping', label: 'Shopping',
+    tools: [
+      { key: 'mcp__SynaBun__shopping', label: 'Compare offers', desc: 'Record offers, check store reputation and rank deals' },
+      { key: 'mcp__SynaBun__shopping_extract', label: 'Read shopping details', desc: 'Extract prices and store reviews from the current page' },
+    ],
+  },
+  {
+    id: 'video_studio', label: 'Video Studio',
+    tools: [
+      { key: 'mcp__SynaBun__video_project', label: 'Projects and jobs', desc: 'Manage projects, quota ledgers and jobs', group: 'Video Studio' },
+      { key: 'mcp__SynaBun__video_surface', label: 'Generation surfaces', desc: 'Inspect surfaces and choose their order', group: 'Video Studio' },
+      { key: 'mcp__SynaBun__video_storyboard', label: 'Storyboard', desc: 'Set scenes and plan shots against quota', group: 'Video Studio' },
+      { key: 'mcp__SynaBun__video_frames', label: 'Frames', desc: 'Generate, import and pick frames', group: 'Video Studio' },
+      { key: 'mcp__SynaBun__video_clips', label: 'Clips', desc: 'Generate, import and pick clips', group: 'Video Studio' },
+      { key: 'mcp__SynaBun__video_segments', label: 'Segments', desc: 'Analyze and select clip windows', group: 'Video Studio' },
+      { key: 'mcp__SynaBun__video_audio', label: 'Audio', desc: 'Import music and narration and set the beat grid', group: 'Video Studio' },
+      { key: 'mcp__SynaBun__video_edit', label: 'Edit', desc: 'Build the edit and add overlays', group: 'Video Studio' },
+      { key: 'mcp__SynaBun__video_render', label: 'Render', desc: 'Render a proxy or approved final', group: 'Video Studio' },
+      { key: 'mcp__SynaBun__video_review', label: 'Review', desc: 'Make contact sheets and record scores', group: 'Video Studio' },
     ],
   },
   {
@@ -24852,6 +24842,12 @@ app.put('/api/claude-code/tool-permissions', (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+app.use('/api/video-studio', (req, res, next) => {
+  if (videoStudioRouter) return videoStudioRouter(req, res, next);
+  if (isGuestRequest(req) || !videoStudioCaller(req)) return res.status(403).json({ error: 'An owner page or a verified agent session is required' });
+  res.status(503).json({ code: 'VIDEO_STUDIO_UNAVAILABLE', error: 'Video Studio is unavailable', reason: videoStudioError });
 });
 
 // ── Greeting (lib/greeting/, docs/greeting.md) ──
@@ -40972,6 +40968,97 @@ function startLaunchWarmup() {
 
 // --- Start ---
 reloadConfig();
+
+// Keep the browser's own identity, tab ownership and default-profile decisions for every studio request.
+function videoStudioCaller(req) {
+  const caller = browserCaller(req);
+  if (caller.automation) {
+    if (caller.status !== 'verified' || !caller.id || callerProfileRefusal(caller)) return null;
+    const run = _nativeLoopRuntime?.get(caller.id);
+    const dispatch = _assistantDispatcher?.get(caller.id);
+    const assistantSessionId = run?.assistantSessionId || dispatch?.assistantSessionId || _assistantRuntime?.resolveTerminal?.(caller.id) || null;
+    return { owner: false, id: caller.id, assistantSessionId, dispatched: !!dispatch || run?.runMode === 'task', headers: {
+      'x-synabun-terminal': caller.id,
+      ...(presentedTerminalProof(req) && { 'x-synabun-terminal-token': presentedTerminalProof(req) }),
+    } };
+  }
+  return browserOwnerPageOnly(req) ? { owner: true } : null;
+}
+
+async function bindStudioBrowser(binding, jobId) {
+  const ownerKey = binding.owner ? 'video-studio-' + jobId : binding.id;
+  const cfg = loadBrowserConfig();
+  const pin = runMoreLoginPin(ownerKey);
+  if (browserConfigUnreadable(cfg) || pin && (cfg.connectMode !== 'morelogin' || pin.envId !== moreLoginDefaultEnvId(cfg))) {
+    throw new Error('Video Studio requires the default AI browser');
+  }
+  let { sessionId, tabId } = binding;
+  let headers = binding.headers;
+  let release;
+  // An owner-page job gets a dedicated tab and a short-lived terminal proof. Its page secret never leaves the request.
+  if (binding.owner) {
+    if (sessionId || tabId) throw new Error('Owner-page jobs acquire their own studio tab');
+    const token = _terminalTokens.issue(ownerKey);
+    headers = { 'x-synabun-terminal': ownerKey, 'x-synabun-terminal-token': token };
+    release = async () => {
+      try { if (sessionId) await releaseSharedBrowserTab(sessionId, ownerKey); }
+      finally { _terminalTokens.revoke(ownerKey); }
+    };
+  }
+  try {
+    const verdict = _terminalTokens.verdict(ownerKey, headers['x-synabun-terminal-token']);
+    if (verdict.status !== 'verified' || callerProfileRefusal({ ...verdict, id: ownerKey, automation: true })) {
+      throw new Error('The browser caller is no longer authorized');
+    }
+    if (!binding.owner) {
+      const held = [...browserSessions.entries()].find(([id, session]) =>
+        (!sessionId || sessionId === id) && sessionServesRun(session, cfg, null) &&
+        (tabId && session._profileMode === 'extension' ? extensionAdapter.ownsTab(session, ownerKey, tabId) :
+          session._tabOwners?.has(ownerKey) && (!tabId || session._tabOwners.get(ownerKey) === tabId)));
+      if (held) {
+        sessionId = held[0];
+        tabId ??= held[1]._tabOwners.get(ownerKey);
+      }
+    }
+    if (!sessionId && !tabId) {
+      const acquired = await acquireSharedBrowserTab({ ownerKey, ownerType: 'interactive', logTag: 'video-studio' });
+      if (acquired.error) throw new Error(acquired.error);
+      sessionId = acquired.browserSessionId;
+      tabId = acquired.browserTabId;
+    }
+    const session = browserSessions.get(sessionId);
+    const owns = session?._profileMode === 'extension' ? extensionAdapter.ownsTab(session, ownerKey, tabId) :
+      !!tabId && session?._tabOwners?.get(ownerKey) === tabId;
+    if (!owns || !sessionServesRun(session, loadBrowserConfig(), null)) throw new Error('A held tab in the default AI browser is required');
+    return { sessionId, tabId, backend: session._profileMode, serverOrigin: 'http://127.0.0.1:' + PORT, callerHeaders: headers, release };
+  } catch (err) {
+    await release?.();
+    throw err;
+  }
+}
+try {
+  const { createVideoStudioService } = await import('./lib/video-studio/service.js');
+  const { createVideoStudioApi } = await import('./lib/video-studio/api.js');
+  videoStudio = createVideoStudioService({ dataHome: DATA_HOME, registeredProjects: loadHookProjects, importRoots: [extensionUploadRoot],
+    onGate(packet, { assistantSessionId }) {
+      if (assistantSessionId) _assistantRuntime?.routerSend?.(assistantSessionId, packet);
+    },
+    bindBrowser: bindStudioBrowser, cliDriver: {
+      kind: 'cli',
+      async run(argv) {
+        const binary = cliResolver.launcher('antigravity');
+        if (!binary.spec) return { code: 1, stdout: '', stderr: '' };
+        const cmd = cliResolver.spawnArgs(binary.spec, argv);
+        try { return { code: 0, ...await execFileAsync(cmd.command, cmd.args, { ...cmd.options, timeout: 10000, maxBuffer: 65536 }) }; }
+        catch (err) { return { code: 1, stdout: err.stdout || '', stderr: err.stderr || '' }; }
+      },
+    } });
+  videoStudioRouter = createVideoStudioApi({ service: videoStudio, authorize: videoStudioCaller, isGuestRequest,
+    ownerGuard: extensionOwnerGuard, isAutomationBrowser: req => _pageSession.isAutomationBrowser(req) });
+} catch (err) {
+  videoStudioError = err.message;
+  console.warn('[video-studio]', videoStudioError);
+}
 
 const httpServer = app.listen(PORT, async () => {
   markActivity('startup:listen');

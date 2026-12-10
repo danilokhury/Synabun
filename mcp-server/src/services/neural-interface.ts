@@ -5,6 +5,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { Assessment, Constraints, Country, CountryProfile, Offer, Recommendation, ShoppingRequest, ShoppingSummary, Signal, StoredOffer } from './shopping-types.js';
 import { randomUUID } from 'node:crypto';
 import { BrowserRouteLost, currentRouteFlow, noteRouteReplaced, type RouteLoss, type RouteRef } from './browser-route-flow.js';
 
@@ -243,8 +244,8 @@ async function requestOnce(
     if (role) headers['X-Synabun-Role'] = role;
     // A brain whose pin no session resolves (the Codex brain's MCP child, codex-sp-<uuid>) is known to
     // /api/assistant/* by its launch credential: the role header alone names nobody there. Sent with the
-    // assistant role on those routes only; a worker has no role and no credential (its environment is stripped).
-    if (role === 'assistant' && path.startsWith('/api/assistant/')) {
+    // assistant role on assistant and shopping routes only; a worker has no role and no credential (its environment is stripped).
+    if (role === 'assistant' && (path.startsWith('/api/assistant/') || path.startsWith('/api/shopping/'))) {
       const credential = callerBrainCredential();
       if (credential) headers['X-Synabun-Brain-Token'] = credential;
     }
@@ -2358,13 +2359,22 @@ export async function assistantTeamStatus(teamId: string): Promise<NiResponse> {
   return request('GET', assistantTeamPath(teamId), undefined, LONG_TIMEOUT);
 }
 
-/** A join runs the team's test command on the integration branch: the answer may take as long as the tests. */
-export async function assistantTeamIntegrate(teamId: string, body: { sliceId?: string } = {}): Promise<NiResponse> {
-  return request('POST', assistantTeamPath(teamId, '/integrate'), body, ASSISTANT_TEAM_TIMEOUT);
+/**
+ * A join runs the team's test command on the integration branch: the answer may take as long as the tests.
+ * `sliceId` is one slice (omitted: every slice that is not joined); `sliceIds` is a group joined together and tested
+ * once, all or nothing. The server's answer comes back as it is, a refusal too (`{ ok: false, code, message, … }`).
+ */
+export async function assistantTeamIntegrate(teamId: string, body: { sliceId?: string; sliceIds?: string[] } = {}): Promise<NiResponse> {
+  return request('POST', assistantTeamPath(teamId, '/integrate'), body, ASSISTANT_TEAM_TIMEOUT, { preserveJson: true });
 }
 
 export async function assistantTeamAssign(teamId: string, sliceId: string, paths: string[]): Promise<NiResponse> {
   return request('POST', assistantTeamPath(teamId, '/assign'), { sliceId, paths }, ASSISTANT_TEAM_TIMEOUT, { preserveJson: true });
+}
+
+/** Gives an already-joined slice a new worker (before landing); its work is joined again under the test gate. */
+export async function assistantTeamReopen(teamId: string, body: { sliceId: string; task: string; fromMessage?: string }): Promise<NiResponse> {
+  return request('POST', assistantTeamPath(teamId, '/reopen'), body, ASSISTANT_TEAM_TIMEOUT, { preserveJson: true });
 }
 
 export async function assistantTeamSetTestCommand(teamId: string, testCommand: string): Promise<NiResponse> {
@@ -2438,3 +2448,40 @@ export async function whatsappSendFile(body: { path: string; caption?: string; a
   }
   return result;
 }
+
+// Shopping uses the same caller identity, deadlines and transport as other NI tools.
+// The API reports structured errors, including on non-2xx responses.
+
+async function shoppingReply<T>(method: string, path: string, body?: Record<string, unknown>): Promise<T> {
+  const reply = await request(method, '/api/shopping' + path, body);
+  const error: unknown = reply.error;
+  if (error && typeof error === 'object' && 'message' in error) {
+    throw new Error(String('code' in error ? error.code + ': ' : '') + String(error.message));
+  }
+  if (error) throw new Error(String(error));
+  return reply as unknown as T;
+}
+const shoppingRequestPath = (id: string) => '/requests/' + encodeURIComponent(id);
+export const shoppingCountry = () => shoppingReply<Country>('GET', '/country');
+export const shoppingSetCountry = (country: string, requestId?: string) =>
+  shoppingReply<Country & { request?: ShoppingRequest }>('PUT', '/country', { country, requestId });
+export const shoppingProfile = (country: string) => shoppingReply<CountryProfile>('GET', '/profiles/' + encodeURIComponent(country));
+export const shoppingSaveProfile = (profile: CountryProfile) =>
+  shoppingReply<CountryProfile>('PUT', '/profiles/' + encodeURIComponent(profile.country), { ...profile });
+export const shoppingStart = (body: { query: string; constraints?: Constraints; country?: string; assistantSessionId?: string }) =>
+  shoppingReply<ShoppingRequest>('POST', '/requests', body);
+export const shoppingStatus = (id: string) => shoppingReply<ShoppingRequest>('GET', shoppingRequestPath(id));
+export const shoppingList = (limit?: number) => shoppingReply<{ requests: ShoppingSummary[] }>('GET', '/requests' + queryString({ limit }));
+export const shoppingStep = (id: string, body: { stage: string; text: string; url?: string }) =>
+  shoppingReply<unknown>('POST', shoppingRequestPath(id) + '/steps', body);
+export const shoppingOffers = (id: string, offers: Offer[]) =>
+  shoppingReply<{ offers: StoredOffer[] }>('POST', shoppingRequestPath(id) + '/offers', { offers });
+export const shoppingStore = (id: string, body: { domain: string; name?: string; signals: Signal[] }) =>
+  shoppingReply<Assessment>('POST', shoppingRequestPath(id) + '/stores', body);
+export const shoppingCachedStore = (domain: string, country: string) =>
+  shoppingReply<Assessment>('GET', '/stores/' + encodeURIComponent(domain) + queryString({ country }));
+export const shoppingLookupDomain = (domain: string) => shoppingReply<{ signals: Signal[] }>('POST', '/lookups/domain', { domain });
+export const shoppingLookupCompany = (country: string, id: string) => shoppingReply<{ signals: Signal[] }>('POST', '/lookups/company', { country, id });
+export const shoppingRank = (id: string) => shoppingReply<Recommendation>('POST', shoppingRequestPath(id) + '/rank');
+export const shoppingFinish = (id: string, body: { status?: string; summary?: string }) =>
+  shoppingReply<ShoppingRequest>('POST', shoppingRequestPath(id) + '/finish', body);

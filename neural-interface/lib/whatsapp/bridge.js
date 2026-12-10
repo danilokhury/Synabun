@@ -201,6 +201,7 @@ const globalTimers = {
  */
 export function createWhatsAppBridge({
   getRuntime,
+  connectVideoGates,
   getDispatcher = () => null,
   transport,
   config,
@@ -288,6 +289,13 @@ export function createWhatsAppBridge({
   let unobserve = null;
   let unsubscribeRuntime = null;
   let coalescer = null;
+  const videoGates = connectVideoGates?.({
+    now, session: () => readConfig().mode === 'self' ? state.sessionId : null,
+    level: id => effectiveLevel(policyOf(id), { now: now() }),
+    available: () => !state.stopped && !state.paused && readConfig().enabled && isConnected() &&
+      runtime()?.sessionChannel?.(state.sessionId) === 'whatsapp',
+    say: text => say(text, { maxChunks: 1 }),
+  });
 
   // ── config ─────────────────────────────────────────────────────────────────
   function readConfig() {
@@ -554,6 +562,7 @@ export function createWhatsAppBridge({
     return session.id;
   }
   function retire(id) {
+    if (id === state.sessionId) videoGates?.clear();
     if (!id) return;
     state.previous = [{ id, until: now() + L.retiredKeepMs }, ...state.previous.filter((row) => row.id !== id && row.until > now())].slice(0, L.retiredMax);
     state.routeChanges.clear();
@@ -1178,8 +1187,9 @@ export function createWhatsAppBridge({
         return;
       }
       case 'cards': {
+        await videoGates?.refresh();
         for (const card of state.routeChanges.values()) await say(renderRouteChange(card.request, getLocale()), { cardKey: card.request.proposalId });
-        if (state.routeChanges.size && !state.cards.size) return;
+        if ((state.routeChanges.size || videoGates?.pending()) && !state.cards.size) return;
         if (!state.cards.size) { await say('Nothing is waiting for you.', { maxChunks: 1 }); return; }
         const card = currentCard();
         if (card) await sendCard(card);
@@ -1199,13 +1209,14 @@ export function createWhatsAppBridge({
     return {
       connected: isConnected(), sessionId: state.sessionId, title: view?.title || null, brain: view?.brain || null,
       running: !!turn || !!view?.running, turnKind: turn?.kind || null, queued: state.queue.length,
-      pendingCards: state.cards.size + state.routeChanges.size, currentCard: current ? (current.kind === 'route' ? 'where to run a task' : current.kind === 'computer' ? sayMachine('controlling your Mac') : current.kind) : null,
+      pendingCards: state.cards.size + state.routeChanges.size + (videoGates?.pending() || 0), currentCard: current ? (current.kind === 'route' ? 'where to run a task' : current.kind === 'computer' ? sayMachine('controlling your Mac') : current.kind) : null,
       budget: view?.budget || null, brainUsd: view?.costUsd ?? null,
       level: state.sessionId ? levelOf(state.sessionId) : cfg.level, paused: state.paused, pausedBy: state.pausedBy,
     };
   }
   /** /stop and stopAll: the turn, the session's runs, open cards and the queue. */
   async function stopEverything({ reason = 'phone' } = {}) {
+    videoGates?.clear();
     const rt = runtime();
     const id = state.sessionId;
     let stoppedRuns = 0;
@@ -1381,6 +1392,7 @@ export function createWhatsAppBridge({
     // without a grant and carries on as the next prompt. Only words the owner typed can answer:
     // never a forwarded message, a picture, a voice note (its transcript) or "//text".
     const answerable = !images.length && command?.kind !== 'literal' && message.forwarded !== true && message.voice !== true;
+    if (answerable && videoGates?.recognizes(message)) { await videoGates.reply(message, tsMs(message.ts, now())); return; }
     const routeReply = parseRouteChangeReply(message.text);
     if (routeReply) {
       const quotedId = state.cardByMessage.get(message.quoted?.id);
@@ -1628,6 +1640,7 @@ export function createWhatsAppBridge({
     runtime();
     syncPolicies();
     syncRouteChanges();
+    await videoGates?.refresh({ unsentOnly: true });
     if (state.restartNotice) {
       const notice = state.restartNotice;
       state.restartNotice = null;
@@ -1646,7 +1659,7 @@ export function createWhatsAppBridge({
     const id = state.sessionId;
     let running = !!(id && state.turns.has(id));
     if (!running && id) { try { running = !!runtimeRef?.isBusy?.(id); } catch {} }
-    return { sessionId: id || null, running, queued: state.queue.length, paused: state.paused, pausedBy: state.pausedBy, pendingCards: state.cards.size + state.routeChanges.size, lastReplyAt: state.lastReplyAt };
+    return { sessionId: id || null, running, queued: state.queue.length, paused: state.paused, pausedBy: state.pausedBy, pendingCards: state.cards.size + state.routeChanges.size + (videoGates?.pending() || 0), lastReplyAt: state.lastReplyAt };
   }
   async function stopAll() {
     const result = await stopEverything({ reason: 'service' });
@@ -1673,6 +1686,7 @@ export function createWhatsAppBridge({
   }
   async function shutdown() {
     state.stopped = true;
+    videoGates?.stop();
     endComputerUse('bridge shut down'); // before anything else, and before any await
     for (const turn of state.turns.values()) disarm(turn);
     for (const timer of [state.drainTimer, state.busyRetryTimer, state.staleTimer, state.dispatchTimer, state.forwardSummaryTimer, state.outboxTimer]) if (timer) T.clearTimeout(timer);
@@ -1692,6 +1706,7 @@ export function createWhatsAppBridge({
 
   return {
     onInbound, onConnection, status, newSession, pause, resume, stopAll, shutdown,
+    isVideoGateReply: message => videoGates?.acceptsWithoutPrefix(message) === true,
     // Settings changed (level, strict approvals, computer use): re-apply now instead of at the next tick.
     refresh: () => { state.policySeen.clear(); runtime(); syncPolicies(); return status(); },
     endComputerUse,

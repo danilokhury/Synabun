@@ -1531,14 +1531,28 @@ async function exportActiveTranscript() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+let _persistProjectBinding = -1;
+
+function isAutomationOwnedSession(sid) {
+  return !!sid && (_automationRunIds.has(sid) || isAutomationSession(sid));
+}
+
+function persistProjectFolder(dir) {
+  // (Not a folder OpenCode said is gone: the next new session would start there.)
+  if (dir && !isGoneLocation(dir) && storage.getItem(STOR_PROJECT) !== dir) {
+    storage.setItem(STOR_PROJECT, dir);
+  }
+}
+
 // `nav` is the intent of the gesture this switch is the last step of (a tab
 // click that waited for the panel to open, a fork). Without one the switch is
 // the gesture itself and begins its own. A switch whose intent was overtaken
 // binds nothing: the session stays (or becomes) a tab.
-async function switchToSession(sid, info = null, { nav } = {}) {
+async function switchToSession(sid, info = null, { nav, saveProject = true } = {}) {
   if (!sid) return;
   const intent = nav || _nav.begin();
   if (sid === getState().sessionId) return;
+  const persistProject = saveProject && !isAutomationOwnedSession(sid);
   ensureOpenCodeTitleState(sid, info, { manual: true });
   // Keep the previously-active session as a tab pill before swapping — but only
   // if it's still in the tab list. handlePillClose removes the tab BEFORE
@@ -1551,15 +1565,16 @@ async function switchToSession(sid, info = null, { nav } = {}) {
     clearMessages();
     setSession(sid, info);
     ensureTab(sid, info);
-    bindPrimarySession(getDefaultStore(), sid);
-    // Sync state.cwd to the picked session's directory so the projectbar + agent
-    // both reflect where this session actually runs.
-    const dirFromInfo = info?.directory;
+    // Sync state.cwd to the picked session's directory before subscribing so
+    // the projectbar, agent catalog, and initial ask reads reflect where this
+    // session actually runs.
+    const dirFromInfo = info?.directory || info?.info?.directory;
     if (dirFromInfo && dirFromInfo !== getState().cwd) {
       setCwd(dirFromInfo);
-      // (Not a folder OpenCode said is gone: the next new session would start there.)
-      if (!isGoneLocation(dirFromInfo)) storage.setItem(STOR_PROJECT, dirFromInfo);
     }
+    _persistProjectBinding = persistProject ? captureBinding(getDefaultStore()).binding : -1;
+    if (persistProject) persistProjectFolder(dirFromInfo);
+    bindPrimarySession(getDefaultStore(), sid);
   });
   if (!bound) { ensureTab(sid, info); renderPill(); return; }
   // Continue on what the session last ran with. The menu and the saved tabs
@@ -1582,10 +1597,12 @@ async function restoreSessionSelections(sid, info) {
   return loadSelectedSession(getDefaultStore(), api, sid, info, (full) => {
     // The directory first: it decides which agent list the session's agent is
     // checked against (ocp-v2-send.js).
-    const dir = full.directory;
+    const dir = full.directory || full.info?.directory;
     if (dir && dir !== getState().cwd) {
       setCwd(dir);
-      if (!isGoneLocation(dir)) storage.setItem(STOR_PROJECT, dir);
+    }
+    if (!isAutomationOwnedSession(sid) && captureBinding(getDefaultStore()).binding === _persistProjectBinding) {
+      persistProjectFolder(dir);
     }
     rememberTabBrand(sid, full.model);
     applySessionSelections(getDefaultStore(), full);
@@ -1746,9 +1763,19 @@ async function boot() {
         const targetSid = (pendingSid && liveTabs.includes(pendingSid))
           ? pendingSid
           : liveTabs[liveTabs.length - 1];
-        const targetInfo = _tabInfoCache.get(targetSid) || null;
+        const cachedInfo = _tabInfoCache.get(targetSid) || null;
+        const pendingDir = _pendingAutomationAttach?.sessionId === targetSid
+          ? (_pendingAutomationAttach.info?.directory || '')
+          : '';
+        const targetInfo = (cachedInfo && !cachedInfo.directory && pendingDir)
+          ? { ...cachedInfo, directory: pendingDir }
+          : cachedInfo;
+        if (targetInfo && targetInfo !== cachedInfo) _tabInfoCache.set(targetSid, targetInfo);
+        const targetDir = targetInfo?.directory || targetInfo?.info?.directory || '';
         bootNav.apply(() => {
           setSession(targetSid, targetInfo);
+          if (targetDir && targetDir !== getState().cwd) setCwd(targetDir);
+          _persistProjectBinding = -1;
           bindPrimarySession(getDefaultStore(), targetSid);
         });
         const detailed = restoreSessionSelections(targetSid, targetInfo);
@@ -2606,7 +2633,7 @@ async function handlePillClose(sessionId, { byUser = false } = {}) {
     if (_tabSessionIds.length > 1) {
       const next = _tabSessionIds[_tabSessionIds.length - 1];
       const info = _tabInfoCache.get(next) || null;
-      await switchToSession(next, info);
+      await switchToSession(next, info, { saveProject: byUser });
     } else {
       for (const sid of Array.from(_tabSessionIds)) removeTab(sid, { byUser });
       clearMessages();
@@ -2628,7 +2655,7 @@ async function handlePillClose(sessionId, { byUser = false } = {}) {
     const next = _tabSessionIds[_tabSessionIds.length - 1];
     if (next) {
       const info = _tabInfoCache.get(next) || null;
-      await switchToSession(next, info);
+      await switchToSession(next, info, { saveProject: byUser });
     } else {
       clearMessages();
       bindPrimarySession(getDefaultStore(), null);
@@ -2769,7 +2796,7 @@ export async function attachOpenCodeAutomation(run, { focus = !!run?.focus, isCa
     if (focus && _nav.latest() === attachBegan && _tabSessionIds.includes(sessionId)) {
       const nav = _nav.observe();
       if (!_visible) await showPrimaryOpencodePanel();
-      await switchToSession(sessionId, _tabInfoCache.get(sessionId) || null, { nav });
+      await switchToSession(sessionId, _tabInfoCache.get(sessionId) || null, { nav, saveProject: false });
     }
     return { ok: true, sessionId, released: true };
   }
@@ -2780,7 +2807,7 @@ export async function attachOpenCodeAutomation(run, { focus = !!run?.focus, isCa
     // panel opens still wins.)
     const nav = _nav.observe();
     if (!_visible) await showPrimaryOpencodePanel();
-    await switchToSession(sessionId, info, { nav });
+    await switchToSession(sessionId, info, { nav, saveProject: false });
   } else if (getState().sessionId === sessionId) {
     setRunning(turnLive);
     await rehydrateActiveSession().catch(() => {});

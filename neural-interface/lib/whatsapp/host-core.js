@@ -949,6 +949,14 @@ export function createHostCore({
     throw hostError(ERR.NO_OWNER, 'no owner is bound');
   }
 
+  function assertSelfChat(jid, previous) {
+    if (currentMode() !== 'self') throw hostError(ERR.MODE_MISMATCH, 'gate pictures are available only in Message yourself');
+    const { pn, lid } = selfIds();
+    if (!(sameAccount(jid, pn) || sameAccount(jid, lid)) || (previous && !owner.isOwnerJid(previous))) {
+      throw hostError(ERR.NO_OWNER, 'the linked self-chat changed before sending the gate picture');
+    }
+  }
+
   /**
    * A file's turn in the send queue (send_file): the owner it was accepted for must still be the
    * owner; then it is read (local-file.js prepareLocalFile, which checks it again from scratch); then
@@ -990,10 +998,11 @@ export function createHostCore({
    * owner — the ONLY socket send in the WhatsApp Link. The target is always resolved here, from the
    * owner state; callers cannot name one. A file is read in its turn of the queue (readFileForOwner).
    */
-  async function sendToOwner(content, { replyTo = null, file = null } = {}) {
+  async function sendToOwner(content, { replyTo = null, file = null, selfChatOnly = false } = {}) {
     if (!sock || connState !== CONN.OPEN) throw hostError(ERR.NOT_CONNECTED, 'WhatsApp is not connected');
     if (paused) throw hostError(ERR.PAUSED, 'sending is paused after an owner anomaly');
     const accepted = { target: assertOwnerTarget() };
+    if (selfChatOnly) assertSelfChat(accepted.target);
     if (typeof content?.text === 'string') {
       if (!content.text.trim()) throw hostError(ERR.BAD_REQUEST, 'text is empty');
       if (content.text.length > LIMITS.MAX_TEXT) throw hostError(ERR.TOO_LONG, `text is longer than ${LIMITS.MAX_TEXT} characters`);
@@ -1014,9 +1023,10 @@ export function createHostCore({
       if (!sock || connState !== CONN.OPEN) throw hostError(ERR.NOT_CONNECTED, 'WhatsApp is not connected');
       if (paused) throw hostError(ERR.PAUSED, 'sending is paused after an owner anomaly');
       const prepared = file ? await readFileForOwner(file, accepted) : null;
-      const target = assertOwnerTarget();
-      if (prepared && !owner.isOwnerJid(accepted.target)) throw hostError(ERR.NO_OWNER, 'the owner changed while the file was read: nothing was sent');
       const quoted = replyTo ? recentOwner.get(replyTo)?.copy : undefined;
+      const target = assertOwnerTarget();
+      if (selfChatOnly) assertSelfChat(target, accepted.target);
+      if (prepared && !owner.isOwnerJid(accepted.target)) throw hostError(ERR.NO_OWNER, 'the owner changed while the file was read: nothing was sent');
       const payload = prepared ? adapter.fileMessage(prepared) : typeof content.text === 'string' ? { text: content.text, linkPreview: null } : content;
       if (prepared) noteFileSend(prepared, target);
       let res;
@@ -1282,6 +1292,8 @@ export function createHostCore({
       case OP.OWNER_RESET: return opOwnerReset();
       case OP.SEND: return sendToOwner({ text: msg.text }, { replyTo: msg.replyTo ?? null });
       case OP.SEND_FILE: return opSendFile(msg);
+      case OP.GATE_PICTURE:
+        return sendToOwner(adapter.fileMessage({ type: 'image', mimetype: 'image/png', data: msg.png, caption: msg.caption }), { selfChatOnly: true });
       case OP.REACT: return opReact(msg);
       case OP.PRESENCE: return presence(msg.state);
       case OP.READ: return opRead(msg);

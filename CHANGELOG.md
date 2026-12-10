@@ -1,3 +1,35 @@
+# SynaBun v.2.5.0
+
+The Assistant can now go shopping for you: ask for something you want to buy, and it compares offers from different stores, checks that each store is reliable, and recommends one. Video Studio arrives as a first version, so an agent can turn a brief into a short video cut to the beat of your music, using the AI web apps you already use. Agent teams can now send finished work back for changes and join several parts at once, and schedules set to another time zone run on time again.
+
+## ✨ New
+
+- **Shopping in the Assistant.** Type "I want to buy…" (or "Eu quero comprar…") and describe what you want, with a budget if you have one. The Assistant looks for 5 to 12 comparable offers from different stores on comparison sites, Google Shopping and marketplaces. It records each offer's seller, price, shipping and condition, and leaves unknown shipping as unknown. Every store is checked for customer reputation and public registration (in Brazil, for example, Reclame Aqui and the store's company registration) and gets a verdict: trusted, caution, unknown or avoid. You get the best pick, the alternatives and the reasons a cheaper offer may be risky, with links to the evidence and when it was captured. The comparison appears as a card in the panel and updates while the research runs.
+- **Shopping knows where you buy.** SynaBun works out your country from your computer's language and time zone, asks once when they disagree, and remembers your answer. The first search in a country also learns where people there compare prices and report bad stores, and reuses that next time.
+- **Shopping never spends money.** The Assistant only reads public pages in one SynaBun browser tab. It never adds to a cart, checks out, signs in, creates an account or enters personal or payment details. Sponsored listings earn no trust. You decide whether to buy.
+- **A Shopping route and agent.** Model routes has a new Shopping route, so you choose which model does this work, and Agents Studio includes a ready-made Shopping Researcher agent.
+- **Video Studio (first version).** Give an agent the Video Studio tools and a brief, and it plans a storyboard, makes start frames with one consistent look, turns the best frames into clips and cuts them on the beat of your music, with text overlays and a fade out. It renders a quick preview first and then the final one-to-two-minute video in your project's aspect ratio. Frames and clips are made in the Google AI web apps you are already signed in to, such as Gemini, so there is no paid API, and every step records how much of your quota it used. Editing needs FFmpeg installed on your computer.
+- **You approve each video step.** Video Studio stops at four points: the storyboard with its quota budget, the frames, the clips and the final cut. Each one appears as a review card in the Assistant panel with contact sheets and the preview, and in your linked WhatsApp chat. Pick candidates, add notes, ask for another round or approve. You can review everything yourself, let the model suggest picks for you to confirm, or let it decide after you approve the storyboard.
+- **Agent teams can send work back.** After a team member's part has been joined, the Assistant can reopen that part, give it to a new worker with the changes it needs, and join it again.
+- **Join several parts at once.** When several parts of a team's work are finished, the Assistant can join them together and run your tests once, instead of once per part.
+
+## 🛠 Fixed
+
+- **Schedules in another time zone run on time.** A schedule set to a time zone other than your computer's could run hours early and then run again every few minutes all day. Schedule times are now read in the schedule's own time zone, including daylight saving changes. Wrong times saved by earlier versions are corrected when SynaBun starts, without running the schedule.
+- **Existing test failures no longer block a team.** A team's test check now compares with the project as it was when the team started. Tests that were already failing before do not hold up a team's work; only new failures do. A part that failed under an older check is checked again under the current one.
+- **Teams keep their settings and clean up properly.** A team keeps its approved model route after SynaBun restarts. A team whose work went to a branch other than the one you have checked out can now be cleaned up, and a worker whose record was lost in a restart no longer blocks cleanup.
+- **Computer use on Windows can see the screen.** Screenshots on Windows failed every time; they now work, including windows drawn as overlays. When an app has several windows, the Assistant reads the right one and is told which other windows are open. An action that worked is no longer reported as failed just because the screenshot after it failed, so it is not repeated. Looking at the screen and waiting no longer pause while you use your mouse and keyboard; only clicking and typing do.
+- **The OpenCode panel keeps your project folder.** Opening a worker's session or closing a tab no longer changes the folder your next new session starts in, and a worker's tab shows the folder that worker runs in.
+- **OpenCode workers say why they are waiting.** When OpenCode retries a request because the provider is busy or limited, the run shows the provider's message and the attempt. A run that ends while still waiting says so instead of ending without a reason.
+- **Skill evaluations on OpenCode start again.** OpenCode can now read its own evaluation settings inside the evaluation's protected sandbox on macOS, so these evaluations no longer fail at the start.
+
+## ⚙️ Changed
+
+- **Skill evaluations use your Review route to grade.** In Skills Studio's Test tab, the model that grades an evaluation now comes from your saved Review route, and the tab shows which model that is. You can pick another model for one run. SynaBun no longer falls back to a model you did not choose: if no Review route is set, or its model cannot grade, the tab asks you to pick one.
+- **Evaluations fail fast when the grader cannot answer.** The grader is checked before any trial runs, so an unavailable grader stops the evaluation at once instead of after every trial. Cases that could not be graded are shown as ungraded instead of being counted as passed or failed.
+
+---
+
 # SynaBun v.2.4.11
 
 Agents can now bring their own browser tab into view, so WhatsApp Web automations work even when the browser window is minimized or covered. Computer Use now works on Windows conversations, and newer OpenCode versions start with a warning instead of being refused.

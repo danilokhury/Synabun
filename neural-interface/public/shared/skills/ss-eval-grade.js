@@ -140,27 +140,41 @@ export function readGraderAnswer(answer, assertions) {
 /**
  * One trial's grade from its checks and its grader's verdicts. `rubric` is false when every assertion is a check.
  * The pass rate is passed over what was graded (an error is no grade: it is counted apart); null when nothing was.
- * → { assertions: [{ id, text, kind, required, by, status, evidence }], counts, passRate, requiredPassed, graded }
+ * `ungraded` counts model-graded assertions with no verdict; a trial with `ungraded > 0` has `complete: false`.
+ * → { assertions: [{ id, text, kind, required, by, status, evidence }], counts, graded, ungraded, graderError, complete, passRate, requiredPassed }
  */
 export function gradeTrial(assertions, { checks = new Map(), verdicts = null, graderError = null } = {}) {
   const out = [];
   const counts = { passed: 0, failed: 0, unverifiable: 0, error: 0, total: assertions.length };
+  const rawError = graderError != null ? String(graderError).trim() : '';
+  const clippedError = rawError ? clip(rawError, 300) : null;
   for (const a of assertions) {
     let row;
     if (a.check) row = checks.get(a.id) || { status: 'error', evidence: 'The check did not run.' };
     else if (verdicts instanceof Map && verdicts.has(a.id)) row = verdicts.get(a.id);
-    else row = { status: 'error', evidence: graderError ? clip(graderError, 300) : 'No grader graded this assertion.' };
+    else row = { status: 'error', evidence: clippedError || 'No grader graded this assertion.' };
     const status = ASSERTION_STATUSES.includes(row.status) ? row.status : 'error';
     counts[status] += 1;
     out.push({ id: a.id, text: a.text, kind: a.kind || 'outcome', required: a.required !== false, by: a.check ? 'check' : 'model', status, evidence: clip(row.evidence, 1200) });
   }
   const graded = counts.total - counts.error;
+  const ungraded = out.filter((r) => r.by === 'model' && r.status === 'error').length;
+  const complete = ungraded === 0;
   const requiredRows = out.filter((r) => r.required && r.status !== 'error');
   return {
-    assertions: out, counts, graded,
+    assertions: out, counts, graded, ungraded, graderError: clippedError, complete,
     passRate: graded > 0 ? counts.passed / graded : null,
     requiredPassed: requiredRows.length ? requiredRows.every((r) => r.status === 'passed') : null,
   };
+}
+
+/** Whether a task trial has ungraded model-graded assertions (legacy records without the new fields count as graded). */
+export function isTrialUngraded(trial) {
+  const g = trial?.grade;
+  if (!g) return false;
+  if (typeof g.ungraded === 'number') return g.ungraded > 0;
+  if (typeof g.complete === 'boolean') return !g.complete;
+  return false;
 }
 
 /**
@@ -199,6 +213,59 @@ export const executedRuntime = (trial) => trial.actualRuntime || trial.runtime |
 
 const runtimeKeyOf = (r) => `${r.provider}${r.model ? `/${r.model}` : ''}`;
 const pct = (x) => (x === null || x === undefined ? null : Math.round(x * 1000) / 10);
+const hasNumericRate = (t) => typeof t?.grade?.passRate === 'number' && Number.isFinite(t.grade.passRate);
+
+/**
+ * Completed task trials to leave out of pass-rate means and paired deltas: every ungraded trial, plus the paired
+ * counterpart of an ungraded trial (same runtime, case and repetition). → { excluded: Set<object>, ungradedPairs }
+ */
+export function ungradedPairExclusions(trials) {
+  const excluded = new Set();
+  const completed = (trials || []).filter((t) => t.kind === 'task' && t.status === 'completed');
+  for (const t of completed) if (isTrialUngraded(t)) excluded.add(t);
+  let ungradedPairs = 0;
+  const baselines = new Map();
+  for (const t of completed) {
+    if (t.configuration !== 'baseline') continue;
+    const k = `${runtimeKeyOf(executedRuntime(t))}\0${t.caseId}\0${t.repetition}`;
+    if (!baselines.has(k)) baselines.set(k, t);
+  }
+  for (const t of completed) {
+    if (t.configuration !== 'candidate') continue;
+    const k = `${runtimeKeyOf(executedRuntime(t))}\0${t.caseId}\0${t.repetition}`;
+    const b = baselines.get(k);
+    if (!b) continue;
+    if (isTrialUngraded(t) || isTrialUngraded(b)) {
+      ungradedPairs += 1;
+      excluded.add(t);
+      excluded.add(b);
+    }
+  }
+  return { excluded, ungradedPairs };
+}
+
+/** One warning note when any completed task trial has ungraded model-graded assertions, or null. */
+export function graderFailedNote(run) {
+  const ungraded = (run?.trials || []).filter((t) => t.kind === 'task' && t.status === 'completed' && isTrialUngraded(t));
+  if (!ungraded.length) return null;
+  let first = null;
+  for (const t of ungraded) {
+    const err = typeof t?.grade?.graderError === 'string' ? t.grade.graderError.replace(/\s+/g, ' ').trim() : '';
+    if (err) { first = clip(err, 160); break; }
+  }
+  if (!first) {
+    for (const t of ungraded) {
+      const row = (t?.grade?.assertions || []).find((a) => a.by === 'model' && a.status === 'error' && typeof a.evidence === 'string' && a.evidence.trim());
+      if (row) { first = clip(row.evidence.replace(/\s+/g, ' ').trim(), 160); break; }
+    }
+  }
+  const count = ungraded.length;
+  return {
+    kind: 'grader-failed',
+    count,
+    message: `The grader failed on ${count} trial(s)${first ? ` (${first})` : ''}: their model-graded assertions were not graded and are left out of the scores.`,
+  };
+}
 
 /**
  * What a run shows, per runtime: task cases with and without the skill (paired by case and repetition: candidate
@@ -214,15 +281,20 @@ export function summarizeRun(run, cases = []) {
     const mine = trials.filter((t) => runtimeKeyOf(executedRuntime(t)) === key);
     const runtime = executedRuntime(mine[0] || {});
     const taskIds = [...new Set(mine.filter((t) => t.kind === 'task').map((t) => t.caseId))];
+    const { excluded, ungradedPairs } = ungradedPairExclusions(mine);
     const taskCases = taskIds.map((caseId) => {
       const all = mine.filter((t) => t.kind === 'task' && t.caseId === caseId);
-      const rate = (config) => all.filter((t) => t.configuration === config && t.status === 'completed').map((t) => t.grade?.passRate ?? null);
+      const completed = all.filter((t) => t.status === 'completed');
+      const ungradedTrials = completed.filter(isTrialUngraded).length;
+      const { ungradedPairs: caseUngradedPairs } = ungradedPairExclusions(all);
+      const rate = (config) => completed.filter((t) => t.configuration === config && !excluded.has(t)).map((t) => t.grade?.passRate ?? null);
       const cand = stats(rate('candidate'));
       const base = stats(rate('baseline'));
-      // Pairs: the same repetition of both configurations, both graded.
+      // Pairs: the same repetition of both configurations, both completely graded.
       const pairs = [];
       for (const t of all.filter((x) => x.configuration === 'candidate')) {
         const b = all.find((x) => x.configuration === 'baseline' && x.repetition === t.repetition);
+        if (excluded.has(t) || (b && excluded.has(b))) continue;
         const a1 = t.status === 'completed' ? t.grade?.passRate ?? null : null;
         const b1 = b && b.status === 'completed' ? b.grade?.passRate ?? null : null;
         if (a1 !== null && b1 !== null) pairs.push(a1 - b1);
@@ -234,14 +306,18 @@ export function summarizeRun(run, cases = []) {
       const failedRuns = all.filter((t) => ['failed', 'timed_out'].includes(t.status)).length;
       return {
         caseId, split: all[0]?.split || byId.get(caseId)?.split || null,
-        candidate: cand, baseline: base, delta, pairs: pairs.length, failedRuns,
+        candidate: cand, baseline: base, delta, pairs: pairs.length, ungradedPairs: caseUngradedPairs,
+        ungradedTrials, partial: ungradedTrials > 0, failedRuns,
         outcome: delta === null ? 'n/a' : delta > 0.0001 ? 'better' : delta < -0.0001 ? 'worse' : 'same',
         comparison: judged.length ? wins : null,
       };
     });
     const allPairs = taskCases.flatMap((c) => (c.delta === null ? [] : [{ delta: c.delta, n: c.pairs }]));
-    const candRates = mine.filter((t) => t.kind === 'task' && t.configuration === 'candidate' && t.status === 'completed').map((t) => t.grade?.passRate ?? null);
-    const baseRates = mine.filter((t) => t.kind === 'task' && t.configuration === 'baseline' && t.status === 'completed').map((t) => t.grade?.passRate ?? null);
+    const completedTasks = mine.filter((t) => t.kind === 'task' && t.status === 'completed');
+    const ungradedTrials = completedTasks.filter(isTrialUngraded).length;
+    const gradedTrials = completedTasks.filter((t) => t.grade && !isTrialUngraded(t) && hasNumericRate(t)).length;
+    const candRates = completedTasks.filter((t) => t.configuration === 'candidate' && !excluded.has(t)).map((t) => t.grade?.passRate ?? null);
+    const baseRates = completedTasks.filter((t) => t.configuration === 'baseline' && !excluded.has(t)).map((t) => t.grade?.passRate ?? null);
     const triggerIds = [...new Set(mine.filter((t) => t.kind === 'trigger').map((t) => t.caseId))];
     const triggerCases = triggerIds.map((caseId) => {
       const c = byId.get(caseId);
@@ -267,7 +343,9 @@ export function summarizeRun(run, cases = []) {
       task: taskIds.length ? {
         candidate: stats(candRates), baseline: stats(baseRates), cases: taskCases,
         delta: allPairs.length ? allPairs.reduce((s, x) => s + x.delta, 0) / allPairs.length : null,
-        pairs: allPairs.reduce((s, x) => s + x.n, 0), orientation: 'candidate-minus-baseline',
+        pairs: allPairs.reduce((s, x) => s + x.n, 0),
+        gradedTrials, ungradedTrials, ungradedPairs,
+        orientation: 'candidate-minus-baseline',
       } : null,
       trigger: triggerIds.length ? {
         cases: triggerCases, queries: triggerCases.length, passed: triggerCases.filter((c) => c.passed).length, unread: triggerCases.filter((c) => c.passed === null).length,
@@ -285,20 +363,24 @@ export function summarizeRun(run, cases = []) {
 }
 
 /**
- * What the run says about the suite itself (the skill-creator's analyzer notes, as data): an assertion every graded
- * answer passes (it measures nothing), one every answer fails (a broken or impossible check), one that passes with
- * and without the skill alike (it does not tell them apart), and a case where the skill did worse than no skill.
- * → [{ code: 'always-pass'|'always-fail'|'not-discriminating'|'skill-worse', caseId, assertionId? }]
+ * What the run says about the suite itself (the skill-creator's analyzer notes, as data): a leading grader-failed
+ * note when any completed task trial has ungraded model-graded assertions, an assertion every graded answer passes
+ * (it measures nothing), one every answer fails (a broken or impossible check), one that passes with and without the
+ * skill alike (it does not tell them apart), and a case where the skill did worse than no skill.
+ * → [{ kind: 'grader-failed', count, message } | { code: 'always-pass'|'always-fail'|'not-discriminating'|'skill-worse', caseId, assertionId? }]
  */
 export function benchmarkNotes(run) {
   const notes = [];
+  const gf = graderFailedNote(run);
+  if (gf) notes.push(gf);
   const trials = (run?.trials || []).filter((t) => t.kind === 'task' && t.status === 'completed' && t.grade);
+  const { excluded } = ungradedPairExclusions(trials);
   const byCase = new Map();
   for (const t of trials) { if (!byCase.has(t.caseId)) byCase.set(t.caseId, []); byCase.get(t.caseId).push(t); }
   for (const [caseId, list] of byCase) {
-    const ids = [...new Set(list.flatMap((t) => t.grade.assertions.map((a) => a.id)))];
+    const ids = [...new Set(list.flatMap((t) => (t.grade.assertions || []).map((a) => a.id)))];
     for (const id of ids) {
-      const rows = list.map((t) => ({ config: t.configuration, a: t.grade.assertions.find((x) => x.id === id) })).filter((r) => r.a && r.a.status !== 'error' && r.a.status !== 'unverifiable');
+      const rows = list.map((t) => ({ config: t.configuration, a: (t.grade.assertions || []).find((x) => x.id === id) })).filter((r) => r.a && r.a.status !== 'error' && r.a.status !== 'unverifiable');
       if (rows.length < 2) continue;
       const passes = rows.filter((r) => r.a.status === 'passed').length;
       const configs = new Set(rows.map((r) => r.config));
@@ -306,7 +388,7 @@ export function benchmarkNotes(run) {
       else if (passes === rows.length) notes.push({ code: 'always-pass', caseId, assertionId: id });
       else if (passes === 0) notes.push({ code: 'always-fail', caseId, assertionId: id });
     }
-    const rate = (config) => stats(list.filter((t) => t.configuration === config).map((t) => t.grade.passRate));
+    const rate = (config) => stats(list.filter((t) => t.configuration === config && !excluded.has(t)).map((t) => t.grade.passRate));
     const c = rate('candidate'); const b = rate('baseline');
     if (c && b && c.mean < b.mean) notes.push({ code: 'skill-worse', caseId });
   }

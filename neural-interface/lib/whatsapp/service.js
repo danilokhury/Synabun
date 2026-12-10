@@ -121,6 +121,7 @@ export function createWhatsAppService({
   dataHome,
   port = 3344,
   getRuntime = () => null,
+  getVideoStudio = null,
   getDispatcher = () => null,
   getKvConfig,
   setKvConfig,
@@ -171,7 +172,9 @@ export function createWhatsAppService({
     },
   });
   const installer = disabled ? null : installerFactory({ dataHome, paths, env, platform, log: (msg, level) => say(msg, level), now });
-  const manager = disabled ? null : managerFactory({ dataHome, paths, env, platform, log: (msg, level) => say(msg, level), now });
+  let sendGatePicture;
+  const manager = disabled ? null : managerFactory({ dataHome, paths, env, platform, log: (msg, level) => say(msg, level), now,
+    bindGatePictureSender: sender => { sendGatePicture = sender; } });
 
   const state = {
     started: false,
@@ -435,6 +438,12 @@ export function createWhatsAppService({
     HELD: 'the WhatsApp connector does not match this SynaBun version (an update was installed while it ran). Restart SynaBun',
   };
   const NO_MANAGER = Object.freeze({ ok: false, code: 'UNAVAILABLE', message: 'WhatsApp is not running on this computer' });
+  async function deliverGatePicture(png, caption) {
+    const result = sendGatePicture ? await sendGatePicture(png, caption) : NO_MANAGER;
+    record(result.ok ? 'reply' : 'error', result.ok ? 'Sent a Video Studio gate picture' : 'Gate picture delivery unconfirmed');
+    notify();
+    return result;
+  }
   const transport = {
     send: async (text, opts = {}) => {
       const result = manager ? await manager.send(text, opts) : NO_MANAGER;
@@ -455,6 +464,7 @@ export function createWhatsAppService({
     connected: () => connectedNow(),
   };
   const bridgeConfig = { read: () => config.read(), write: (patch) => config.write(patch) };
+  let connectVideoGates;
   // Every bridge built gets a fresh capability, which ends the one before; a bridge that is gone
   // leaves none behind. The capability goes straight to the bridge and is never kept here.
   const revokeAuthority = () => { try { phoneAuthority?.revoke?.(); } catch {} };
@@ -462,7 +472,7 @@ export function createWhatsAppService({
     if (state.bridge || disabled || state.stopping) return state.bridge;
     try {
       state.bridge = bridgeFactory({
-        getRuntime, getDispatcher, getLocale, transport, config: bridgeConfig,
+        getRuntime, getDispatcher, getLocale, transport, config: bridgeConfig, connectVideoGates,
         authority: typeof phoneAuthority?.issue === 'function' ? phoneAuthority.issue() : null,
         format: { toWhatsApp, chunk }, inbound: { composePrompt, createCoalescer },
         // No policy of our own: the bridge uses the process-wide registry (defaultRemotePolicyRegistry).
@@ -800,6 +810,7 @@ export function createWhatsAppService({
       return rest.trim() || hasImages || message.unsupported?.type === 'audio' ? { ...message, text: rest } : null;
     }
     if (!message.forwarded && (ALLOW_RE.test(text) || parseRouteChangeReply(text)?.id)) return message;
+    if (state.bridge?.isVideoGateReply?.(message)) return message;
     const command = parseCommand(message);
     if (command && (command.kind === 'command' || command.kind === 'refused')) return message;
     if (message.quoted?.fromBot === true) return message;
@@ -911,6 +922,13 @@ export function createWhatsAppService({
     if (state.started) return status();
     state.started = true;
     if (disabled) { notify(); return status(); }
+    if (getVideoStudio) {
+      try {
+        const { createVideoGateCards } = await import('./video-gate.js');
+        connectVideoGates = options => createVideoGateCards({ ...options, getStudio: getVideoStudio, sendPicture: deliverGatePicture });
+      }
+      catch (error) { say(`Video Studio gate cards unavailable: ${error.message}`, 'warn'); }
+    }
     wireManager();
     pruneLogs();
     state.retentionTimer = T.setInterval(pruneLogs, 6 * HOUR);

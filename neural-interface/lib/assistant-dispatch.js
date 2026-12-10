@@ -32,7 +32,7 @@ import {
 } from './assistant-task-prompt.js';
 import { MAX_RESUMES, clockTime, endOrphanProcess, endProcessTree, findClaudeTranscript, isInside, isMissingConversationError, readCostState, resumeRefusal } from './worker-resume.js';
 import { mayEndSuspendedRun, stampStopProvenance, systemStopProvenance } from './worker-stop.js';
-import { normalizeCapability, normalizePermissionPolicy } from './native-loop-providers.js';
+import { OPENCODE_RETRY_EVENT, formatOpenCodeRetryNote, normalizeCapability, normalizePermissionPolicy } from './native-loop-providers.js';
 import { WORKER_GUARD_DEFAULT, describeConfinementEvent, normalizeWorkerGuardMode } from './worker-confinement.js';
 import { draftConfinementSupport } from './skills/draft-confinement.js';
 import { EVAL_CONFINEMENT, EVAL_ROLES, evalConfinementSupport } from './skills/eval-confinement.js';
@@ -136,6 +136,7 @@ export const DEFAULT_LIMITS = Object.freeze({
 
 /** Class defaults; the shared resolver owns automatic groups. */
 export const CLASS_DEFAULTS = Object.freeze({
+  shopping: Object.freeze({ capability: 'workspace', usesBrowser: TASK_CLASS_META.shopping.usesBrowser }),
   design: Object.freeze({ capability: 'workspace', usesBrowser: true, maxMinutes: 60 }),
 });
 export function browserSettingsConflict(spec) {
@@ -305,6 +306,7 @@ export function summarizeProviderEvent(payload = {}) {
       if (part.type === 'tool') return `tool: ${part.tool || part.name || 'tool'} ${part.state?.status || ''}`.trim();
       return null;
     }
+    if (eventType === OPENCODE_RETRY_EVENT && event.retry?.pending) return formatOpenCodeRetryNote(event.retry);
     if (/^session[.:]idle$/i.test(eventType)) return 'turn completed';
     if (/^session[.:]error$/i.test(eventType)) return `error: ${clip(event.error?.message || event.error || 'session error', 200)}`;
     if (/permission\.asked/i.test(eventType)) return `permission asked: ${event.permission || event.type || ''}`;
@@ -790,6 +792,7 @@ export function createAssistantDispatcher({
         error: runtimeRun.error, claimedBy: runtimeRun.claimedBy, providerSessionId: runtimeRun.providerSessionId,
         providerThreadId: runtimeRun.providerThreadId,
         ...((runtimeRun.antigravityHome || entry.resumeInfo?.antigravityHome || entry.antigravityHome) ? { antigravityHome: runtimeRun.antigravityHome || entry.resumeInfo?.antigravityHome || entry.antigravityHome } : {}),
+        ...((runtimeRun.retry || entry.runtime?.retry) ? { retry: { ...(runtimeRun.retry || entry.runtime.retry) } } : {}),
       } : (entry.runtime || null),
       providerSessionId: runtimeRun?.providerSessionId || entry.providerSessionId || null,
       providerThreadId: runtimeRun?.providerThreadId || entry.providerThreadId || null,
@@ -1703,7 +1706,7 @@ export function createAssistantDispatcher({
       // agents-p4: a team's slices start on a route that is approved already; none waits on a card of its own.
       if (team && routed?.action === 'hold') throw new DispatchError('TEAM_ROUTE_REQUIRED', 'A team slice starts on an approved route: route the team\'s task with agent_route first and start the team with that route_id.', { status: 409, routeId: routed.routeId || null });
       const taskClass = routeClass || knownClass(input.taskClass);
-      const browserRequiredBy = browserSource || (taskClass === 'design' ? 'design' : null);
+      const browserRequiredBy = browserSource || (CLASS_DEFAULTS[taskClass]?.usesBrowser ? taskClass : null);
       if (routed?.action === 'hold') {
         return holdForRoute(input, routed, { sessionId, origin, idempotencyKey, reservation, brief, remoteNotes, agentNote, heldAgent, browserRequiredBy });
       }
@@ -2234,7 +2237,7 @@ export function createAssistantDispatcher({
         return;
       }
       if (acq?.error) {
-        const source = { profile: `morelogin_profile "${entry.moreloginEnvName || entry.moreloginEnvId}" on this dispatch`, design: 'the design task class', explicit: 'uses_browser:true on this dispatch' }[entry.browserRequiredBy] || 'the saved browser requirement for this worker';
+        const source = { profile: `morelogin_profile "${entry.moreloginEnvName || entry.moreloginEnvId}" on this dispatch`, design: 'the design task class', shopping: 'the shopping task class', explicit: 'uses_browser:true on this dispatch' }[entry.browserRequiredBy] || 'the saved browser requirement for this worker';
         entry.error = `${acq.error} Browser required by ${source}.`;
         releaseStartupClaim(entry);
         entry.state = 'failed'; entry.turnState = 'terminal'; entry.completionReason = 'browser_unavailable'; entry.finishedAt = iso(now()); entry.notes.push(entry.error);
@@ -4273,6 +4276,8 @@ export function createAssistantDispatcher({
       if (TERMINAL_STATES.has(entry.state)) return;
       const latest = safeRuntime()?.get?.(entry.runId);
       if (Array.isArray(latest?.abandonedCommands) && latest.abandonedCommands.length) runtimeRun = { ...(runtimeRun || {}), abandonedCommands: latest.abandonedCommands };
+      if (latest?.retry) runtimeRun = { ...(runtimeRun || {}), retry: latest.retry };
+      if (latest?.error && !runtimeRun?.error) runtimeRun = { ...(runtimeRun || {}), error: latest.error };
     }
     const liveState = live.get(entry.runId);
     // Follow-ups still queued for it (behind a turn, or for its resume after a restart) go with it: its notes say so.
@@ -4300,6 +4305,13 @@ export function createAssistantDispatcher({
       if (system) entry.stopProvenance = stampStopProvenance(entry.completionReason, system, terminal.finishedAt);
     }
     if (runtimeRun?.error) entry.error = runtimeRun.error;
+    const finalRetry = runtimeRun?.retry || entry.runtime?.retry || null;
+    if (finalRetry) entry.runtime = { ...(entry.runtime || {}), retry: { ...finalRetry } };
+    const pendingRetryNote = !entry.lastResult && finalRetry?.pending ? formatOpenCodeRetryNote(finalRetry, { ended: true }) : null;
+    if (pendingRetryNote) {
+      if (!entry.error) entry.error = pendingRetryNote;
+      if (!entry.notes.includes(pendingRetryNote)) entry.notes.push(pendingRetryNote);
+    }
     try { finishUsage(entry, liveState || null); } catch (error) { log(entry.runId, 'assistant:meter-error', error?.message || String(error)); }
     if (liveState) {
       liveState.dead = true;
@@ -4319,7 +4331,7 @@ export function createAssistantDispatcher({
     const abandoned = Array.isArray(runtimeRun?.abandonedCommands) && runtimeRun.abandonedCommands.length ? abandonedPrograms(runtimeRun.abandonedCommands) : [];
     const abandonedNote = abandoned.length ? describeAbandoned(abandoned.map((command) => ({ command }))) : null;
     if (abandonedNote) { entry.abandonedCommands = abandoned; entry.notes.push(abandonedNote); }
-    const endText = [abandonedNote, undelivered].filter(Boolean).join('\n');
+    const endText = [abandonedNote, pendingRetryNote, undelivered].filter(Boolean).join('\n');
     if (entry.state === 'failed' && !budgetStopReason(entry.completionReason) && judge?.workerOutcome && !isEvalRun(entry)) {
       // State, queue and desktop move on now; the 'failed' event waits for its cause.
       const failed = emitFailed(entry, liveState?.evidence || null);
@@ -4412,7 +4424,13 @@ export function createAssistantDispatcher({
         // A skill-evaluation run: its tool calls (one entry per call id) and the catalog it started with, for its
         // trigger reading (lib/skills/eval-trace.js; read with transcript format 'tools').
         if (isEvalRun(entry)) { try { recordEvalCalls(liveState, message.event || {}); } catch {} }
-        if (entry.provider === 'opencode') { try { meterOpenCode(entry, liveState, message.event || {}); } catch (error) { log(runId, 'assistant:meter-error', error?.message || String(error)); } }
+        if (entry.provider === 'opencode') {
+          if (message.event?.eventType === OPENCODE_RETRY_EVENT && message.event?.event?.retry) {
+            entry.runtime = { ...(entry.runtime || {}), retry: { ...message.event.event.retry } };
+            persist();
+          }
+          try { meterOpenCode(entry, liveState, message.event || {}); } catch (error) { log(runId, 'assistant:meter-error', error?.message || String(error)); }
+        }
         // Antigravity streams each message in small chunks: one transcript line per message, grown as it streams.
         if (entry.provider === 'antigravity' && message.event?.eventType === 'agent_message_chunk') { growMessageLine(liveState, message.event.event); return; }
         const summary = summarizeProviderEvent(entry.provider === 'antigravity' ? withAcpCall(liveState, message.event || {}) : message.event || {});
@@ -4435,7 +4453,8 @@ export function createAssistantDispatcher({
       emit(entry, 'tools_changed');
     }
     const runHome = run.antigravityHome || entry.resumeInfo?.antigravityHome || entry.antigravityHome || null;
-    entry.runtime = { status: run.status, turnState: run.turnState, stoppedReason: run.stoppedReason, error: run.error, claimedBy: run.claimedBy, providerSessionId: run.providerSessionId, providerThreadId: run.providerThreadId, ...(runHome ? { antigravityHome: runHome } : {}) };
+    const retry = run.retry || entry.runtime?.retry || null;
+    entry.runtime = { status: run.status, turnState: run.turnState, stoppedReason: run.stoppedReason, error: run.error, claimedBy: run.claimedBy, providerSessionId: run.providerSessionId, providerThreadId: run.providerThreadId, ...(runHome ? { antigravityHome: runHome } : {}), ...(retry ? { retry: { ...retry } } : {}) };
     // A new provider identity is saved at once: a crash before the run's next write (its first alive mark comes up to
     // a minute later) would otherwise leave no session to resume.
     const newIdentity = (run.providerSessionId && run.providerSessionId !== entry.providerSessionId)
@@ -4573,7 +4592,10 @@ export function createAssistantDispatcher({
     const liveState = live.get(runId);
     const cap = Math.max(200, Math.min(20_000, Number(maxChars) || 4000));
     const base = { runId, state: entry.state, turnState: entry.turnState, outcome: entry.lastResult?.status || null, turns: (entry.turns || []).length };
-    if (format === 'result') return { ...base, result: entry.lastResult, turnsSummary: (entry.turns || []).map((turn) => ({ n: turn.n, origin: turn.origin, status: turn.result?.status || null, summary: clip(turn.result?.summary, 200), costUsd: turn.costUsd })) };
+    if (format === 'result') {
+      const retry = safeRuntime()?.get?.(runId)?.retry || entry.runtime?.retry || null;
+      return { ...base, result: entry.lastResult, ...(retry ? { retry: { ...retry } } : {}), turnsSummary: (entry.turns || []).map((turn) => ({ n: turn.n, origin: turn.origin, status: turn.result?.status || null, summary: clip(turn.result?.summary, 200), costUsd: turn.costUsd })) };
+    }
     if (format === 'text') {
       // The whole text of the last turn is on disk; the registry keeps its first 20,000 characters only.
       const kept = tails.readText(runId);

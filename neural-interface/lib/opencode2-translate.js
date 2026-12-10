@@ -193,6 +193,32 @@ export function errorToV1(error) {
   return { name: 'UnknownError', data: { message, ...(type ? { type } : {}) } };
 }
 
+/**
+ * An OpenCode 2 `session.retry.scheduled` payload (`{ attempt, error, at }`) as the OpenCode 1
+ * `session.status` retry shape `{ type: 'retry', attempt, message, next }`.
+ */
+export function retryStatusToV1(data) {
+  const d = obj(data);
+  const err = d.error;
+  const rawMessage = typeof err === 'string'
+    ? err
+    : (err?.message || err?.data?.message || d.message || err?.code || '');
+  const message = str(rawMessage).trim() || 'Retrying';
+  const rawAttempt = num(d.attempt, 0);
+  const attempt = rawAttempt > 0 ? Math.floor(rawAttempt) : 0;
+  const rawNext = d.at ?? d.next;
+  let next = 0;
+  if (rawNext !== undefined && rawNext !== null && rawNext !== '') {
+    const asNum = Number(rawNext);
+    if (Number.isFinite(asNum)) next = asNum > 0 ? asNum : 0;
+    else if (typeof rawNext === 'string') {
+      const parsed = Date.parse(rawNext);
+      if (Number.isFinite(parsed) && parsed > 0) next = parsed;
+    }
+  }
+  return { type: 'retry', attempt, message, next };
+}
+
 const ZERO_TOKENS = Object.freeze({ input: 0, output: 0, reasoning: 0, cache: Object.freeze({ read: 0, write: 0 }) });
 
 /** OpenCode 2 token usage → OpenCode 1's (the same fields; a missing one is 0). */
@@ -899,7 +925,7 @@ export function createEventTranslator({ version = '', directory: defaultDirector
         break;
       }
       case 'session.retry.scheduled':
-        emit('session.status', { sessionID, status: { type: 'retry', attempt: num(data.attempt), message: str(data.error?.message) || 'Retrying', next: num(data.at) } });
+        emit('session.status', { sessionID, status: retryStatusToV1(data) });
         break;
       case 'session.execution.succeeded':
         turnEnd(null, { hold: true });

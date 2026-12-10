@@ -28,6 +28,8 @@ import { registerGitTools } from './tools/git.js';
 import { registerImageTools } from './tools/image.js';
 import { registerGscTools } from './tools/gsc.js';
 import { withRouteFlows } from './services/browser-route-flow.js';
+import { registerShoppingTools } from './tools/shopping.js';
+import { registerVideoStudioTools } from './tools/video-studio/index.js';
 import { registerYoutubeTools } from './tools/youtube.js';
 import { registerStyleGuideTools } from './tools/style-guide.js';
 import { registerMoreLoginTools } from './tools/morelogin.js';
@@ -102,6 +104,8 @@ const GROUP_REGISTRARS: Readonly<Record<string, (server: McpServer) => Registere
   browser_bluesky: registerBlueskyTools,
   gsc: routed(registerGscTools),
   youtube: routed(registerYoutubeTools),
+  shopping: registerShoppingTools,
+  video_studio: routed(registerVideoStudioTools),
   discord: registerDiscordTools,
   whiteboard: registerWhiteboardTools,
   card: registerCardTools,

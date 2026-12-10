@@ -8,7 +8,7 @@ export const MASCOT_ASSET_POSES = Object.freeze([
   'shell', 'read', 'edit', 'search', 'web', 'subagent', 'plan', 'memory',
   'runs', 'computer', 'think', 'mcp', 'idle', 'sleep', 'watch', 'wait',
   'success', 'error', 'blocked', 'offline', 'project', 'budget', 'skill',
-  'present', 'pick', 'ask',
+  'present', 'pick', 'ask', 'shopping', 'shopping-found',
 ]);
 const count = (v, lo, hi, fallback) => v != null && Number.isFinite(Number(v))
   ? Math.max(lo, Math.min(hi, Math.round(Number(v)))) : fallback;
@@ -58,7 +58,7 @@ export function mascotAsset(pose, options, { animated = false, hero = false } = 
 // Scene names are independent of tool input and always pass through this list.
 export const SCENE_ASSET_KEYS = Object.freeze([
   'quick', 'code', 'complex', 'review', 'research', 'browser', 'computer',
-  'automation', 'design', 'image_gen', 'video_gen', 'generic',
+  'automation', 'design', 'image_gen', 'video_gen', 'shopping', 'generic',
   'edit', 'shell', 'read', 'search', 'web', 'memory', 'thinking',
 ]);
 export function sceneAsset(scene, { animated = false } = {}) {

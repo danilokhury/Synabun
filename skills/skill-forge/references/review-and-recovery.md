@@ -34,6 +34,10 @@ Read this when a step fails, when the owner asks for changes, or before you repo
 
 | What happened | What to do |
 |---|---|
+| `runtime_model_required` (400) | No answering provider and model was given (or `"auto"` was passed): there is no default answering model. Ask the owner which provider and model should answer; never pick one yourself or write a model choice into a suggested follow-up. |
+| `grader_choice_required` (409) | The owner's saved Review route is missing, lacks a model, uses an unsupported provider or cannot start here (or an explicit grader lacked a model). There is no automatic fallback: ask the owner to configure the Review route or name a grader provider and model. |
+| `grader_codex_not_allowed` (409) | The Review route uses Codex and the owner has not allowed Codex for this skill version in Skills Studio's Test tab. Never fall back silently: ask the owner to allow Codex for this version or name another grader. |
+| `codex_not_confirmed` (409) | An answering runtime or explicitly requested grader is Codex and the owner has not allowed Codex for this skill version in Skills Studio's Test tab. Ask the owner to allow Codex there or name another provider and model. |
 | `no_suite`, `suite_invalid` | The version has no `evals/evals.json`, or it has problems (listed): fix the draft, `snapshot`, start again. |
 | `runtime_unavailable`, `nothing_can_run` | No runtime here can run it (a case with `"shell": true` needs the OS sandbox): say so and leave the test gate pending. |
 | `budget_below_estimate`, `time_below_estimate` | The estimate is above the ceiling: run fewer cases (`kinds`, `caseIds`) or ask the user for a higher one. |
@@ -42,7 +46,7 @@ Read this when a step fails, when the owner asks for changes, or before you repo
 | `queue_full` | Wait for an evaluation to finish (`eval_status`) or cancel yours (`eval_cancel`). |
 | `stopped` | It reached its spend or time ceiling: what it measured is kept, and `eval_report` says which cases did not run. |
 | `interrupted` | SynaBun stopped while it ran: start it again. |
-| Graded "not independent" | Only the author's provider could grade it: say so, the scores are weaker evidence. |
+| Graded "not independent" | The grader (from the Review route or the owner's choice) is on the same provider as the skill's author: say so, the scores are weaker evidence. |
 
 ## Partial results
 
@@ -56,7 +60,7 @@ made, what was checked and what was not.
 - The checks: errors and warnings per runtime, the scan's status and gate, the test prompts (task, positive,
   near-miss).
 - The evaluation, when one ran: its id, the pass rate with the skill and without it, the triggers picked and
-  missed, the grader, the cost; or "not evaluated" and why.
+  missed, the grader, the cost; or "not evaluated" (also state this in `releaseNotes`) and why.
 - The assumptions you made and the sources you used.
 - What the owner does next: review it in Skills Studio → Review, approve, then publish to the runtimes they choose.
 - Never say it is installed, tested or approved unless the service says so. After a publish, `installations` says

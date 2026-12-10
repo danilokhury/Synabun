@@ -33,11 +33,14 @@
 
 import { routeTaskIdentity } from '../public/shared/assistant/route-identity.js';
 import { agentPinOf, agentRefOf, routedAgent } from './agents/resolve.js';
-import { planRouteSplit, splitChanged } from './agents/split.js';
-import { normalizeAgentDensity } from './agents/density.js';
+import { planRouteSplit, SPLIT_CLASSES, splitChanged } from './agents/split.js';
+import { MAX_TEAM_WORKERS, normalizeAgentDensity } from './agents/density.js';
 import { randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { replaceFileAtomic } from './confined-fs.js';
 import { CATALOG_PROVIDERS, TIERS, defaultIsHidden, defaultModelRow, findModel, hiddenListUnknown, hiddenListUnknownError, hiddenModelId, priceText, providerAllHidden, providerEmpty, rowIsHidden, rowMakes } from './assistant-catalog.js';
-import { effectiveRouting, normalizeRouteMode } from './assistant-config.js';
+import { effectiveRouting, normalizeRouteMode, ROUTE_MODES } from './assistant-config.js';
 import { machineWord } from './desktop/machine-word.js';
 import { EFFORT_OFF, normalizeEffort } from './effort-levels.js';
 import { hasRouteAccounts, routeAccountText } from './assistant-route-accounts.js';
@@ -53,6 +56,7 @@ export const TASK_CLASS_META = Object.freeze({
   review: { label: 'Review', description: 'A second model reviews code, a plan or a result', defaultKind: 'dispatch' },
   research: { label: 'Research', description: 'Web or codebase research and summaries', defaultKind: 'direct' },
   browser: { label: 'Browser', description: 'Web tasks in the SynaBun browser', defaultKind: 'direct' },
+  shopping: { label: 'Shopping', description: 'Find the best deal and check the store is reliable', defaultKind: 'direct', usesBrowser: true },
   computer: {
     label: 'Computer use',
     // The server sets the host word after modules can already have been imported.
@@ -322,6 +326,12 @@ export function effortChecked(target, catalog, corrections = null) {
  * A saved route as a target. `dispatchOnly` (image / video creation): a saved
  * "here" becomes a dispatch onto the same model (the brain's, when it named none).
  */
+// Inherit the browser row at read time so changing or clearing it takes effect immediately.
+function classPreference(routing, taskClass) {
+  const preferences = routing?.preferences;
+  return preferences?.[taskClass] ?? (taskClass === 'shopping' ? preferences?.browser : null);
+}
+
 function preferenceTarget(pref, brain, catalog = null, { dispatchOnly = false, needsHost = false } = {}) {
   if (!pref?.provider) return null;
   const here = pref.kind === 'direct' && pref.provider === brain.provider;
@@ -468,7 +478,7 @@ function budgetReroute({ target, request, catalog, brain, routing, coverage, cap
   const tier = tierOf(target);
   for (const provider of CATALOG_PROVIDERS) {
     if (provider === target.provider || !providerOk(provider)) continue;
-    const pref = routing?.preferences?.[request.taskClass];
+    const pref = classPreference(routing, request.taskClass);
     const candidates = [];
     if (pref?.provider === provider) candidates.push({ kind: 'dispatch', provider, model: pref.model || null, effort: pref.effort || null, ...(pref.accountId ? { accountId: pref.accountId } : {}) });
     const own = defaultModelRow(catalog, provider);
@@ -601,7 +611,7 @@ export function evaluateRoute({ mode, routing = {}, request, brain = {}, brainIn
       dry: outcome.dry || [], budgetFrom: outcome.unpriced ? null : outcome.from,
     };
   };
-  const remembered = preferenceTarget(routing.preferences?.[request.taskClass], brain, null, request);
+  const remembered = preferenceTarget(classPreference(routing, request.taskClass), brain, null, request);
   const disabled = !!remembered && isDisabled(catalog, remembered);
   // A saved route onto a model that cannot make the medium (or, for design, is not known to see) is not applied either.
   const incapable = !!remembered && !disabled && (!targetMakes(catalog, remembered, medium) || (visionOnly && tooBlind(remembered)));
@@ -857,7 +867,7 @@ export function buildRouteOptions({ request, evaluation, brain = {}, brainInfo =
   // The session budget moved the suggestion: the brain's own pick stays on the card, disabled with why.
   if (evaluation.budgetFrom && coverage) push(optionFor('b0', evaluation.budgetFrom, 'suggested', { ...ctx, reason: request.proposals[0]?.reason || null }));
   if (!dispatchOnly) push(optionFor('here', hereTarget, 'current', ctx));
-  const pref = preferenceTarget(routing.preferences?.[request.taskClass], brain, catalog, request);
+  const pref = preferenceTarget(classPreference(routing, request.taskClass), brain, catalog, request);
   // Always ask: the saved route is offered and its side starts on it (never binding: the card still asks).
   if (pref) {
     const saved = optionFor('r1', pref, 'remembered', ctx);
@@ -1124,6 +1134,21 @@ export function escalationFor({ run, catalog = null, routing = {}, depth = 0 }) 
 
 // ── Stateful service ─────────────────────────────────────────────────────────
 
+function isTeamApproval(route) {
+  return route?.status === 'approved' && route.target?.kind === 'dispatch' && route.plannedSplit?.flow === 'team';
+}
+
+// Both sources (our file and the scheduler's snapshot of a previous approval) carry these routing fields.
+function validTeamApproval(route) {
+  if (!isTeamApproval(route)) return false;
+  const { workers, slices } = route.plannedSplit;
+  return typeof route.sessionId === 'string' && !!route.sessionId && typeof route.routeId === 'string' && !!route.routeId
+    && CATALOG_PROVIDERS.includes(route.target.provider) && SPLIT_CLASSES.has(route.taskClass)
+    && ['user', 'brain', 'remembered', 'budget'].includes(route.decidedBy) && ROUTE_MODES.includes(route.mode)
+    && Number.isInteger(workers) && workers >= 2 && workers <= MAX_TEAM_WORKERS
+    && Array.isArray(slices) && slices.length === workers;
+}
+
 /**
  * @param {object} deps
  * @param {object} deps.catalog       createAssistantCatalog() — full(), peek(), brainInfo()
@@ -1144,6 +1169,8 @@ export function escalationFor({ run, catalog = null, routing = {}, depth = 0 }) 
 export function createAssistantRouter({
   catalog,
   configStore = null,
+  // The server's assistant-config.json is in DATA_HOME/data. In-memory hosts need no filesystem.
+  teamRoutesFile = configStore?.path ? join(dirname(configStore.path), 'assistant', 'team-routes.json') : null,
   agents = null,
   getSession = () => null,
   sinks = {},
@@ -1166,6 +1193,54 @@ export function createAssistantRouter({
   const stamps = new Map();    // sessionId → last stamp shown to the brain
   const lastClosed = new Map(); // routeId → { routeId, settled } of recently closed cards
   const call = (name, ...args) => { try { return sinks[name]?.(...args); } catch (error) { log('router:sink-error', `${name}: ${error?.message || error}`); return undefined; } };
+
+  let teamRoutesReadError = null;
+  if (teamRoutesFile) {
+    try {
+      const file = JSON.parse(readFileSync(teamRoutesFile, 'utf8'));
+      if (file.version !== 1 || !Array.isArray(file.routes)) throw new Error('Unknown team routes file format');
+      for (const route of file.routes) {
+        if (!validTeamApproval(route) || !Array.isArray(route.claims)
+          || !route.claims.every(entry => Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1]?.token === 'string')) continue;
+        decided.set(route.routeId, { ...route, claims: new Map(route.claims) });
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        teamRoutesReadError = error;
+        log('router:team-routes-unreadable', error.message);
+      }
+    }
+  }
+
+  // One server owns this file. Replace it synchronously before exposing a decision or giving out a claim,
+  // so two slices in the same event loop cannot overwrite one another and a refused write changes no claims.
+  function persistTeamDecision(id, next) {
+    if (!teamRoutesFile || (!isTeamApproval(next) && !isTeamApproval(decided.get(id)))) return;
+    if (teamRoutesReadError) throw routeError('TEAM_ROUTES_UNREADABLE', `Cannot update saved team approvals: ${teamRoutesReadError.message}`, 503);
+    const routes = [...decided.values()].filter(route => route.routeId !== id && isTeamApproval(route));
+    if (isTeamApproval(next)) routes.push(next);
+    const file = { version: 1, routes: routes.map(route => ({ ...route, claims: [...(route.claims || [])] })) };
+    mkdirSync(dirname(teamRoutesFile), { recursive: true });
+    replaceFileAtomic(teamRoutesFile, JSON.stringify(file) + '\n');
+  }
+
+  function saveDecision(route, changes = {}) {
+    persistTeamDecision(route.routeId, { ...route, ...changes });
+    Object.assign(route, changes);
+    decided.set(route.routeId, route);
+  }
+
+  function dropDecision(route) {
+    persistTeamDecision(route.routeId, null);
+    return decided.delete(route.routeId);
+  }
+
+  // Only the scheduler calls this, with its own terminal record (including a close before the first claim).
+  function forgetTeamRoute({ routeId, sessionId, teamId }) {
+    const route = decided.get(routeId);
+    if (!isTeamApproval(route) || !teamId || route.sessionId !== sessionId || (route.workflowId && route.workflowId !== `team:${teamId}`)) return false;
+    return dropDecision(route);
+  }
 
   // Resolve each distinct proposed role once. A different model (saved preference, budget or
   // custom card choice) can still run the proposed role. Direct choices never use a worker.
@@ -1322,7 +1397,7 @@ export function createAssistantRouter({
    * that is compared with what it applied.
    */
   function savedRouteMoved(route) {
-    const pref = routing().preferences?.[route?.taskClass] || null;
+    const pref = classPreference(routing(), route?.taskClass);
     if (!pref?.provider) return true;
     if (route?.savedRoute) return !sameSavedRoute(route.savedRoute, savedRouteSnapshot(pref));
     const target = route?.target || {};
@@ -1349,7 +1424,13 @@ export function createAssistantRouter({
     const cutoff = now();
     // A later mailbox turn can revisit an older task. Keep its identity for the live session,
     // including closed tombstones; TTL only evicts legacy routes or sessions that are gone.
-    for (const [id, route] of decided) if (route.expiresAt < cutoff && (!route.taskId || !getSession(route.sessionId))) decided.delete(id);
+    for (const route of decided.values()) {
+      if (route.expiresAt >= cutoff) continue;
+      if (isTeamApproval(route)) {
+        // An ended conversation can reopen. Only a missing session (after the runtime loaded) is gone.
+        if (!getSession(route.sessionId)) dropDecision(route);
+      } else if (!route.taskId || !getSession(route.sessionId)) decided.delete(route.routeId);
+    }
   }
 
   function routeView(source, { catalog: cat = null, brain = {}, brainInfo = null } = {}) {
@@ -1687,7 +1768,7 @@ export function createAssistantRouter({
     // The sides and defaults as the options are sent (the account check can disable or move one).
     const { defaultOptionId, sides, defaults } = routeSides({ options, request, defaultOptionId: built.defaultOptionId });
     const computer = computerConsent({ session, request, options, defaultOptionId, brain, origin });
-    const pref = r.preferences?.[request.taskClass];
+    const pref = classPreference(r, request.taskClass);
     const card = {
       ...agentFields(options.find(o => o.id === (defaults.dispatch || defaultOptionId))),
       routeId, requestId, sessionId, origin, status: 'pending', mode, workflowId,
@@ -1850,7 +1931,7 @@ export function createAssistantRouter({
     // Model routes, or approved a route change the Assistant proposed because this one was out of usage): the task is
     // routed afresh on what is saved now, instead of answering with a route that no longer is the saved one.
     if (!card && prior.status === 'approved' && prior.decidedBy === 'remembered' && savedRouteMoved(prior)) {
-      Object.assign(prior, { supersededBySavedRoute: true, status: 'expired' });
+      saveDecision(prior, { supersededBySavedRoute: true, status: isTeamApproval(prior) && prior.workflowId ? 'approved' : 'expired' });
       return null;
     }
     if (request.needsHost && prior.status === 'approved' && prior.target?.kind === 'direct') {
@@ -1860,7 +1941,7 @@ export function createAssistantRouter({
     if (request.needsHost && !prior.needsHost && ['pending', 'approved'].includes(prior.status)) {
       if (card) expire(card.routeId, 'superseded');
       const old = decided.get(prior.routeId);
-      if (old) Object.assign(old, { supersededByHost: true, needsHost: true });
+      if (old) saveDecision(old, { supersededByHost: true, needsHost: !(isTeamApproval(old) && old.workflowId) });
       return null;
     }
     // A changed planned_split before any team or worker used the route: the new plan is routed afresh
@@ -1869,7 +1950,7 @@ export function createAssistantRouter({
       && !prior.workflowId && !(prior.runIds?.size ?? prior.runIds?.length ?? 0)) {
       if (card) expire(card.routeId, 'superseded');
       const old = decided.get(prior.routeId);
-      if (old) Object.assign(old, { supersededBySplit: true, status: old.status === 'approved' ? 'expired' : old.status });
+      if (old) saveDecision(old, { supersededBySplit: true, status: old.status === 'approved' ? 'expired' : old.status });
       return null;
     }
     let continuation = false;
@@ -1901,8 +1982,8 @@ export function createAssistantRouter({
     for (const entry of continuations.values()) if (entry.sessionId === sessionId && !entry.started && entry.taskId && entry.taskId !== taskId) closeContinuation(entry);
   }
   async function proposeRoute({ sessionId, body = {}, origin = 'agent_route', waitMs = null, signal = null } = {}) {
-    pruneDecided();
     const session = requireSession(sessionId);
+    pruneDecided();
     const waiting = origin === 'agent_route' ? clarifier?.blocking?.(sessionId, { independent: body.independent === true }) : null;
     if (waiting) return clarifyingResult(sessionId, waiting);
     const brain = session.brain || {};
@@ -1952,9 +2033,9 @@ export function createAssistantRouter({
         target, decidedBy, remembered: evaluation.source === 'remembered', corrections: [...accountCorrections(target, evaluation.corrections), ...(waits ? [waits] : [])], mode,
         reason: request.proposals[0]?.reason || null, runIds: [], expiresAt: now() + DECIDED_TTL_MS,
         // The saved row it was applied from (savedRouteMoved): the routing the evaluation read.
-        ...(evaluation.source === 'remembered' ? { savedRoute: savedRouteSnapshot(r.preferences?.[request.taskClass]) } : {}),
+        ...(evaluation.source === 'remembered' ? { savedRoute: savedRouteSnapshot(classPreference(r, request.taskClass)) } : {}),
       };
-      decided.set(routeId, route);
+      saveDecision(route);
       noteBudgetTask(sessionId, request, target);
       if (request.taskClass !== 'chat') call('routeEvent', sessionId, 'auto', routeView(route, { catalog: cat, brain, brainInfo }));
       // A chat route is the brain's own turn: it never continues (its effort is the session's).
@@ -2103,10 +2184,10 @@ export function createAssistantRouter({
       target, decidedBy: 'user', remembered, optionId, corrections, mode: card.mode, runIds: heldRuns,
       reason: card.options.find((o) => o.id === optionId)?.reason || null, alternatives: card.alternatives, expiresAt: now() + DECIDED_TTL_MS,
     };
-    decided.set(routeId, route);
-    noteBudgetTask(card.sessionId, { taskClass: card.taskClass, summary: card.summary }, target);
     // A remote session: the held run this card was for is its one dispatch.
     const claim = heldRuns.length && session.remote === true ? claimRemote(route) : null;
+    try { saveDecision(route); } catch (error) { card.status = 'pending'; throw error; }
+    noteBudgetTask(card.sessionId, { taskClass: card.taskClass, summary: card.summary }, target);
     for (const runId of droppedRuns) call('declineHeld', runId, 'route_here');
     for (const runId of heldRuns) call('startHeld', runId, target, { routeId, decidedBy: 'user', remembered, optionId, agentRequest: route.agentRequest, ...(claim && { claim }) });
     const view = routeView(route, { catalog: cat, brain, brainInfo });
@@ -2141,6 +2222,20 @@ export function createAssistantRouter({
     return result;
   }
 
+  // Legacy teams have no entry in team-routes.json. Only dispatcher's internal team option can attest to
+  // the earlier approval. A workflow id, requested model or snapshot in a worker spec proves nothing.
+  function recoverTeamRoute(team, spec, sessionId, routeId) {
+    const snapshot = team?.routeSnapshot;
+    if (!validTeamApproval(snapshot) || !team.teamId || !team.sliceId || snapshot.routeId !== routeId
+      || snapshot.sessionId !== sessionId || snapshot.teamId !== team.teamId
+      || snapshot.workflowId !== `team:${team.teamId}` || snapshot.workflowId !== spec.workflowId
+      || (spec.taskClass && spec.taskClass !== snapshot.taskClass) || snapshot.consumed || snapshot.needsHost) return;
+    const { target, taskId, taskKey, taskClass, plannedSplit, decidedBy, mode, remembered, workflowId } = snapshot;
+    const route = { routeId, sessionId, status: 'approved', target, taskId, taskKey, taskClass, plannedSplit, decidedBy,
+      mode, remembered, workflowId, runIds: [], corrections: snapshot.corrections || [], expiresAt: now() + DECIDED_TTL_MS };
+    saveDecision(route);
+  }
+
   /**
    * agent_dispatch enforcement. Returns { action:'start', spec, route, claimed? } or
    * { action:'hold', routeId, spec, route }. UI dispatches are never held.
@@ -2150,31 +2245,44 @@ export function createAssistantRouter({
    * and a workflow does not fan out under one card. The desktop keeps both.
    */
   async function resolveDispatch({ sessionId, spec = {}, origin = 'assistant', team = null } = {}) {
+    if (origin === 'ui') return { action: 'start', spec, route: null };
+    const session = sessionId && getSession(sessionId);
+    if (!session || session.closing) {
+      if (spec.routeId || team || spec.workerIndex != null) throw routeError('ROUTE_NOT_APPROVED', 'This dispatch needs an approved route from an open session.', 409);
+      return { action: 'start', spec, route: null };
+    }
     pruneDecided();
-    if (origin === 'ui' || !sessionId) return { action: 'start', spec, route: null };
-    const session = getSession(sessionId);
-    if (!session) return { action: 'start', spec, route: null };
+    const routeId = spec.routeId ? String(spec.routeId) : null;
+    // Recover before yielding. A team that closes while the catalog or budget is answering must stay closed.
+    if (team && routeId && !decided.has(routeId) && !cards.has(routeId) && !lastClosed.has(routeId)) {
+      recoverTeamRoute(team, spec, sessionId, routeId);
+    }
     const brain = session.brain || {};
     const cat = await catalogValue();
     const brainInfo = brainInfoFor(brain);
     const mode = modeFor(sessionId);
     const r = routing();
-    const routeId = spec.routeId ? String(spec.routeId) : null;
     const remote = session.remote === true;
     if (routeId) {
+      const pending = cards.get(routeId);
+      const closed = lastClosed.get(routeId);
       const approved = decided.get(routeId);
-      const bound = approved || cards.get(routeId);
-      if (bound?.sessionId === sessionId && !team) assertCurrentTask(sessionId, bound.taskId);
-      if (bound?.sessionId === sessionId && bound.needsHost) throw hostRouteError();
+      const bound = approved || pending;
+      // A known, closed ordinary card can still request a fresh decision through the normal routing path.
+      const closedCard = !team && closed?.sessionId === sessionId && ['expired', 'cancelled', 'declined'].includes(closed.settled?.status);
+      if ((!bound && !closedCard) || (bound && bound.sessionId !== sessionId)) throw routeError('ROUTE_NOT_APPROVED', 'This route was not approved for this session.', 409, { routeId });
+      if (team && approved && (!isTeamApproval(approved) || approved.consumed)) throw routeError('ROUTE_NOT_APPROVED', 'This team needs its approved split route.', 409, { routeId });
+      if (bound && !team) assertCurrentTask(sessionId, bound.taskId);
+      if (bound?.needsHost) throw hostRouteError();
       if (bound?.taskId && ['expired', 'cancelled'].includes(bound.status)) throw routeClosedError(lastClosed.get(routeId) || bound);
       if (bound?.taskId && (bound.status !== 'approved' && bound.status !== 'pending' || bound.consumed)) throw routeError('ROUTE_NOT_APPROVED', 'This task route is closed or already used.', 409);
       // The user picked "here" on this route's card: it runs in this conversation, never on a worker
       // (a brain's own direct route, or a saved one in Never ask, keeps its old dispatch behaviour).
-      if (approved && approved.sessionId === sessionId && approved.target?.kind === 'direct' && approved.decidedBy === 'user') {
+      if (approved?.target?.kind === 'direct' && approved.decidedBy === 'user') {
         const where = approved.target.model ? ` on ${approved.target.model}` : '';
         throw routeError('ROUTE_IS_DIRECT', `Route ${routeId} was decided by the user to run here, in this conversation${where}, not on a worker. Do the task yourself now; do not dispatch it. If it should go to a worker after all, ask the user, then call agent_route again.`, 409, { routeId, target: approved.target });
       }
-      if (approved && approved.sessionId === sessionId && approved.target && (approved.plannedSplit || !approved.consumed)) {
+      if (approved?.target && (approved.plannedSplit || !approved.consumed)) {
         // A remote session's route is claimed here, so a second dispatch cannot take it meanwhile.
         // `claimed` tells the dispatcher to give it back (releaseRoute) if it refuses the launch
         // before a run exists: only the run it starts uses the route up.
@@ -2199,15 +2307,17 @@ export function createAssistantRouter({
           }
           if (moved.correction) { runTarget = moved.target; budgetCorrection = moved.correction; }
         }
+        if (team && (decided.get(routeId) !== approved || !isTeamApproval(approved) || sessionClosing(sessionId))) {
+          throw routeError('ROUTE_NOT_APPROVED', 'This team route has closed.', 409, { routeId });
+        }
         const claim = approved.plannedSplit ? claimSplit(approved, spec, team) : remote ? claimRemote(approved) : null;
         const applied = { ...spec, provider: runTarget.provider, model: runTarget.model || null, effort: runTarget.effort ?? null, accountId: runTarget.accountId || null, codexAccountId: null, claudeAccountId: null };
         const meta = routeMeta(approved, cat, brain, brainInfo);
         const route = budgetCorrection ? { ...meta, target: describeTarget(runTarget, { catalog: cat, brain, brainInfo }), corrections: [...(meta.corrections || []), budgetCorrection] } : meta;
         return { action: 'start', spec: applied, route: { ...route, requested: { provider: spec.provider || null, model: spec.model || null, effort: spec.effort || null } }, ...(claim && { claimed: true, claim }) };
       }
-      const pending = cards.get(routeId);
-      if (pending?.plannedSplit && pending.sessionId === sessionId) throw routeError('ROUTE_NOT_APPROVED', 'Wait for the whole task approval; do not dispatch or route individual workers.', 409, { routeId });
-      if (pending && pending.sessionId === sessionId && pending.status === 'pending' && !(remote && pending.runIds.size)) {
+      if (pending && (pending.plannedSplit || team)) throw routeError('ROUTE_NOT_APPROVED', 'Wait for the whole task approval; do not dispatch or route individual workers.', 409, { routeId });
+      if (pending?.status === 'pending' && !(remote && pending.runIds.size)) {
         return { action: 'hold', routeId, spec, route: pendingMeta(pending) };
       }
     }
@@ -2241,7 +2351,7 @@ export function createAssistantRouter({
         routeId: `route-${randomId()}`, status: 'auto', decidedBy: evaluation.source === 'remembered' ? 'remembered' : evaluation.source === 'budget' ? 'budget' : 'brain', mode,
         taskClass: request.taskClass, confidence: request.confidence, target: t, corrections: accountCorrections(t, evaluation.corrections),
         remembered: evaluation.source === 'remembered',
-        ...(evaluation.source === 'remembered' ? { savedRoute: savedRouteSnapshot(r.preferences?.[request.taskClass]) } : {}),
+        ...(evaluation.source === 'remembered' ? { savedRoute: savedRouteSnapshot(classPreference(r, request.taskClass)) } : {}),
       };
       Object.assign(route, taskIdentity(sessionId, session, spec), { summary: request.summary, expiresAt: now() + DECIDED_TTL_MS });
       const claim = route.taskId && remote ? claimRemote(route) : null;
@@ -2303,14 +2413,14 @@ export function createAssistantRouter({
       if (route.workflowId && route.workflowId !== spec.workflowId) mismatch('This route already belongs to another team.');
       slot = team.sliceId;
     } else if (team) mismatch('This task was approved for one worker, not a team.');
-    route.claims ||= new Map();
-    if (route.claims.has(slot) && !team) mismatch('This worker already started. Use agent_send for follow-ups; do not route or dispatch it again.');
-    if (!route.claims.has(slot) && route.claims.size >= split.workers) mismatch('All approved worker slots are assigned.');
-    if (!team && [...route.claims.values()].some(c => c.task === spec.task)) mismatch('Every parallel worker needs a distinct task.');
+    const claims = new Map(route.claims);
+    if (claims.has(slot) && !team) mismatch('This worker already started. Use agent_send for follow-ups; do not route or dispatch it again.');
+    if (!claims.has(slot) && claims.size >= split.workers) mismatch('All approved worker slots are assigned.');
+    if (!team && [...claims.values()].some(c => c.task === spec.task)) mismatch('Every parallel worker needs a distinct task.');
     const token = randomBytes(12).toString('hex');
-    const previous = route.claims.get(slot);
-    route.claims.set(slot, { token, task: spec.task });
-    if (team) route.workflowId = spec.workflowId;
+    const previous = claims.get(slot);
+    claims.set(slot, { token, task: spec.task });
+    saveDecision(route, { claims, ...(team && { workflowId: spec.workflowId }) });
     return { slot, token, previous };
   }
 
@@ -2324,13 +2434,14 @@ export function createAssistantRouter({
 
   function releaseRoute(routeId, claim = null) {
     const route = decided.get(String(routeId || ''));
-    if (claim && route?.claims?.get(claim.slot)?.token === claim.token) {
-      if (claim.previous) route.claims.set(claim.slot, claim.previous); else route.claims.delete(claim.slot);
+    if (claim?.token && route?.claims?.get(claim.slot)?.token === claim.token) {
+      const claims = new Map(route.claims);
+      if (claim.previous) claims.set(claim.slot, claim.previous); else claims.delete(claim.slot);
+      saveDecision(route, { claims });
       return true;
     }
     if (!route?.consumed || !claim || route.consumedBy !== claim.token) return false;
-    delete route.consumedBy;
-    route.consumed = false;
+    saveDecision(route, { consumed: false, consumedBy: null });
     return true;
   }
 
@@ -2390,7 +2501,8 @@ export function createAssistantRouter({
     const card = cards.get(routeId);
     if (card) return { ...agentFields(card), routeId, status: card.status, sessionId: card.sessionId, taskId: card.taskId || null, taskKey: card.taskKey || '', runIds: [...card.runIds], taskClass: card.taskClass, expiresAt: new Date(card.expiresAt).toISOString(), request: card.packet.request };
     const route = decided.get(routeId);
-    if (route) return { ...agentFields(route), routeId, status: route.status, sessionId: route.sessionId, taskId: route.taskId || null, taskKey: route.taskKey || '', runIds: route.runIds || [], taskClass: route.taskClass, target: route.target, decidedBy: route.decidedBy, plannedSplit: route.plannedSplit || null, workflowId: route.workflowId || null };
+    if (route) return { ...agentFields(route), routeId, status: route.status, sessionId: route.sessionId, taskId: route.taskId || null, taskKey: route.taskKey || '', runIds: route.runIds || [], taskClass: route.taskClass, target: route.target, decidedBy: route.decidedBy, mode: route.mode,
+      ...(route.consumed && { consumed: true }), ...(route.needsHost && { needsHost: true }), plannedSplit: route.plannedSplit || null, workflowId: route.workflowId || null };
     return null;
   }
 
@@ -2417,7 +2529,7 @@ export function createAssistantRouter({
   }
 
   return {
-    continuationStarted, propose, answer, expireOtherTasks, resolveDispatch, releaseRoute, holdRuns, cancel, cancelForRun, cancelForSession, pendingCards, owns, closedRoute, status, modeFor, stamp, shutdown,
+    continuationStarted, propose, answer, expireOtherTasks, resolveDispatch, releaseRoute, forgetTeamRoute, holdRuns, cancel, cancelForRun, cancelForSession, pendingCards, owns, closedRoute, status, modeFor, stamp, shutdown,
     routeClosedError: (routeId) => routeClosedError(lastClosed.get(String(routeId || '')) || { routeId: String(routeId || '') }),
     routing, escalationFor: ({ run, depth = 0 }) => escalationFor({ run, catalog: catalog.peek?.() || null, routing: routing(), depth }),
     _internals: { cards, decided, byRequest, continuations },

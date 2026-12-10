@@ -468,6 +468,39 @@ export function injectAssistantStyles() {
       line-height: 1.55;
     }
 
+    .asst-shopping-card {
+      box-sizing: border-box; width: min(100%, 600px); min-width: 0; align-self: flex-start;
+      display: grid; gap: 10px; padding: 12px; overflow-wrap: anywhere;
+      border: 1px solid var(--asst-line-2); border-radius: var(--asst-r-card);
+      background: var(--asst-card); color: var(--asst-text-2); line-height: 1.45;
+    }
+    .asst-shopping-card :is(h3, h4, p, ul, ol) { margin: 0; }
+    .asst-shopping-card :is(h3, h4, strong) { color: var(--asst-text); }
+    .asst-shopping-card h3 { flex-basis: 100%; font-size: 1.1em; }
+    .asst-shopping-card h4 { font-size: 1em; }
+    .asst-shopping-card :is(ul, ol) { list-style: none; padding: 0; }
+    .asst-shopping-header, .asst-shopping-stages, .asst-shopping-chips, .asst-shopping-stores li {
+      display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px;
+    }
+    .asst-shopping-stages { color: var(--asst-text-3); }
+    .asst-shopping-stages li + li::before { content: '›'; margin-right: 6px; }
+    .asst-shopping-stages [aria-current="step"] { color: var(--asst-text); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+    .asst-shopping-section { display: grid; gap: 6px; border-top: 1px solid var(--asst-line); padding-top: 8px; }
+    .asst-shopping-offer { display: grid; justify-items: start; gap: 4px; }
+    .asst-shopping-badge, .asst-shopping-status, .asst-shopping-chips li {
+      display: inline-flex; gap: 4px; padding: 1px var(--asst-pill-px-xs); border: 1px solid var(--asst-line-2);
+      border-radius: var(--asst-pill-r-xs); font-size: 12px;
+    }
+    .asst-shopping-badge[data-verdict="trusted"] { color: var(--color-success, #86efac); }
+    .asst-shopping-badge[data-verdict="caution"] { color: var(--color-warning, #fbbf24); }
+    .asst-shopping-badge[data-verdict="avoid"] { color: var(--color-danger, #fca5a5); }
+    .asst-shopping-badge[data-verdict="unknown"] { color: var(--asst-text-2); }
+    .asst-shopping-stores, .asst-shopping-evidence { display: grid; gap: 4px; }
+    .asst-shopping-offers { display: grid; gap: 8px; }
+    .asst-shopping-card footer { color: var(--asst-text-3); font-size: 12px; }
+    .asst-shopping-card a { color: var(--asst-focus); text-underline-offset: 2px; }
+    .asst-shopping-card:focus-visible, .asst-shopping-card a:focus-visible { outline: 2px solid var(--asst-focus); outline-offset: 2px; }
+
     .asst-status { color: var(--asst-text-3); font-size: 12px; }
     .asst-status.info { color: var(--asst-text-2); }
     .asst-status.error { color: var(--asst-live); }

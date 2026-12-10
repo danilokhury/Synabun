@@ -15,6 +15,8 @@ export class IdempotencyConflict extends Error {
 
 export interface WriteMemoryOptions {
   idempotencyKey?: string;
+  /** A named service record has an exact identity. A similar note cannot satisfy its receipt. */
+  exactKey?: boolean;
   kind?: string;
   sourceRef?: string | null;
   // Hooks can adopt a verified pre-upgrade receipt without creating a new row.
@@ -105,7 +107,7 @@ export async function writeMemory(payload: MemoryPayload, options: WriteMemoryOp
   catch { vector = new Array(384).fill(0); pending = true; }
   // The gate needs a real vector to find candidates; a pending embedding
   // means maintenance will judge relations once it exists.
-  if (!pending) {
+  if (!pending && !(options.exactKey && options.idempotencyKey)) {
     const duplicate = await duplicateGate(d, vector, payload, options.judge);
     if (duplicate) return { id: duplicate.id, existing: true, pending: false, duplicate: { probability: duplicate.probability } };
   }

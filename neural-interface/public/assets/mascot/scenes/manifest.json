@@ -169,5 +169,15 @@
     "height": 160,
     "frames": 8,
     "bytes": 12777
+  },
+  "shopping": {
+    "source": "gifs/shopping.gif",
+    "duration": 1840,
+    "once": false,
+    "width": 480,
+    "height": 160,
+    "frames": 8,
+    "bytes": 18282,
+    "sourceCollection": "mascot-shopping"
   }
 }
