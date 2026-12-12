@@ -323,7 +323,8 @@ function mountMascot() {
   if (!host) return;
   try {
     const still = host.querySelector('svg');
-    _mascot = createMascot(host, { width: 160, height: 80, pose: 'sleep', active: false });
+    // eyes: 'rig': the drawing's smile and props with the rig's own 60 fps pill eyes, as in the side panel.
+    _mascot = createMascot(host, { width: 160, height: 80, pose: 'sleep', active: false, eyes: 'rig' });
     // The rig already paints a vector face for every pose. Show it until the
     // current raster artwork loads, and again if the next pose cannot load.
     const svg = _mascot.el;

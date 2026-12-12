@@ -42,6 +42,14 @@
  *   a new count or ticks keeps its loop running. `opts.unlimited` selects the
  *   budget pose's relaxed infinity variant; project peeks into a folder.
  *   `idleVariant: 'hero'` selects the richer empty-page idle artwork.
+ *   `eyes: 'rig'` keeps the art's smile, props and body but draws the eyes
+ *   as the rig's own pill eyes at 60 fps (the side panel's eyes before
+ *   v.2.3.0): a filter takes the drawing's white eyes out of its eye band
+ *   (`ART_EYES`), its gold props stay, and the pills sit, lean and close
+ *   where the drawing's eyes do, cel by cel (`ART_EYE_CELS`, eased into
+ *   each cel), so the drawn smile stays under them; blinks close them, the
+ *   gaze and reactions move the whole face. `mascotSvg({ eyes: 'rig' })` +
+ *   `paintMascot` draw the same eyes on a still. Default `'art'`: the GIF's own.
  *   The card poses (`MASCOT_CARD_POSES`, the Assistant's follow-ups and
  *   question cards): `present` (a warm smile toward what it offers), `pick`
  *   (the plan's clipboard, one tick per picked item: `opts.ticks`) and `ask`
@@ -111,7 +119,7 @@ import {
   clearTickerTimeout, isReducedMotion, lastInputAt, now as tickerNow, onKey, onPointer, onReducedMotionChange,
   pointerPosition, requestFrames, subscribe, tickerPaused, tickerTimeout,
 } from './synabun-ticker.js';
-import { mascotAsset, mascotAssetUrl } from './synabun-mascot-assets.js';
+import { ART_EYE_CELS, mascotAsset, mascotAssetFile, mascotAssetKey, mascotAssetUrl } from './synabun-mascot-assets.js';
 
 export const MASCOT_VIEWBOX = '0 0 280 140';
 
@@ -155,17 +163,128 @@ export function artTransform(f, base) {
   const s = Math.max(0.9, Math.min(1.1, (sx(0) + sx(1)) / 2));
   return `translate(${r(dx)},${r(dy)}) rotate(${r(rot)} 140 70) translate(140,70) scale(${r(s)}) translate(-140,-70)`;
 }
-function artworkSvg() {
-  return `<g class="syna-art-face"><image class="syna-art" x="${ART_BOX.x}" y="${ART_BOX.y}" width="${ART_BOX.size}" height="${ART_BOX.size}" preserveAspectRatio="xMidYMid meet" href="${mascotAsset('idle')}"/></g>`;
+/**
+ * The rig's pill eyes over the v3 drawings, for `eyes: 'rig'`. Where each
+ * drawing keeps its eyes, cel by cel, is ART_EYE_CELS (generated from the
+ * GIFs by scripts/build-mascot-eyes.mjs): the pills follow it, easing into
+ * each cel's eyes over the last `easeMs` before it, and never the vector
+ * poses' eye offsets, which were made for the vector face's own moving smile
+ * and pull the eyes off the drawn one. A filter takes white out of the
+ * drawing's eye band (from its top down to between its eyes and its smile,
+ * `band` units below ART_BOX.y), so the smile and the gold props drawn
+ * there stay: `white` makes a mask of what is white (alpha 2.5 × blue − 1.5:
+ * white 1, anything with blue under .6 nothing) and the band keeps the drawing
+ * `out` of it. Filters run in the display's colour space, where the gold
+ * #ffd700 has a blue of about .3 on a P3 screen: a mask of blue alone faded
+ * the gold to 70 %, and alpha − 4 × blue took it out. `scale`: the pill on
+ * idle's rest eye, one scale so a pill keeps its shape.
+ */
+export const ART_EYES = Object.freeze({
+  scale: 0.95,
+  white: '0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2.5 0 -1.5',
+  easeMs: 120,
+});
+
+const artEyeTable = (file) => ART_EYE_CELS[file] || ART_EYE_CELS.idle;
+
+/**
+ * The eyes of drawing `file` (a shipped asset key) `ms` into its playback
+ * (`animated`), else on its still PNG: `{ eyes, band, wait }`, `eyes` the
+ * left then the right eye as [x, y, rot, w, h] (see ART_EYE_CELS), `band`
+ * the eye band now, `wait` the ms until either next changes (0: easing now;
+ * Infinity: never, a still or a one-shot that has played).
+ */
+export function artEyesAt(file, ms = 0, animated = false) {
+  const a = artEyeTable(file);
+  const count = a.ms.length;
+  const bandAt = (i) => (Array.isArray(a.band) ? a.band[i] : a.band);
+  if (!animated) return { eyes: a.eyes[a.cel[a.still]], band: bandAt(a.still), wait: Infinity };
+  const total = a.ms.reduce((sum, v) => sum + v, 0);
+  if (a.once && ms >= total) return { eyes: a.eyes[a.cel[count - 1]], band: bandAt(count - 1), wait: Infinity };
+  let t = a.once ? Math.max(0, ms) : ((ms % total) + total) % total;
+  let i = 0;
+  while (i < count - 1 && t >= a.ms[i]) { t -= a.ms[i]; i += 1; }
+  const eyes = a.eyes[a.cel[i]];
+  // The next change: a cel ahead whose eyes (eased in over the end of the cel before it) or band differ.
+  let ahead = a.ms[i] - t;
+  for (let step = 0, at = i; step < count; step += 1) {
+    const next = at + 1 < count ? at + 1 : (a.once ? -1 : 0);
+    if (next < 0) break;
+    const ease = Math.min(ART_EYES.easeMs, a.ms[at] / 2);
+    if (a.cel[next] !== a.cel[at]) {
+      if (step === 0 && ahead <= ease) {
+        const to = a.eyes[a.cel[next]];
+        const p = easeStandard(1 - ahead / ease);
+        return { eyes: eyes.map((v, j) => v + (to[j] - v) * p), band: bandAt(i), wait: 0 };
+      }
+      return { eyes, band: bandAt(i), wait: Math.max(0, ahead - ease) };
+    }
+    if (bandAt(next) !== bandAt(at)) return { eyes, band: bandAt(i), wait: ahead };
+    at = next;
+    ahead += a.ms[at];
+  }
+  return { eyes, band: bandAt(i), wait: Infinity };
 }
 
-/** Keep the original geometry for bounds, pointing arms and the encoder. */
-export function mascotSvg({ width = 280, height = 140, className = '', artwork = true } = {}) {
-  return `<svg${className ? ` class="${className}"` : ''} viewBox="${MASCOT_VIEWBOX}" width="${width}" height="${height}" style="overflow:visible" aria-hidden="true" focusable="false">`
-    + (artwork ? artworkSvg() : '')
+/** Pill eye `i` (0 left, 1 right) on the drawing's eye in `g` ([x, y, rot, w, h] ×2), open to `k` (1 open). */
+function artEyeTransform(g, i, k = 1) {
+  const o = i * 5;
+  const s = ART_EYES.scale;
+  return `translate(${n(g[o])},${n(g[o + 1])}) rotate(${n(g[o + 2])}) scale(${n(s * g[o + 3])},${n(Math.max(0.03, s * g[o + 4] * k))}) translate(${-EYE_CX[i]},${-EYE_CY})`;
+}
+
+/** A rig-eyed SVG's pills and band (mascotSvg with `eyes: 'rig'`). */
+const artEyeRefs = (svg) => ({ lids: Array.from(svg.querySelectorAll('.syna-art-face .syna-lid')).slice(0, 2), band: svg.querySelector('.syna-art-band') });
+
+/** Paint `at` (artEyesAt) on artEyeRefs: the two pills, open to `k`, and the band. */
+function paintArtEyes(refs, at, k = 1) {
+  const set = (el, attr, value) => { if (el && el.getAttribute(attr) !== value) el.setAttribute(attr, value); };
+  refs.lids.forEach((lid, i) => set(lid, 'transform', artEyeTransform(at.eyes, i, k)));
+  set(refs.band, 'height', n(at.band));
+}
+
+/** The shipped drawing a pose shows (its asset key; the hero's idle is idle-hero). */
+function artFileOf(pose, options, hero = false) {
+  return mascotAssetFile(mascotAssetKey(pose, options, { hero }));
+}
+
+const EYE_RECTS = ['<rect x="80" y="24" width="38" height="72" rx="19" fill="currentColor"/>', '<rect x="162" y="24" width="38" height="72" rx="19" fill="currentColor"/>'];
+
+function artworkSvg(rigEyes, uid) {
+  const { x, y, size } = ART_BOX;
+  if (!rigEyes) {
+    return `<g class="syna-art-face"><image class="syna-art" x="${x}" y="${y}" width="${size}" height="${size}" preserveAspectRatio="xMidYMid meet" href="${mascotAsset('idle')}"/></g>`;
+  }
+  // One filter on the one image: outside the band the drawing as it is, inside it everything but white.
+  const id = `${uid}-eyes`;
+  const rest = artEyesAt('idle');
+  return `<defs><filter id="${id}" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="${x}" y="${y}" width="${size}" height="${size}" color-interpolation-filters="sRGB">`
+    + `<feColorMatrix in="SourceGraphic" type="matrix" values="${ART_EYES.white}" result="white"/>`
+    + '<feComposite in="SourceGraphic" in2="white" operator="out" result="kept"/>'
+    + `<feFlood class="syna-art-band" flood-color="#000" flood-opacity="1" x="${x}" y="${y}" width="${size}" height="${n(rest.band)}" result="band"/>`
+    + '<feComposite in="kept" in2="band" operator="in" result="inBand"/>'
+    + '<feComposite in="SourceGraphic" in2="band" operator="out" result="outBand"/>'
+    + '<feMerge><feMergeNode in="outBand"/><feMergeNode in="inBand"/></feMerge>'
+    + '</filter></defs>'
+    + `<g class="syna-art-face"><image class="syna-art" x="${x}" y="${y}" width="${size}" height="${size}" preserveAspectRatio="xMidYMid meet" href="${mascotAsset('idle')}" filter="url(#${id})"/>`
+    + EYE_RECTS.map((rect, i) => `<g class="syna-eye"><g class="syna-lid" transform="${artEyeTransform(rest.eyes, i)}">${rect}</g></g>`).join('')
+    + '</g>';
+}
+
+/**
+ * Keep the original geometry for bounds, pointing arms and the encoder.
+ * `eyes: 'rig'` (with the artwork) draws the pill eyes over the drawing's
+ * eye band instead of hiding them under it (see ART_EYES); `uid` names its filter.
+ * The hidden vector face keeps its own eyes too, painted with the vector
+ * pose, so a host that hides a drawing it could not load (the loading overlay
+ * while the server is down) shows the whole vector face.
+ */
+export function mascotSvg({ width = 280, height = 140, className = '', artwork = true, eyes = 'art', uid = '' } = {}) {
+  const rigEyes = !!artwork && eyes === 'rig';
+  return `<svg${className ? ` class="${className}"` : ''} viewBox="${MASCOT_VIEWBOX}" width="${width}" height="${height}" style="overflow:visible" aria-hidden="true" focusable="false"${rigEyes ? ' data-eyes="rig"' : ''}>`
+    + (artwork ? artworkSvg(rigEyes, rigEyes ? uid || nextUid() : '') : '')
     + '<g class="syna-face">'
-    + `<g class="syna-eye"${artwork ? ' visibility="hidden"' : ''}><g class="syna-lid"><rect x="80" y="24" width="38" height="72" rx="19" fill="currentColor"/></g></g>`
-    + `<g class="syna-eye"${artwork ? ' visibility="hidden"' : ''}><g class="syna-lid"><rect x="162" y="24" width="38" height="72" rx="19" fill="currentColor"/></g></g>`
+    + EYE_RECTS.map((rect) => `<g class="syna-eye"${artwork ? ' visibility="hidden"' : ''}><g class="syna-lid">${rect}</g></g>`).join('')
     + `<path class="syna-mouth"${artwork ? ' visibility="hidden"' : ''} d="M118,116 Q140,130 162,116" fill="none" stroke="currentColor" stroke-opacity=".25" stroke-width="2.5" stroke-linecap="round"/>`
     + `<g class="syna-props"${artwork ? ' visibility="hidden"' : ''}></g>`
     + '</g></svg>';
@@ -173,7 +292,7 @@ export function mascotSvg({ width = 280, height = 140, className = '', artwork =
 
 export function mascotRefs(root) {
   return {
-    lids: root.querySelectorAll('.syna-lid'),
+    lids: Array.from(root.querySelectorAll('.syna-lid')).filter((lid) => !lid.closest?.('.syna-art-face')),
     mouth: root.querySelector('.syna-mouth'),
     face: root.querySelector('.syna-face'),
     props: root.querySelector('.syna-props'),
@@ -1998,8 +2117,11 @@ export function paintMascot(svg, frame) {
   painter.paint(frame);
   const art = svg.querySelector('.syna-art');
   if (art) {
-    const url = mascotAsset(frame.pose || frame.prop?.name || 'idle', frame.poseOptions);
+    const pose = frame.pose || frame.prop?.name || 'idle';
+    const url = mascotAsset(pose, frame.poseOptions);
     if (art.getAttribute('href') !== url) art.setAttribute('href', url);
+    // A still with rig eyes: the pills where the still PNG's cel has its eyes.
+    if (svg.getAttribute('data-eyes') === 'rig') paintArtEyes(artEyeRefs(svg), artEyesAt(artFileOf(pose, frame.poseOptions)));
   }
 }
 
@@ -2081,9 +2203,10 @@ export function createMascot(container, options) {
   const {
     width = 128, height = 64, rangeX, rangeY, className = 'synabun-mascot',
     pose: firstPose = 'idle', poseOptions: firstOptions, active: startActive, arms: armsOption,
-    idleVariant = 'default',
+    idleVariant = 'default', eyes = 'art',
   } = opts || {};
-  const markup = mascotSvg({ width, height, className });
+  const uid = nextUid();
+  const markup = mascotSvg({ width, height, className, eyes, uid });
   let svg;
   if (host) {
     host.insertAdjacentHTML('beforeend', markup);
@@ -2094,13 +2217,21 @@ export function createMascot(container, options) {
     svg = holder.firstElementChild;
     svg.remove();
   }
-  const painter = createPainter(svg, nextUid());
+  const painter = createPainter(svg, uid);
   const art = svg.querySelector('.syna-art');
   const artFace = svg.querySelector('.syna-art-face');
   let artSource = '';
   // The empty page's hero: hovering it (or attention()) plays hover-attention
   // once over idle-hero, then idle-hero again. Never under reduced motion.
   const hero = idleVariant === 'hero';
+  const rigEyes = eyes === 'rig' && !!art; // the pill eyes are drawn over the art (mascotSvg)
+  // The drawing on screen for the pills to follow: its asset key, whether it plays, and since when.
+  let artFile = 'idle';
+  let artPlaying = false;
+  let artSince = 0;
+  let artWait = Infinity; // ms until the drawing's eyes next change (artEyesAt)
+  let blinkOpen = 1; // how open the rig's own blink leaves the pills (compose)
+  const eyeRefs = rigEyes ? artEyeRefs(svg) : null;
   let attentionUntil = -Infinity;
   let attentionTimer = 0;
   let stopHover = null;
@@ -2214,7 +2345,7 @@ export function createMascot(container, options) {
 
   function nextRate() {
     if (!animating()) return 0;
-    if (blend || blinkStart >= 0 || reactions.length || aim || easing() || miniPopping()) return 60;
+    if (blend || blinkStart >= 0 || reactions.length || aim || easing() || miniPopping() || artWait === 0) return 60;
     const armRate = arms?.sim.awake() ? (arms.sim.settled() ? 30 : 60) : 0;
     if (armRate === 60) return 60;
     const d = def();
@@ -2243,6 +2374,7 @@ export function createMascot(container, options) {
     if (d.tracks) at = Math.min(at, nextGlanceAt, nextFidgetAt, glance ? glance.until : Infinity);
     if (d.motion === 'blink') at = Math.min(at, at0 + d.idleFor(poseTime()));
     if (d.motion === 'once' && pose.then && !settled) at = Math.min(at, at0 + Math.max(0, d.settle + (d.hold || 0) - poseTime()));
+    if (rigEyes && artPlaying) at = Math.min(at, at0 + artWait); // the drawing's eyes move next
     if (!Number.isFinite(at)) return;
     wakeTimer = setTimeout(() => {
       wakeTimer = 0;
@@ -2276,7 +2408,8 @@ export function createMascot(container, options) {
     const t = tickerNow();
     if (d.blinks && t >= nextBlinkAt) {
       nextBlinkAt = t + rand(3000, 7000);
-      startBlink();
+      // Pills over a drawing that closes its eyes in its own loop close with it (artEyesAt): no second blink.
+      if (!(rigEyes && artPlaying && artEyeTable(artFile).blinks)) startBlink();
     }
     if (d.tracks) {
       if (glance && t >= glance.until) glance = null;
@@ -2357,6 +2490,7 @@ export function createMascot(container, options) {
     miniBorn = [];
     clearTempClasses();
     look = def().look ? { ...hostLook } : { x: 0, y: 0 };
+    blinkOpen = 1;
     lastFrame = stillFrameNow();
     if (arms) { arms.sim.prop(lastFrame?.prop?.name || null); arms.sim.finish(); }
     paintFace(lastFrame);
@@ -2384,6 +2518,15 @@ export function createMascot(container, options) {
       // Separate playback identities let two panels acknowledge completion
       // independently, and a later turn can replay the same one-shot.
       art.setAttribute('href', animated ? `${url}&play=${nextUid()}` : url);
+      // The GIF starts over with a new href: the pills' clock does too.
+      artFile = attending ? 'hover-attention' : artFileOf(pose.name, { ...pose.raw, ticks }, hero);
+      artPlaying = animated;
+      artSince = tickerNow();
+    }
+    if (rigEyes) {
+      const at = artEyesAt(artFile, tickerNow() - artSince, artPlaying);
+      artWait = artPlaying ? at.wait : Infinity;
+      paintArtEyes(eyeRefs, at, blinkOpen);
     }
     if (artFace) {
       const value = artTransform(f, poseFrame(pose.name, poseTime(), { ...pose.raw, ticks, still: !playing() }));
@@ -2397,8 +2540,8 @@ export function createMascot(container, options) {
     if (tickerNow() < attentionUntil) return api; // already playing: never restart mid-way
     attentionUntil = tickerNow() + HOVER_ATTENTION_MS;
     clearTickerTimeout(attentionTimer);
-    attentionTimer = tickerTimeout(() => { attentionTimer = 0; if (!destroyed) paintArt(); }, HOVER_ATTENTION_MS + 20);
-    paintArt();
+    attentionTimer = tickerTimeout(() => { attentionTimer = 0; if (!destroyed) refresh(); }, HOVER_ATTENTION_MS + 20);
+    refresh(); // the new drawing, and frames for its pills to follow it
     return api;
   }
 
@@ -2416,6 +2559,7 @@ export function createMascot(container, options) {
       else f = mixFrames(blend.from, f, easeStandard(clamp01(p)));
     }
     lastFrame = f;
+    blinkOpen = 1;
     if (blinkStart >= 0) {
       const e = clock - blinkStart;
       if (e >= 280) blinkStart = -1;
@@ -2423,6 +2567,7 @@ export function createMascot(container, options) {
         f = cloneFrame(f);
         const k = 1 - 0.94 * blinkAmount(e);
         for (const eyeF of f.eyes) eyeF.sy *= k;
+        blinkOpen = k;
       }
     }
     for (let i = reactions.length - 1; i >= 0; i -= 1) {
@@ -2504,7 +2649,9 @@ export function createMascot(container, options) {
     setRate(rate);
     if (!rate) {
       paintFace(compose());
-      armWake();
+      // That paint may have found the drawing's eyes easing (artWait 0): frames, not a timer.
+      const after = nextRate();
+      if (after) { setRate(after); clearWake(); } else armWake();
     } else clearWake();
   }
 

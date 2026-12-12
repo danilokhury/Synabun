@@ -1,3 +1,24 @@
+# SynaBun v.2.5.1
+
+The Assistant can now ask for several details at once with a small form, and it remembers exactly which suggestion you clicked. Its mascots have their blinking pill eyes back, the Assistant on Codex keeps its instructions when you resume a conversation, and opening Settings no longer slows down memory searches.
+
+## ✨ New
+
+- **Forms in the Assistant.** When the Assistant needs several things from you before it hands work to a worker, such as the project, the model and the task, it can show a short form in the side panel or the terminal tab instead of asking one question at a time. Fill it in and submit it in one go. The model routes and approval settings you already have still decide where the work runs. If the Assistant is busy, the form keeps what you typed so you can send it again. A submitted form becomes a receipt that is still there when you reopen the conversation, and a form the Assistant no longer needs is marked as expired.
+- **Your clicks on suggestions are remembered.** When you click one of the Assistant's suggested next steps, decisions or answers, it receives exactly what you picked, and the card shows your choice in the side panel and the terminal tab, also after a reload. If the Assistant is still busy, your selection stays editable until you can send it.
+
+## 🛠 Fixed
+
+- **The Assistant on Codex keeps its instructions.** A Codex conversation now gets the Assistant's role and rules both when it starts and when you resume it, so a resumed conversation behaves the same as a new one.
+- **Opening Settings no longer slows down memory.** Loading the judgment statistics or the skills lists could keep memory searches waiting. These reads now run on their own, so searches answer as quickly as before. The judgment statistics for the last 24 hours and 7 days are read from the log, so they now include every SynaBun process and survive a restart.
+- **Worker output is saved in the background.** The live output of a running worker is now written to disk without pausing SynaBun, and a slow disk no longer makes it fall behind or keep old copies.
+
+## ⚙️ Changed
+
+- **The mascot's eyes are back.** Every mascot in the Assistant panel and on the loading screen now has its round pill eyes again, blinking and following where the drawing looks, while keeping the drawn smile and props.
+
+---
+
 # SynaBun v.2.5.0
 
 The Assistant can now go shopping for you: ask for something you want to buy, and it compares offers from different stores, checks that each store is reliable, and recommends one. Video Studio arrives as a first version, so an agent can turn a brief into a short video cut to the beat of your music, using the AI web apps you already use. Agent teams can now send finished work back for changes and join several parts at once, and schedules set to another time zone run on time again.

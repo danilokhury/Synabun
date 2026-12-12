@@ -14,12 +14,12 @@
 // is open until the user's next message answers it (the picks stay gold; for
 // a question, whatever they said) or a newer turn starts (stale); either way
 // it folds into one line with a still face, the "got it" face when answered.
-// That is read from the transcript (settleFollowups), so a reload draws the
+// The journal records a stamped card's exact picks. Legacy prompts settle by text, so a reload draws the
 // same states as the live panel. While it is the newest open card of its
 // panel its face is a live rig (asst-render.js decides); otherwise a still.
 // Buttons and one text field only: no native select.
 
-import { confirmSet, followupMessage, FOLLOWUP_LIMITS, FOLLOWUP_STYLES, settleFollowups } from './asst-followups.js';
+import { confirmSet, followupAction, followupMessage, FOLLOWUP_LIMITS, FOLLOWUP_STYLES, settleFollowups } from './asst-followups.js';
 import {
   askOption, createPresenter, injectAskStyles, keyRange, sendModifier, setOptionChecked,
   wireCardKeys, wireGaze, wireOptionGroup, wireWatch,
@@ -77,6 +77,7 @@ export function createFollowupsCard(input, hooks = {}) {
   let typedAnswer = '';
   const picked = new Set();
   let sendTimer = 0;
+  let sendError = null;
 
   const card = el('div', 'asst-followups asst-ask');
   card.dataset.state = state;
@@ -255,8 +256,22 @@ export function createFollowupsCard(input, hooks = {}) {
     const text = typed || followupMessage(set, indices);
     if (!text) return;
     const hadFocus = focusInside();
-    answered(indices, typed, { hop: true });
-    hooks.onSend?.(text, typed ? { set: input, indices: [], text: typed } : { set: input, indices: chosen });
+    const meta = { set: input, indices: [...indices].sort((a, b) => a - b), ...(typed ? { text: typed } : {}) };
+    const surfaceId = hooks.surfaceId?.();
+    if (surfaceId) {
+      state = 'sending';
+      card.dataset.state = state;
+      card.dataset.phase = 'sending';
+      card.setAttribute('aria-busy', 'true');
+      if (sendError) sendError.hidden = true;
+      disableAll();
+      const result = hooks.onSend?.(text, { ...meta, surfaceId, action: followupAction(set, indices, typed) });
+      if (result === false) { retry(); return; }
+      if (result !== 'pending') answered(indices, typed, { hop: true });
+    } else {
+      answered(indices, typed, { hop: true });
+      hooks.onSend?.(text, meta);
+    }
     if (hadFocus) (hooks.onFocusComposer || hooks.onOther)?.();
   }
 
@@ -265,13 +280,34 @@ export function createFollowupsCard(input, hooks = {}) {
     if (field) { field.disabled = true; field.readOnly = true; }
   }
 
+  function retry(message) {
+    if (state !== 'sending') return;
+    state = card.dataset.state = 'open';
+    delete card.dataset.phase;
+    card.setAttribute('aria-busy', 'false');
+    for (const node of [...buttons, primary, secondary, other].filter(Boolean)) node.disabled = false;
+    if (field) { field.disabled = false; field.readOnly = false; }
+    paint();
+    if (message) {
+      if (!sendError) {
+        sendError = bubble.appendChild(el('div', 'asst-ask-hint'));
+        sendError.setAttribute('role', 'status');
+      }
+      sendError.textContent = message;
+      sendError.hidden = false;
+    }
+    notify();
+  }
+
   function notify() {
     try { api.onChange?.(); } catch { /* the renderer is gone */ }
   }
 
   /** Answered: the picks keep the gold, the mascot hops (a live click) and settles on its "got it" face. */
   function answered(indices = [], typed = '', { hop = false } = {}) {
-    if (state !== 'open') return;
+    if (state === 'answered') return;
+    delete card.dataset.phase;
+    card.setAttribute('aria-busy', 'false');
     state = 'answered';
     chosen = [...new Set(indices)].filter((i) => i >= 0 && i < items.length).sort((a, b) => a - b);
     typedAnswer = typed;
@@ -298,7 +334,9 @@ export function createFollowupsCard(input, hooks = {}) {
 
   /** Left behind (a newer turn, or the user wrote something else): nothing clicks, a dim still. */
   function stale() {
-    if (state !== 'open') return;
+    if (state !== 'open' && state !== 'sending') return;
+    delete card.dataset.phase;
+    card.setAttribute('aria-busy', 'false');
     state = 'stale';
     card.dataset.state = 'stale';
     picked.clear();
@@ -363,9 +401,12 @@ export function createFollowupsCard(input, hooks = {}) {
     presenter,
     get state() { return state; },
     isOpen: () => state === 'open',
-    answer(indices) { answered(indices || []); },
+    get surfaceId() { return hooks.surfaceId?.(); },
+    answer(indices, text) { answered(indices || [], text, { hop: state === 'sending' }); },
+    retry,
     stale,
     settle(text) {
+      if (state === 'sending') stale();
       if (state !== 'open') return state === 'answered';
       const result = settleFollowups(set, text);
       if (result.state === 'answered') { answered(result.indices, result.text); return true; }

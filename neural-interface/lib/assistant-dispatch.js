@@ -4283,7 +4283,7 @@ export function createAssistantDispatcher({
     // Follow-ups still queued for it (behind a turn, or for its resume after a restart) go with it: its notes say so.
     const cancelled = cancelFollowUps(entry.runId);
     // What its transcript showed last stays readable (agent_read format "tail") after the worker is gone.
-    if (liveState) tails.flush(entry.runId, liveState.ring);
+    const saved = tails.flush(entry.runId, liveState?.ring);
     pauseWork(entry, liveState);
     let status = runtimeRun?.status || 'completed';
     // A completed worker whose loop file was swept meanwhile (a stale-file cleanup) reaches the
@@ -4323,7 +4323,7 @@ export function createAssistantDispatcher({
     releaseDesktop(entry);
     // A run that ended gives back what it did not spend: the session's split is made again (debounced).
     if (entry.assistantSessionId) { try { budget.onRunEnded(entry.assistantSessionId); } catch { /* the split stays as it is */ } }
-    const unsent = await cancelled;
+    const [unsent] = await Promise.all([cancelled, saved]);
     const undelivered = unsent.length ? `${unsent.length} queued follow-up${unsent.length === 1 ? '' : 's'} not delivered: the run ended first (the first: "${clip(unsent[0].text, 160)}")` : null;
     if (undelivered) entry.notes.push(undelivered);
     // A command its stop could not end (OpenCode, lib/native-loop-runtime.js _abortAdapter) may still be running: the
@@ -4714,8 +4714,10 @@ export function createAssistantDispatcher({
     persist({ force: true });
     // Agents P2: the transcript tails are written; a service this dispatcher made for itself goes with it (the one
     // server.js shares is closed there, after the runtime).
-    tails.flushAll();
-    try { await drainFinalizations(); } finally { if (!sharedCoordination) await coordination.close(); }
+    try { await drainFinalizations(); } finally {
+      await flushTranscripts();
+      if (!sharedCoordination) await coordination.close();
+    }
   }
 
   loadRegistry();
@@ -4724,8 +4726,16 @@ export function createAssistantDispatcher({
   stalledTimer = setInterval(() => { attachRuntime(); checkStalled(); beat(); }, 60_000);
   stalledTimer.unref?.();
   // Transcript files of runs the registry dropped go, a while after the start (never on its path).
-  const tailSweep = setTimeout(() => { try { tails.sweep(entries.keys()); } catch { /* the next start tries again */ } }, 30_000);
+  let sweeping;
+  const tailSweep = setTimeout(() => {
+    sweeping = tails.sweep(entries.keys()).catch(error => log(null, 'assistant:run-tail-error', error.message));
+  }, 30_000);
   tailSweep.unref?.();
+  async function flushTranscripts() {
+    clearTimeout(tailSweep);
+    if (sweeping) await sweeping;
+    await tails.close();
+  }
   // After a restart: the cut-off runs are resumed, or said to have ended, once the Assistant listens (server.js makes
   // its runtime, which subscribes, right after this dispatcher, in the same tick).
   if (bootResumes.length || bootInterrupts.length) {
@@ -4735,6 +4745,7 @@ export function createAssistantDispatcher({
   return {
     dispatch, sendTurn, steerRun, complete, completeClosedTab, stop, killAll, get, peek, teamRuns, activeRouteRuns, hasRunAwaitingOwner, list, totals, wait, transcript, pendingPermissions,
     respondPermission, subscribe, shutdown, limits, suspendForShutdown, drainFinalizations,
+    flushTranscripts, flushTranscriptsOnExit: tails.flushOnExit,
     sessionBudget, checkSession, refreshLimits, providerSpend, coverFollowUp, budget,
     resolveRoute, declineRoute, heldRouteRefusal, escalate,
     markDelivered, deliveryState, markEventsDelivered, noteBrowserRoute, noteBrowserProfile,

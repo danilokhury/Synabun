@@ -108,7 +108,8 @@ export function createAssistantSocket(sessionId, { onPacket, onStatus } = {}) {
     if (ws?.readyState === WebSocket.OPEN) {
       try { ws.send(JSON.stringify(packet)); return true; } catch { /* fall through to queue */ }
     }
-    if (packet.type === 'heartbeat') return false;
+    // A card stays editable after a disconnect. Only a fresh click may submit it.
+    if (packet.type === 'heartbeat' || packet.type === 'ui_action' || packet.type === 'ui_error') return false;
     if (queue.length >= QUEUE_CAP) queue.shift();
     queue.push(packet);
     if (!closed && !ws) connect();

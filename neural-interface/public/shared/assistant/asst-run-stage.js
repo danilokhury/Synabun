@@ -77,7 +77,7 @@ export function createWorkerStage(card, { t = (_key, fallback) => fallback, calm
 
   function ensureRig() {
     if (rig || destroyed) return;
-    rig = safe(() => mascot.createMascot(face, { width: 112, height: 56, rangeX: 10, rangeY: 7, pose: 'idle' })) || null;
+    rig = safe(() => mascot.createMascot(face, { width: 112, height: 56, rangeX: 10, rangeY: 7, pose: 'idle', eyes: 'rig' })) || null;
     pose = '';
   }
 

@@ -11116,6 +11116,19 @@
       "unavailable": "Steering needs a server restart; your message was queued.",
       "emptyText": "Type what should change first."
     },
+    "ui": {
+      "submitted": "Submitted values",
+      "fallback": "Reply in the message box to continue.",
+      "choose": "Choose…",
+      "other": "Another value",
+      "fieldError": "Check this field.",
+      "valueError": "Enter a valid value.",
+      "invalid": "Check the form and try again.",
+      "sending": "Sending…",
+      "retry": "Send again when the Assistant is ready.",
+      "expired": "This form has expired.",
+      "busy": "The Assistant is busy. Send again when it finishes."
+    },
     "followups": {
       "title": "Next steps",
       "titleMulti": "Your decisions",

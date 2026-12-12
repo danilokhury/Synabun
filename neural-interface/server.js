@@ -377,6 +377,7 @@ import { scanAllows } from './lib/skills/scan.js';
 import { scanArtifactOffThread } from './lib/skills/scan-task.js';
 import { readBundle, buildBundle, collectFolder, createImportStaging, writeSkillFolder, decodeBase64 } from './lib/skills/bundle.js';
 import { createSkillLibrary } from './lib/skills/library.js';
+import { createSkillListing, openCodeCommandDir } from './lib/skills/available.js';
 import { createRootResolver } from './lib/skills/roots.js';
 import { createSkillsCatalog } from './lib/skills/catalog.js';
 import { createDeployer } from './lib/skills/deploy.js';
@@ -2759,6 +2760,7 @@ async function runGracefulShutdown(reason) {
   // are stopped or suspended and what that changed is recorded. Every open wait is answered, the write-ahead log is
   // folded into the file. Signals and the restart/update/shutdown routes all use this teardown.
   try { await _assistantDispatcher?.drainFinalizations?.(); } catch (err) { console.warn('  terminal run events:', err?.message); }
+  try { await _assistantDispatcher?.flushTranscripts?.(); } catch (err) { console.warn('  transcript flush:', err?.message); }
   try { await _assistantCoordination?.close(); } catch (err) { console.warn('  coordination close err:', err?.message); }
   try { closeDb(); } catch {}
   try { closeBlobStore(); } catch {}
@@ -4817,7 +4819,7 @@ function codexAccountInUse(accountId, { except = null } = {}) {
 // images' inline data is left out of each item as its page arrives, and fetched when the item is opened.
 const CODEX_HISTORY_FOR_PAGE = Object.freeze({ transformItem: deferCodexInlineImage });
 
-function handleCodexSkinWebSocket(ws) {
+function handleCodexSkinWebSocket(ws, { assistantPersona = null } = {}) {
   // In API-key mode with a key SynaBun holds, the app-server starts with an ephemeral
   // credential store and this key is its first request over stdin (lib/codex-accounts.js).
   // Spawn-only: never logged, sent or kept after that request.
@@ -5607,6 +5609,8 @@ CRITICAL — When you need clarification during planning:
       sandbox: getCachedConfigValue('sandbox_mode', 'workspace-write'),
       personality: getCachedConfigValue('personality', 'pragmatic'),
     };
+    // The Assistant supplies its persona when it creates this in-process socket.
+    if (assistantPersona) params.developerInstructions = assistantPersona;
     if (runtime.model) params.model = runtime.model;
     else if (getCachedConfigValue('model')) params.model = getCachedConfigValue('model');
     if (runtime.config) params.config = runtime.config;
@@ -5622,6 +5626,7 @@ CRITICAL — When you need clarification during planning:
       sandbox: getCachedConfigValue('sandbox_mode', 'workspace-write'),
       personality: getCachedConfigValue('personality', 'pragmatic'),
     };
+    if (assistantPersona) params.developerInstructions = assistantPersona;
     const sessionSettings = codexSessionSettings.get(activeAccountId, threadId);
     const sessionSandboxMode = ({ readOnly: 'read-only', workspaceWrite: 'workspace-write', dangerFullAccess: 'danger-full-access' })[sessionSettings.sandboxPolicy?.type];
     if (sessionSandboxMode) params.sandbox = sessionSandboxMode;
@@ -25269,6 +25274,7 @@ const SKILL_FILE_MAX_BYTES = 2 * 1024 * 1024;
 // install or a removal replaced (lib/skills/ownership.js); imports wait in staging, outside every folder a
 // runtime reads skills from, until they are installed (lib/skills/bundle.js).
 const SKILLS_DATA_DIR = resolve(DATA_HOME, 'data', 'skills');
+const skillListing = createSkillListing();
 const skillInstaller = createSkillInstaller({ dataDir: SKILLS_DATA_DIR });
 const skillImportStaging = createImportStaging({ dir: join(SKILLS_DATA_DIR, 'staging'), liveRoots: () => skillLiveRoots() });
 
@@ -25350,7 +25356,7 @@ skillsService = createSkillsService({
   reviews: skillReviews, migration: skillBridgeMigration, ownership: skillInstaller, bundledDir: SKILLS_SOURCE_DIR, appVersion: SERVER_VERSION,
   // Every page of the owner hears of a change (the Studio reloads its library, Settings its chips, the Codex panel
   // its skill hints); invite guests do not (broadcastSync keeps `skills:` to the owner).
-  broadcast: (event) => broadcastSync({ type: 'skills:changed', event }),
+  broadcast: (event) => { skillListing.invalidate(); broadcastSync({ type: 'skills:changed', event }); },
   // Which assistants are installed here (the CLI resolver), for the default of "My assistants" (Settings → Skills).
   installedRuntimes: () => ({ claude: cliFoundForWarmup('claude-code'), codex: cliFoundForWarmup('codex'), opencode: cliFoundForWarmup('opencode'), antigravity: cliFoundForWarmup('antigravity') }),
   runtimeChecks: skillsRuntimeChecks,
@@ -25958,10 +25964,7 @@ function getOpenCodeCommandDir() {
   const home = process.env.USERPROFILE || process.env.HOME || '';
   // OpenCode's documented default is XDG_CONFIG_HOME/opencode/command (~/.config when XDG_CONFIG_HOME is unset).
   // Honour the legacy ~/.opencode/command path when it exists already.
-  const xdgDefault = join(process.env.XDG_CONFIG_HOME ? resolve(process.env.XDG_CONFIG_HOME) : join(home, '.config'), 'opencode', 'command');
-  const legacy = join(home, '.opencode', 'command');
-  if (existsSync(legacy) && !existsSync(xdgDefault)) return legacy;
-  return xdgDefault;
+  return openCodeCommandDir(home, resolve(process.env.XDG_CONFIG_HOME || join(home, '.config')));
 }
 
 // Antigravity reads its user skills from ~/.gemini/config/skills (lib/skills/roots.js), installed like the others.
@@ -25995,15 +25998,6 @@ const SHARED_READERS = new Set(['codex', 'opencode']);
 
 function getSkillTargetPath(target, skillName) {
   return SKILL_TARGETS.includes(target) ? nativeSkillPath(target, skillName) : null;
-}
-
-/** A runtime has the skill: its native folder, (Codex, OpenCode) the shared ~/.agents/skills, or an old bridge. */
-function isSkillInstalled(target, skillName) {
-  const native = nativeSkillPath(target, skillName);
-  if (native && existsSync(join(native, 'SKILL.md'))) return true;
-  if (SHARED_READERS.has(target) && sharedSkillState(skillName).state !== 'absent') return true;
-  const bridge = legacyBridgePath(target, skillName);
-  return !!bridge && existsSync(bridge);
 }
 
 /** The old CLI bridge of a bundled skill, as SynaBun wrote it (and would write it today). It is no longer
@@ -26213,107 +26207,15 @@ function parseSkillFrontmatter(content) {
   return { name: asText(data.name).trim() || null, description: asText(data.description).replace(/\s+/g, ' ').trim() || null };
 }
 
-/** The text of one skill's SKILL.md: a regular file really in its folder, bounded. Null when it cannot be read so. */
-function readSkillHead(dir) {
-  try { return readConfinedFile(dir, join(dir, 'SKILL.md'), { maxBytes: SKILL_FILE_MAX_BYTES, encoding: 'utf-8' }); }
-  catch { return null; }
-}
-
 function listAvailableSkills() {
-  const skills = [];
-  const seen = new Set();
-
-  const buildInstalledState = (dirName) => ({
-    claude: isSkillInstalled('claude', dirName),
-    codex: isSkillInstalled('codex', dirName),
-    opencode: isSkillInstalled('opencode', dirName),
-    antigravity: isSkillInstalled('antigravity', dirName),
+  const home = resolve(getHomePath());
+  return skillListing.read({
+    home, configHome: resolve(process.env.XDG_CONFIG_HOME || join(home, '.config')),
+    bundledDir: SKILLS_SOURCE_DIR, dataDir: SKILLS_DATA_DIR, maxBytes: SKILL_FILE_MAX_BYTES,
+    claudeHome: _panelClaudeAccounts().defaultHome || claudeConfigHome(),
+    codexHome: _codexAccounts().defaultHome || skillsDefaultCodexHome(),
+    opencodeDir: skillRoots.opencodeConfigDir(),
   });
-  // What each runtime has of it: a native skill folder ('native'; 'modified' when changed since SynaBun installed
-  // it; 'other' when it is not SynaBun's), and an old bridge not moved yet. `installedTargets` stays the one flag
-  // older pages read (either counts).
-  const buildTargetStates = (dirName) => {
-    const out = {};
-    for (const target of SKILL_TARGETS) {
-      const native = nativeSkillPath(target, dirName);
-      let state = 'absent';
-      if (native && existsSync(join(native, 'SKILL.md'))) {
-        const record = skillInstaller.recordFor(native);
-        const active = skillsDeployer.activeAt(native);
-        state = record || active ? 'native' : 'other';
-      }
-      const bridge = legacyBridgePath(target, dirName);
-      out[target] = { native: state, nativePath: native, bridge: !!bridge && existsSync(bridge), bridgePath: bridge && existsSync(bridge) ? bridge : null };
-      // Codex and OpenCode read the shared ~/.agents/skills too: what is there of it.
-      if (SHARED_READERS.has(target)) {
-        const shared = sharedSkillState(dirName);
-        out[target].shared = shared.state;
-        out[target].sharedPath = shared.state === 'absent' ? null : shared.path;
-      }
-    }
-    return out;
-  };
-
-  // A folder that cannot be listed lists nothing; a SKILL.md that is not a regular file inside its folder
-  // (a link out, a FIFO, a device) or is too large is skipped, the others are still listed.
-  const entriesOf = (dir) => { try { return readdirSync(dir, { withFileTypes: true }); } catch { return []; } };
-
-  // 1. Bundled skills (PACKAGE_ROOT/skills/)
-  if (existsSync(SKILLS_SOURCE_DIR)) {
-    for (const entry of entriesOf(SKILLS_SOURCE_DIR)) {
-      if (!isDirEntry(entry)) continue;
-      const skillFile = join(SKILLS_SOURCE_DIR, entry.name, 'SKILL.md');
-      if (!existsSync(skillFile)) continue;
-      const content = readSkillHead(join(SKILLS_SOURCE_DIR, entry.name));
-      if (content === null) continue;
-      const { name, description } = parseSkillFrontmatter(content);
-      const installedTargets = buildInstalledState(entry.name);
-      const installedPath = join(getGlobalSkillsDir(), entry.name, 'SKILL.md');
-      skills.push({
-        dirName: entry.name,
-        name: name || entry.name,
-        description: description || '',
-        installed: installedTargets.claude, // back-compat: legacy callers expect a single flag (claude)
-        installedTargets,
-        targetStates: buildTargetStates(entry.name),
-        bundled: true,
-        sourcePath: skillFile,
-        installedPath,
-      });
-      seen.add(entry.name);
-    }
-  }
-
-  // 2. Global skills (~/.claude/skills/) — only those not already in bundled
-  const globalDir = getGlobalSkillsDir();
-  if (existsSync(globalDir)) {
-    try {
-      for (const entry of entriesOf(globalDir)) {
-        if (!isDirEntry(entry) || seen.has(entry.name)) continue;
-        const skillFile = join(globalDir, entry.name, 'SKILL.md');
-        if (!existsSync(skillFile)) continue;
-        // A skill folder the user linked here is read where it really is: its SKILL.md must be inside it.
-        const content = readSkillHead(join(globalDir, entry.name));
-        if (content === null) continue;
-        const { name, description } = parseSkillFrontmatter(content);
-        const installedTargets = buildInstalledState(entry.name);
-        skills.push({
-          dirName: entry.name,
-          name: name || entry.name,
-          description: description || '',
-          installed: true,
-          installedTargets: { ...installedTargets, claude: true },
-          targetStates: buildTargetStates(entry.name),
-          bundled: false,
-          sourcePath: skillFile,
-          installedPath: skillFile,
-        });
-        seen.add(entry.name);
-      }
-    } catch {}
-  }
-
-  return skills;
 }
 
 /** A slash command's first word as a skill folder name: one plain name, nothing that climbs out of the folder. */
@@ -26447,9 +26349,9 @@ function codexSkillInputs(list) {
 }
 
 // GET /api/skills — list available skills with per-target install state
-app.get('/api/skills', (req, res) => {
+app.get('/api/skills', async (req, res) => {
   try {
-    res.json({ ok: true, skills: listAvailableSkills() });
+    res.json({ ok: true, skills: await listAvailableSkills() });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -26498,9 +26400,9 @@ app.delete('/api/skills/install', (req, res) => {
 
 // ── Legacy aliases (Claude Code-only install path) ──
 // GET /api/claude-code/skills — list available skills and their install status
-app.get('/api/claude-code/skills', (req, res) => {
+app.get('/api/claude-code/skills', async (req, res) => {
   try {
-    res.json({ ok: true, skills: listAvailableSkills() });
+    res.json({ ok: true, skills: await listAvailableSkills() });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -31139,7 +31041,7 @@ function noteMoreLoginContextClose(session, sessionId) {
       try { assistantClarifier.shutdown(); } catch {}
       try { assistantDesktop?.shutdown?.(); } catch {}
       try { _assistantRuntime?.shutdown?.(); } catch {}
-      try { _assistantDispatcher?.shutdown?.(); } catch {}
+      try { _assistantDispatcher?.shutdown?.().catch(err => console.warn('  assistant shutdown:', err?.message)); } catch {}
       try { _greeting?.shutdown?.(); } catch {}
       // The sessions' budget splits, written now (the planner debounces its writes).
       try { assistantBudget.flush(); } catch {}
@@ -42241,6 +42143,7 @@ process.on('exit', () => {
   // The Assistant's session records (a rename among them): this handler runs before the Assistant's own
   // exit handler, which the SIGKILL below never lets run.
   try { _assistantRuntime?.flushIndex?.(); } catch {}
+  try { _assistantDispatcher?.flushTranscriptsOnExit?.(); } catch {}
   // The crash black box: a stop that was asked for leaves none; any other end leaves it, with its last line, for
   // the supervisor (or the next start) to put the report together. Before either way out below.
   try { _crashGuard?.end({ clean: _crashStopping, reason: 'exit', code: Number.isInteger(process.exitCode) ? process.exitCode : null }); } catch {}

@@ -387,6 +387,23 @@ export function confirmSet(set, hold) {
   return { ...set, items: [...set.items, { label: String(hold.label || hold.send), send: String(hold.send), description: '', hold: true }] };
 }
 
+/** The clicked control and its bounded selection, shared by the card, runtime and journal replay. */
+export function followupAction(set, indices, text = '') {
+  if (!FOLLOWUP_STYLES.includes(set?.style) || !Array.isArray(set.items) || !set.items.length) return null;
+  if (!Array.isArray(indices) || indices.length > FOLLOWUP_LIMITS.items || typeof text !== 'string' || text.length > FOLLOWUP_LIMITS.send) return null;
+  const typed = text.trim();
+  if (typed) {
+    if (set.style !== 'question' || indices.length) return null;
+  } else {
+    if (!indices.length || (set.style !== 'decisions' && indices.length !== 1)) return null;
+    const count = set.style === 'confirm' ? Math.max(2, set.items.length) : set.items.length;
+    if (indices.some(i => !Number.isInteger(i) || i < 0 || i >= count) || new Set(indices).size !== indices.length) return null;
+  }
+  const picks = [...indices].sort((a, b) => a - b);
+  const sourceComponentId = ['question', 'decisions'].includes(set.style) ? 'submit' : `item-${picks[0]}`;
+  return { name: set.style, sourceComponentId, context: { indices: picks, ...(typed ? { text: typed } : {}) } };
+}
+
 /**
  * What the user's next message `text` did to an offered set: { state: 'answered', indices, text } or
  * { state: 'stale', indices: [] }. One of its items (several, one per line, for decisions) answers any

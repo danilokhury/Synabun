@@ -213,6 +213,8 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
   const clarifyCards = new Set(); // requestIds of clarify cards shown here (the card records their outcome)
   // Prompts this panel sent (request_id → { payload, row }): one the server refuses comes back to the composer.
   const sentQueries = new Map();
+  const pendingUiActions = new Map();
+  let followupActions = null; // negotiated by this socket on attach
   let querySeq = 0;
   // A reattach's buffered replay: the packets that went out while this panel was away. They are
   // collected (reattach_result says how many), filtered against what is on screen (renderer.planReplay:
@@ -707,9 +709,18 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
       if (s?.action === 'tour') { emit('tour:open', { host: controller.tourHost(), from: 'starter' }); return; }
       composer.fillTemplate(template);
     },
-    // A follow-up under a finished message, or Retry now on a usage-limit card: sent as the user's next
-    // message (queued while a turn runs, like a typed one). "Something else…" is the composer.
-    onFollowup: (text) => { submit(clickPayload(text)); },
+    // Stamped cards wait for the socket's acceptance. Older cards use their plain send text.
+    onFollowup: (text, meta, card) => {
+      if (!meta.surfaceId || followupActions === false) { submit(clickPayload(text)); return; }
+      if (followupActions === null) { card.retry(tt('assistant.banner.reconnecting', 'Reconnecting to the assistant…')); return false; }
+      const surfaceId = meta.surfaceId;
+      const action = { ...meta.action, surfaceId, timestamp: new Date().toISOString() };
+      return sendUiAction(card, { surfaceId, action, displayText: text });
+    },
+    onUiError: (surfaceId, error) => {
+      if (!guestBlocked()) sock.send({ type: 'ui_error', surfaceId, error: { version: '1.0', error } });
+    },
+    onUiSubmit: (card, { action, values }) => sendUiAction(card, { surfaceId: card.surfaceId, action, values }),
     onFollowupOther: () => composer.focus(),
     onLimitRetry: (text) => { submit(clickPayload(text)); },
     onSwitchProvider: (anchor, meta) => continueOnAnotherProvider(anchor, meta),
@@ -978,11 +989,33 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
     }, Math.min(wait + 250, 2 ** 31 - 1));
   }
 
+  function sendUiAction(card, payload) {
+    if (guestBlocked()) return false;
+    const requestId = `ui-${++querySeq}`;
+    pendingUiActions.set(requestId, card);
+    const retry = (message) => { pendingUiActions.delete(requestId); card.retry(message); };
+    const send = async () => {
+      while (brainChange) if (await brainChange === false) { retry(); return; }
+      if (!pendingUiActions.has(requestId) || destroyed) return;
+      if (!sock.send({ type: 'ui_action', request_id: requestId, ...payload, locale: getLocale() })) {
+        retry(tt('assistant.banner.reconnecting', 'Reconnecting to the assistant…'));
+      }
+    };
+    send().catch(() => retry(tt('assistant.ui.retry', 'Send again when the Assistant is ready.')));
+    return 'pending';
+  }
+
   // ── Socket ──
   const sock = createAssistantSocket(sessionId, {
     onPacket: (packet) => handlePacket(packet),
     onStatus: (status, extra) => {
       st.connected = status === 'open';
+      if (!st.connected) {
+        followupActions = null;
+        renderer.setUiForms(null);
+        for (const card of pendingUiActions.values()) card.retry();
+        pendingUiActions.clear();
+      }
       usage.setConnection(status);
       if (status === 'open') { if (usageSocketOpened) fetchUsage(); usageSocketOpened = true; }
       if (status === 'open') { banner('conn', ''); st.attachedElsewhere = false; banner('elsewhere', ''); director.setOffline(false); }
@@ -999,10 +1032,10 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
 
   // ── Packet handling ──
   /** A reattach replays `count` buffered packets next: collect them, then draw what is not on screen yet. */
-  function startReplay(count) {
+  function startReplay(count, openUiSurfaceIds) {
     if (replay) flushReplay();
-    if (!(count > 0)) { renderer.planReplay([]); return; } // nothing buffered: the snapshot has no replay to meet
-    replay = { left: count, packets: [], timer: setTimeout(() => flushReplay(), REPLAY_WAIT_MS) };
+    if (!(count > 0)) { renderer.planReplay([]); renderer.reconcileUiForms(openUiSurfaceIds); return; } // nothing buffered: the snapshot has no replay to meet
+    replay = { left: count, openUiSurfaceIds, packets: [], timer: setTimeout(() => flushReplay(), REPLAY_WAIT_MS) };
   }
 
   function flushReplay() {
@@ -1014,6 +1047,7 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
     replaying = true;
     try { for (const packet of packets) handlePacket(packet); }
     finally { replaying = false; }
+    renderer.reconcileUiForms(batch.openUiSurfaceIds);
   }
 
   function handlePacket(packet) {
@@ -1060,16 +1094,30 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
           : packet.outcome === 'declined' ? tt('assistant.routeChange.state.notNow', 'Not now')
             : resolvedLabel(packet.origin, tt('assistant.control.state.answered', 'Answered')));
         return;
+      case 'assistant:ui_settled': {
+        if (packet.state === 'stale') {
+          for (const [id, card] of pendingUiActions) if (card.surfaceId === packet.surfaceId) pendingUiActions.delete(id);
+          renderer.handleEvent(packet);
+          return;
+        }
+        const action = packet.action;
+        if (packet.state !== 'answered' || packet.surfaceId !== action?.surfaceId) return;
+        for (const [id, card] of pendingUiActions) if (card.surfaceId === action.surfaceId) pendingUiActions.delete(id);
+        const accepted = renderer.settleUiAction(action);
+        if (accepted && !replaying) { st.chatStarted = true; setRunning(true); }
+        return;
+      }
       case 'reattach_result':
+        if (packet.lastUiAction) renderer.settleUiAction(packet.lastUiAction);
         rebuildBg();
         // Whether a turn runs now: a route the journal left open is that turn's, or nobody's.
         renderer.reattached(!!(packet.ok && packet.running));
         if (packet.ok) {
           if (packet.sessionId) st.providerSessionId = packet.sessionId;
-          if (packet.resynced) rehydrate({ force: true });
+          if (packet.resynced) rehydrate({ force: true, openUiSurfaceIds: packet.openUiSurfaceIds });
           if (packet.running) setRunning(true);
           else if (st.running) finishTurn({ aborted: false, silent: true });
-          startReplay(Number(packet.replayed) || 0);
+          startReplay(Number(packet.replayed) || 0, packet.openUiSurfaceIds);
         } else if (st.running) {
           finishTurn({ aborted: false, silent: true });
         }
@@ -1119,6 +1167,13 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
       case 'error': {
         // The server no longer has this session: no error row and no retry loop; the host closes the tab.
         if (packet.code === 'SESSION_NOT_FOUND') { sessionGone(); return; }
+        const card = pendingUiActions.get(packet.request_id);
+        if (card) {
+          pendingUiActions.delete(packet.request_id);
+          if (['UNKNOWN_SURFACE', 'STALE_SURFACE'].includes(packet.code)) card.stale();
+          else card.retry(packet.code === 'ASSISTANT_BUSY' ? tt('assistant.ui.busy', 'The Assistant is busy. Send again when it finishes.') : packet.message);
+          return;
+        }
         // A rejected route answer keeps its card open with the message.
         const routeCard = packet.request_id ? routeCardByRequest(packet.request_id) : null;
         if (routeCard) { routeCard.fail(packet.message, packet.code); return; }
@@ -1143,6 +1198,10 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
         handleEvent({ type: 'mode_changed', mode: packet.mode, planMode: packet.planMode });
         return;
       case 'assistant:session':
+        if (packet.reason === 'attached') {
+          followupActions = packet.followupActions === true;
+          renderer.setUiForms(packet.uiForms === true);
+        }
         applySessionMeta(packet.session || packet);
         return;
       case 'assistant:dispatch': {
@@ -2726,7 +2785,7 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
     emit('assistant:gone', { sessionId, fresh: visible() && unused(), brain: st.brain });
   }
 
-  async function rehydrate({ force = false } = {}) {
+  async function rehydrate({ force = false, openUiSurfaceIds } = {}) {
     try {
       const data = await getAssistantSession(sessionId);
       const meta = data?.session || data;
@@ -2734,6 +2793,7 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
       const transcript = data?.transcript || data?.messages || meta?.transcript || [];
       if (force) renderer.clear();
       if (Array.isArray(transcript) && transcript.length) renderer.renderTranscript(transcript);
+      renderer.reconcileUiForms(openUiSurfaceIds);
       renderer.showEmpty(); // no-op once the transcript has rows
       // A conversation with nothing in it yet may be greeted; a restored one never is.
       if (Array.isArray(transcript) && !transcript.length && !(Number(meta?.turns) > 0)) renderer.offerGreeting();

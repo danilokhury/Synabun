@@ -19,6 +19,7 @@
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import type { DatabaseSync } from 'node:sqlite';
+import { jobCounts, readJudgedCoverage, type BackfillJobCounts } from './typesafe-metrics.js';
 import { getDb, memoryVectors } from './sqlite.js';
 import { projectAliases } from '../config.js';
 import { applyJudgments, contentHash, memoryRevision, maintenanceStatus, relationCandidates, relationJudgeOptions, type RelationCandidate, type AppliedJudgments } from './memory-maintenance.js';
@@ -35,7 +36,7 @@ const BACKOFF_AFTER = 3;
 const PAUSE_AFTER = 10;
 const OWNER = `${process.pid}@${hostname()}#${randomUUID().slice(0, 8)}`;
 
-export interface BackfillJobCounts { pending: number; running: number; complete: number; failed: number }
+export type { BackfillJobCounts } from './typesafe-metrics.js';
 export interface BackfillStatus extends BackfillState { jobs: BackfillJobCounts; coverage: { judged: number; total: number }; retryAfterMs: number; owner: string; lease: { owner: string; until: string } | null }
 
 // --- Selection ---
@@ -53,10 +54,7 @@ function unjudgedWhere(project?: string | null): { where: string; params: string
 
 /** Live memories with a judgment / all live memories. */
 export function judgedCoverage(): { judged: number; total: number } {
-  const d = getDb();
-  const total = Number((d.prepare('SELECT count(*) AS n FROM memories WHERE trashed_at IS NULL').get() as { n: number }).n);
-  const judged = Number((d.prepare('SELECT count(*) AS n FROM memories m JOIN memory_metadata md ON md.memory_id=m.id WHERE m.trashed_at IS NULL AND md.judged_at IS NOT NULL').get() as { n: number }).n);
-  return { judged, total };
+  return readJudgedCoverage(getDb());
 }
 
 export function countUnjudged(project?: string | null): number {
@@ -148,15 +146,6 @@ export function estimateJudgeBackfill(options: { limit?: number | null; project?
 
 // --- State ---
 
-function jobCounts(d: DatabaseSync): BackfillJobCounts {
-  const counts: BackfillJobCounts = { pending: 0, running: 0, complete: 0, failed: 0 };
-  for (const row of d.prepare("SELECT status,count(*) AS n FROM memory_jobs WHERE kind='judge' GROUP BY status").all()) {
-    const status = String(row.status) as keyof BackfillJobCounts;
-    if (status in counts) counts[status] = Number(row.n);
-  }
-  return counts;
-}
-
 function readLease(d: DatabaseSync): { owner: string; until: string } | null {
   try {
     const row = d.prepare('SELECT value FROM kv_config WHERE key=?').get(LEASE_KEY) as { value?: string } | undefined;
@@ -166,13 +155,14 @@ function readLease(d: DatabaseSync): { owner: string; until: string } | null {
   } catch { return null; }
 }
 
-export function backfillStatus(): BackfillStatus {
+// The HTTP reader supplies the expensive counts. Owner, retry delay and live state belong to this process.
+export function backfillStatus(counts: Partial<Pick<BackfillStatus, 'coverage' | 'jobs'>> = {}): BackfillStatus {
   invalidateTypeSafeConfig();
   const d = getDb();
-  return { ...typesafeConfig().backfill, jobs: jobCounts(d), coverage: judgedCoverage(), retryAfterMs: typesafeRetryAfterMs(), owner: OWNER, lease: readLease(d) };
+  return { ...typesafeConfig().backfill, jobs: counts.jobs ?? jobCounts(d), coverage: counts.coverage ?? judgedCoverage(), retryAfterMs: typesafeRetryAfterMs(), owner: OWNER, lease: readLease(d) };
 }
 
-function buildReport(state: BackfillState, finishedAt: string): BackfillReport {
+function buildReport(state: BackfillState, finishedAt: string, coverage?: BackfillStatus['coverage']): BackfillReport {
   const cfg = typesafeConfig();
   const judged = Math.max(0, state.judged);
   const costUsd = cfg.costPerMillionInput > 0 || cfg.costPerMillionOutput > 0
@@ -185,10 +175,11 @@ function buildReport(state: BackfillState, finishedAt: string): BackfillReport {
     disagreements: { kind: state.disagreements.kind, kindRate: judged ? state.disagreements.kind / judged : 0, importance: state.disagreements.importance, importanceRate: judged ? state.disagreements.importance / judged : 0 },
     tokensIn: state.tokensIn, tokensOut: state.tokensOut, costUsd,
     avgLatencyMs: judged ? Math.round(state.latencyMsTotal / judged) : 0,
-    coverageAfter: judgedCoverage(),
+    coverageAfter: coverage ?? judgedCoverage(),
   };
 }
 
+type BackfillOptions = { limit?: number | null; project?: string | null; estimate?: BackfillEstimate | null };
 export type BackfillAction = 'estimate' | 'start' | 'pause' | 'resume' | 'cancel';
 
 /**
@@ -196,13 +187,21 @@ export type BackfillAction = 'estimate' | 'start' | 'pause' | 'resume' | 'cancel
  * it needs the API reachable; it enqueues, snapshots the estimate it was
  * confirmed against, and zeroes the counters.
  */
-export function controlBackfill(action: BackfillAction, options: { limit?: number | null; project?: string | null; estimate?: BackfillEstimate | null } = {}): BackfillStatus {
+export function controlBackfill(action: BackfillAction, options: BackfillOptions = {}): BackfillStatus {
+  const coverage = action === 'cancel' ? judgedCoverage() : undefined;
+  applyBackfillAction(action, options, coverage);
+  return backfillStatus({ coverage });
+}
+
+// Keep the state change synchronous. HTTP can read the resulting job counts
+// off thread, and supply the coverage shared by cancellation and its report.
+export function applyBackfillAction(action: BackfillAction, options: BackfillOptions, coverage?: BackfillStatus['coverage']): void {
   const d = getDb();
   const now = new Date().toISOString();
   if (action === 'estimate') {
     const estimate = estimateJudgeBackfill(options);
     mutateTypeSafeConfig(() => ({ backfill: { estimate } }));
-    return backfillStatus();
+    return;
   }
   if (action === 'start') {
     if (!typesafeEnabled()) throw new Error('TypeSafe is not enabled: check the kill switch, the master switch and the API key before starting a backfill.');
@@ -214,12 +213,12 @@ export function controlBackfill(action: BackfillAction, options: { limit?: numbe
     const { total } = enqueueJudgeBackfill(options);
     resetJudgeBackfillRunner();
     mutateTypeSafeConfig(() => ({ backfill: { ...DEFAULT_BACKFILL_STATE, status: 'running', startedAt: now, limit: options.limit ?? null, project: options.project ?? null, total, estimate } }));
-    return backfillStatus();
+    return;
   }
   if (action === 'pause') {
     flushProgress(true);
     mutateTypeSafeConfig(current => ({ backfill: { status: current.backfill.status === 'running' ? 'paused' : current.backfill.status, pausedAt: now, pausedReason: 'user' } }));
-    return backfillStatus();
+    return;
   }
   if (action === 'resume') {
     const current = typesafeConfig().backfill;
@@ -228,13 +227,13 @@ export function controlBackfill(action: BackfillAction, options: { limit?: numbe
     if (!current.limit) enqueueJudgeBackfill({ project: current.project });
     resetJudgeBackfillRunner();
     mutateTypeSafeConfig(() => ({ backfill: { status: 'running', pausedAt: null, pausedReason: null, consecutiveFailures: 0 } }));
-    return backfillStatus();
+    return;
   }
   if (action === 'cancel') {
     flushProgress(true);
     d.prepare("DELETE FROM memory_jobs WHERE kind='judge' AND status IN ('pending','failed')").run();
-    mutateTypeSafeConfig(current => ({ backfill: { status: 'cancelled', finishedAt: now, report: buildReport(current.backfill, now) } }));
-    return backfillStatus();
+    mutateTypeSafeConfig(current => ({ backfill: { status: 'cancelled', finishedAt: now, report: buildReport(current.backfill, now, coverage) } }));
+    return;
   }
   throw new Error(`Unknown backfill action: ${String(action)}`);
 }

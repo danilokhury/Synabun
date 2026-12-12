@@ -1,3 +1,5 @@
+import { stripUiBlocks } from '../public/shared/assistant/asst-ui-catalog.js';
+
 // Provider histories are account-owned. Only the Assistant's own journal is a
 // portable history; never search a provider's account/project for a replacement.
 export function providerBinding(record) {
@@ -7,16 +9,32 @@ export function providerBinding(record) {
 export const HANDOFF_LIMIT = 32000;
 const truncate = (text, max) => text.length <= max ? text : `${text.slice(0, max - 32)}\n[older content truncated]`;
 
+/** Provider messages in the Assistant journal can carry text directly or in SDK content blocks. */
+export function assistantMessageText(message) {
+  const content = message?.content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n');
+}
+
+/** The values accepted with a form must survive account handoff and route continuation. */
+export function uiActionText(event) {
+  if (!event.declaredId) return event.displayText; // Phase 1 follow-up receipt
+  return `${event.displayText}\n${JSON.stringify(event.context)}`;
+}
+
 /** A deterministic, bounded excerpt, not a model-generated reconstruction. */
 export function buildAssistantHandoff(record, entries = [], runs = []) {
   const turns = [];
   for (const entry of entries) {
     const event = entry?.packet?.event;
     if (!event) continue;
-    if (event.type === 'synabun.user_prompt') {
+    if (event.type === 'synabun.ui_action') {
+      turns.push(`USER: ${uiActionText(event)}`);
+    } else if (event.type === 'synabun.user_prompt') {
       turns.push(`USER: ${event.text || ''}${event.images ? `\n[${event.images} image attachment(s); pixels are not included in this handoff]` : ''}`);
     } else if (event.type === 'assistant') {
-      const text = (event.message?.content || []).filter(b => b.type === 'text').map(b => b.text || '').join('\n');
+      const text = stripUiBlocks(assistantMessageText(event.message));
       if (text) turns.push(`ASSISTANT: ${text}`);
     } else if (event.type === 'synabun.continuation') {
       if (event.text) turns.push(`CONTINUATION: ${event.text}`);

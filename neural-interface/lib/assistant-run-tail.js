@@ -11,11 +11,12 @@
 //   <run>.text.json   the whole text of the run's last turn (bounded), written when the turn ends
 //
 // Both are plain files beside the registry, written whole through a temporary file and a rename. They are read
-// only when asked (agent_read), never at start. A crash can cost the last second of tail lines, nothing else.
+// only when asked (agent_read), never at start. A crash can lose lines still waiting for disk.
 
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import * as fs from 'node:fs/promises';
+import { basename, join } from 'node:path';
 
 export const RUN_TAIL_LIMITS = Object.freeze({
   flushMs: 1000,
@@ -57,95 +58,198 @@ export function pageText(value, { offset = null, maxChars = 4000 } = {}) {
  * @param {object} options
  * @param {string} options.dir            <dataDir>/run-tails
  * @param {object} [options.limits]       overrides of RUN_TAIL_LIMITS
+ * @param {typeof fs} [options.io] asynchronous filesystem (tests)
  * @param {(tag: string, detail: any) => void} [options.log]
  */
-export function createRunTailStore({ dir, limits: limitOverrides = {}, log = () => {} } = {}) {
+export function createRunTailStore({ dir, limits: limitOverrides = {}, io = fs, log = () => {} } = {}) {
   if (!dir) throw new Error('createRunTailStore requires dir');
   const limits = { ...RUN_TAIL_LIMITS, ...limitOverrides };
   const dirty = new Map(); // runId → () => string[] (the run's ring now)
   let timer = null;
-  let ready = false;
+  const pending = new Map(); // path → one writer and the latest immutable snapshot (null means remove)
+  const sweeping = new Set();
+  const tailPath = id => join(dir, runFileName(id) + '.tail.json');
+  const textPath = id => join(dir, runFileName(id) + '.text.json');
+  const temporary = path => path + '.' + randomUUID() + '.tmp';
 
-  const tailPath = (runId) => join(dir, `${runFileName(runId)}.tail.json`);
-  const textPath = (runId) => join(dir, `${runFileName(runId)}.text.json`);
-  function ensureDir() {
-    if (ready) return;
-    mkdirSync(dir, { recursive: true });
-    ready = true;
+  function report(error) {
+    try { log('assistant:run-tail-error', error?.message || String(error)); } catch { /* nothing to tell */ }
   }
-  function writeWhole(path, value) {
-    ensureDir();
-    const tmp = `${path}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(value), 'utf8');
-    renameSync(tmp, path);
+
+  // A slow rename may already be in the OS when the next snapshot arrives.
+  // Serialize by destination, including deletes. Skip superseded writes still
+  // in staging, and never retain a queue of old rings or million-character turns.
+  async function drain(path, slot) {
+    while (pending.get(path) === slot) {
+      const value = slot.latest;
+      let failed = false;
+      try {
+        if (value === null) await io.rm(path, { force: true });
+        else {
+          await io.mkdir(dir, { recursive: true });
+          if (pending.get(path) !== slot || slot.latest !== value) continue;
+          slot.tmp = temporary(path);
+          await io.writeFile(slot.tmp, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
+          if (pending.get(path) !== slot || slot.latest !== value) continue;
+          await io.rename(slot.tmp, path);
+          slot.tmp = null;
+        }
+        if (slot.latest === value && pending.get(path) === slot) pending.delete(path);
+      } catch (error) {
+        failed = true;
+        if (pending.get(path) === slot) report(error);
+      } finally {
+        if (slot.tmp) {
+          try { await io.rm(slot.tmp, { force: true }); } catch { /* next sweep */ }
+          slot.tmp = null;
+        }
+      }
+      // Check again after cleanup: another save may have arrived while rm was pending.
+      if (failed && slot.latest === value) break;
+    }
+    slot.running = null;
   }
+
+  function enqueue(path, value) {
+    for (const touched of sweeping) touched.add(path);
+    const slot = pending.get(path) || {};
+    pending.set(path, slot);
+    slot.latest = value;
+    return slot.running ??= drain(path, slot);
+  }
+
   function readWhole(path) {
-    try { return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null; } catch { return null; }
-  }
-  function writeTail(runId, lines) {
-    try { writeWhole(tailPath(runId), { runId: String(runId), updatedAt: new Date().toISOString(), lines: Array.isArray(lines) ? lines : [] }); }
-    catch (error) { try { log('assistant:run-tail-error', error?.message || String(error)); } catch { /* nothing to tell */ } }
+    if (pending.has(path)) return pending.get(path).latest;
+    try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
   }
 
-  /** The run's ring changed: its lines are written soon (once a second at most, however many lines arrive). */
   function touch(runId, lines) {
     if (!runId || typeof lines !== 'function') return;
     dirty.set(String(runId), lines);
+    for (const touched of sweeping) touched.add(tailPath(runId));
     if (timer) return;
-    timer = setTimeout(() => { timer = null; flushAll(); }, limits.flushMs);
+    timer = setTimeout(() => { timer = null; flushDirty(); }, limits.flushMs);
     timer.unref?.();
   }
-  /** Write one run's lines now (it ended, or the server goes down). `lines`: its ring, when the caller has it. */
-  function flush(runId, lines = null) {
-    const id = String(runId || '');
+
+  function snapshot(id, lines) {
+    return { runId: id, updatedAt: new Date().toISOString(), lines: lines.slice() };
+  }
+  function take(id, lines) {
     const read = dirty.get(id);
     dirty.delete(id);
-    const value = Array.isArray(lines) ? lines : (read ? read() : null);
-    if (Array.isArray(value)) writeTail(id, value);
+    if (!dirty.size && timer) { clearTimeout(timer); timer = null; }
+    try { return Array.isArray(lines) ? lines : read?.(); }
+    catch (error) { report(error); return null; }
   }
-  function flushAll() {
+  function flushDirty() {
     if (timer) { clearTimeout(timer); timer = null; }
-    for (const id of [...dirty.keys()]) flush(id);
+    for (const id of dirty.keys()) {
+      const lines = take(id);
+      if (Array.isArray(lines)) enqueue(tailPath(id), snapshot(id, lines));
+    }
   }
-  /** The lines kept for a run that no longer lives in memory, oldest first ([] when nothing was kept). */
+  /** A final flush also waits for the turn text already handed to saveText. */
+  function flush(runId, lines = null) {
+    const id = String(runId || '');
+    const value = take(id, lines);
+    if (Array.isArray(value)) enqueue(tailPath(id), snapshot(id, value));
+    return Promise.all([tailPath(id), textPath(id)].map(path => {
+      const slot = pending.get(path);
+      if (slot) return slot.running ?? enqueue(path, slot.latest);
+    }));
+  }
+  async function flushAll() {
+    // Retry each failed snapshot once per drain, including failures of work
+    // already in flight. A persistent error must not spin or hide the latest data.
+    const retried = new Set();
+    do {
+      flushDirty();
+      const work = [];
+      for (const [path, slot] of pending) {
+        if (slot.running) work.push(slot.running);
+        else if (!retried.has(path)) {
+          retried.add(path);
+          work.push(enqueue(path, slot.latest));
+        }
+      }
+      if (!work.length) break;
+      await Promise.all(work);
+    } while (dirty.size || pending.size);
+  }
   function readTail(runId) {
-    const row = readWhole(tailPath(runId));
-    return Array.isArray(row?.lines) ? row.lines.filter((line) => typeof line === 'string') : [];
+    // A resume can ask for the previous ring before its debounce or rename finishes.
+    let lines;
+    try { lines = dirty.get(String(runId))?.(); } catch (error) { report(error); }
+    if (!Array.isArray(lines)) lines = readWhole(tailPath(runId))?.lines;
+    return Array.isArray(lines) ? lines.filter(line => typeof line === 'string') : [];
   }
-  /** Keep the whole text of a run's turn (bounded): what agent_read format "text" pages through. */
   function saveText(runId, { turn = null, text = '' } = {}) {
     const whole = String(text ?? '');
-    try {
-      writeWhole(textPath(runId), {
-        runId: String(runId), turn: Number.isFinite(Number(turn)) ? Number(turn) : null, updatedAt: new Date().toISOString(),
-        chars: whole.length, cut: whole.length > limits.textChars, text: whole.slice(0, limits.textChars),
-      });
-    } catch (error) { try { log('assistant:run-tail-error', error?.message || String(error)); } catch { /* nothing to tell */ } }
+    return enqueue(textPath(runId), {
+      runId: String(runId), turn: Number.isFinite(Number(turn)) ? Number(turn) : null, updatedAt: new Date().toISOString(),
+      chars: whole.length, cut: whole.length > limits.textChars, text: whole.slice(0, limits.textChars),
+    });
   }
-  /** → { turn, text, chars, cut } or null when no text was kept. */
   function readText(runId) {
     const row = readWhole(textPath(runId));
     return row && typeof row.text === 'string' ? { turn: row.turn ?? null, text: row.text, chars: Number(row.chars) || row.text.length, cut: row.cut === true } : null;
   }
-  /** The run left the registry: its files go. */
   function remove(runId) {
     dirty.delete(String(runId || ''));
-    for (const path of [tailPath(runId), textPath(runId)]) { try { rmSync(path, { force: true }); } catch { /* gone already */ } }
+    return Promise.all([tailPath(runId), textPath(runId)].map(path => enqueue(path, null)));
   }
-  /** Files of runs the registry no longer has go (called once at start, with the runs it loaded). */
-  function sweep(keep) {
-    const names = new Set([...keep].map((runId) => runFileName(runId)));
-    let files = [];
-    try { files = readdirSync(dir); } catch { return 0; }
-    let removed = 0;
-    for (const file of files) {
-      const match = /^(.+)\.(tail|text)\.json$/.exec(file);
-      // A temporary file a crash left behind goes too.
-      if (match ? !names.has(match[1]) : /\.tmp$/.test(file)) { try { rmSync(join(dir, file), { force: true }); removed += 1; } catch { /* next start */ } }
-    }
-    return removed;
-  }
-  function close() { flushAll(); }
 
-  return { dir, limits, touch, flush, flushAll, readTail, saveText, readText, remove, sweep, close };
+  /** Startup cleanup never unlinks a live staging file or a run created during the scan. */
+  async function sweep(keep) {
+    const names = new Set([...keep].map(runFileName));
+    const touched = new Set();
+    sweeping.add(touched);
+    try {
+      for (const id of dirty.keys()) if (!names.has(runFileName(id))) dirty.delete(id);
+      const paths = new Set(pending.keys());
+      try { for (const file of await io.readdir(dir)) paths.add(join(dir, file)); } catch { /* no files yet */ }
+      let removed = 0;
+      for (const path of paths) {
+        const match = /^(.+)\.(tail|text)\.json$/.exec(basename(path));
+        if (match && !touched.has(path) && !names.has(match[1])) {
+          await enqueue(path, null);
+          removed++;
+        } else if (path.endsWith('.tmp') && ![...pending.values()].some(slot => slot.tmp === path)) {
+          try { await io.rm(path); removed++; } catch { /* gone or in use */ }
+        }
+      }
+      return removed;
+    } finally { sweeping.delete(touched); }
+  }
+
+  // process.on('exit') cannot await. Only that last resort uses synchronous I/O.
+  // Unlink the older staging name before publishing so an outstanding rename
+  // either already won or has no source left with which to replace the final file.
+  function flushOnExit() {
+    if (timer) { clearTimeout(timer); timer = null; }
+    const last = new Map([...pending].map(([path, slot]) => [path, slot.latest]));
+    for (const id of dirty.keys()) {
+      const lines = take(id);
+      if (Array.isArray(lines)) last.set(tailPath(id), snapshot(id, lines));
+    }
+    for (const [path, value] of last) {
+      const tmp = temporary(path);
+      const staged = pending.get(path)?.tmp;
+      if (staged) { try { rmSync(staged, { force: true }); } catch { /* in use */ } }
+      try {
+        if (value === null) rmSync(path, { force: true });
+        else {
+          mkdirSync(dir, { recursive: true });
+          writeFileSync(tmp, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
+          renameSync(tmp, path);
+        }
+        pending.delete(path);
+      } catch (error) {
+        report(error);
+        try { rmSync(tmp, { force: true }); } catch { /* next sweep */ }
+      }
+    }
+  }
+  return { dir, limits, touch, flush, flushAll, readTail, saveText, readText, remove, sweep, close: flushAll, flushOnExit };
 }

@@ -222,7 +222,7 @@ function renderPlaceholder(kind) {
   if (kind === 'starting') {
     node.setAttribute('role', 'status');
     node.innerHTML = `<div class="asst-empty-mascot" aria-hidden="true"></div><span class="asp-placeholder-text">${esc(tr('assistant.panel.starting', 'Starting SynaBun…'))}</span><span class="asp-placeholder-track" aria-hidden="true"></span>`;
-    try { _placeholderMascot = createMascot(node.querySelector('.asst-empty-mascot'), { width: 280, height: 140, idleVariant: 'hero' }); } catch { _placeholderMascot = null; }
+    try { _placeholderMascot = createMascot(node.querySelector('.asst-empty-mascot'), { width: 280, height: 140, idleVariant: 'hero', eyes: 'rig' }); } catch { _placeholderMascot = null; }
     return;
   }
   node.removeAttribute('role');

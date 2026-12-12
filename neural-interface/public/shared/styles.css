@@ -19304,8 +19304,8 @@
   /* The rig (shared/synabun-mascot.js) draws in currentColor. Asleep, the bob
      and the z below carry it; in every other state the rig plays its own pose. */
   #loading-mascot .synabun-mascot { color: #ffffff; }
-  #loading-mascot .synabun-mascot:not(.art-ready) .syna-art { visibility: hidden; }
-  #loading-mascot .synabun-mascot:not(.art-ready) :is(.syna-eye, .syna-mouth, .syna-props) { visibility: visible; }
+  #loading-mascot .synabun-mascot:not(.art-ready) :is(.syna-art, .syna-art-face .syna-eye) { visibility: hidden; }
+  #loading-mascot .synabun-mascot:not(.art-ready) .syna-face :is(.syna-eye, .syna-mouth, .syna-props) { visibility: visible; }
   #loading-mascot:is([data-state="waking"], [data-state="working"], [data-state="ready"], [data-state="failed"], [data-state="stalled"]) { animation: none; }
   #loading-mascot:is([data-state="waking"], [data-state="working"], [data-state="ready"], [data-state="failed"], [data-state="stalled"]) #loading-zzz { display: none; }
   @media (prefers-reduced-motion: reduce) {

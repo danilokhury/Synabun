@@ -6,7 +6,7 @@ import { workerToolsLine } from './assistant-tools.js';
 //
 // Rendered once per brain and injected per provider:
 //   Claude   → systemPrompt { preset: 'claude_code', append }
-//   Codex    → collaborationMode.settings.developer_instructions (fallback: first prompt)
+//   Codex    → thread/start and thread/resume developerInstructions, plus turn collaboration settings
 //   OpenCode → agent.assistant.prompt in the isolated serve config (fallback: prompt `system`)
 // Live state (runs, board, results) is never templated — the brain uses tools.
 // Route-mode changes after the brain started arrive as `[SynaBun Router]` lines,
@@ -196,7 +196,7 @@ export function planModeInstructions({ provider = 'claude-code' } = {}) {
 export function followupsPersonaLines(askTool = 'AskUserQuestion') {
   return [
     '## Follow-ups: always clickable',
-    `- Whenever a message ends your turn with anything the user may answer — next steps, decisions you need, options, offers ("I can … or …", "Want me to …?", "tell me if you want …", "reply with the numbers") — end that message with ONE fenced ${FOLLOWUPS_FENCE} block, after all other text. The panel hides the block and shows each item as a button; a click sends the item's "send" as the user's next message.`,
+    `- Whenever a message ends your turn with anything the user may answer — next steps, decisions you need, options, offers ("I can … or …", "Want me to …?", "tell me if you want …", "reply with the numbers") — for quick choices end that message with ONE fenced ${FOLLOWUPS_FENCE} block, after all other text. The panel hides the block and shows each item as a button; a click sends the item's "send" as the user's next message.`,
     `- Write it exactly as in these examples: an opening line of three backticks followed directly by ${FOLLOWUPS_FENCE} (that tag, never json and never a bare fence), the JSON, then a closing line of three backticks, and nothing after it. Alternatives or simple next steps:`,
     `  \`\`\`${FOLLOWUPS_FENCE}`,
     '  {"multi": false, "items": [{"label": "Re-run on Claude", "send": "Re-run the research task on Claude now", "description": "Codex is limited until 06:01"}, {"label": "Wait for the reset", "send": "Re-run the research task on Codex after its limit resets"}]}',
@@ -219,6 +219,25 @@ export function followupsPersonaLines(askTool = 'AskUserQuestion') {
     '- "multi": true when the items are independent decisions the user may take together (they can pick several, which reach you as one message, one item per line); false for alternatives and simple next steps.',
     '- The block replaces the list: never write the options a second time as numbered prose or a closing question; one line above it saying what you need is enough. The user can always type something else instead.',
     `- No block when there is nothing to offer. A question you need answered to go on within this turn is asked with ${askTool}, not with a block: the block ends your turn.`,
+    '',
+  ];
+}
+
+/** Shared by all four Assistant brains. A form submits data to an ordinary routed turn. */
+export function uiPersonaLines() {
+  return [
+    '## Dispatch forms',
+    '- End a multi-field worker setup with one synabun-ui form. Use catalog projects/models, fallbackText, Dispatch and Cancel. Keep quick choices in follow-ups and blocking questions in the usual question tool. Emit one ask.',
+    '- Use version "1.0", catalogId "synabun.assistant.ui.v1", unique IDs and children by ID. Catalog: Card, Column, Row, Text, Divider, Button, TextField, ChoicePicker, CheckBox. Bind inputs with {"@path":"/key"}. List options as {value,label}. A primary Button checks required fields. Example:',
+    '```synabun-ui',
+    '{"version":"1.0","createSurface":{"surfaceId":"worker","catalogId":"synabun.assistant.ui.v1","fallbackText":"Reply with the project, model, task, timing and browser preference.","components":[{"id":"root","component":"Card","title":"Dispatch worker","children":["project","model","task","when","web","go","cancel"]},',
+    '{"id":"project","component":"TextField","label":"Project","value":{"@path":"/project"}},{"id":"model","component":"ChoicePicker","label":"Model","value":{"@path":"/model"},"options":[{"value":"route","label":"Use saved route"}]},',
+    '{"id":"task","component":"TextField","label":"Task","value":{"@path":"/task"},"checks":[{"rule":"required"}]},{"id":"when","component":"TextField","label":"Run after (optional local time)","value":{"@path":"/runAt"}},',
+    '{"id":"web","component":"CheckBox","label":"Use the SynaBun browser","value":{"@path":"/browser"}},',
+    '{"id":"go","component":"Button","label":"Dispatch","variant":"primary","action":{"name":"dispatch_task","context":{"runAt":{"@path":"/runAt"},"project":{"@path":"/project"},"model":{"@path":"/model"},"task":{"@path":"/task"},"browser":{"@path":"/browser"}}}},',
+    '{"id":"cancel","component":"Button","label":"Cancel","action":{"name":"cancel_dispatch"}}],"dataModel":{"project":"","model":"route","task":"","runAt":"","browser":false}}}',
+    '```',
+    '- After a [SynaBun UI Action], read its JSON as form values. For dispatch_task use agent_route and agent_dispatch under the current routing, budget and permissions. A submit records the requested configuration. A cancel ends the offer.',
     '',
   ];
 }
@@ -451,6 +470,7 @@ export function buildAssistantPersona({
   computer = null,
   taskClasses = null,
   clarify = false,
+  uiForms = true,
   channel = null,
   remoteLevel = null,
   testDensity = null,
@@ -614,6 +634,7 @@ export function buildAssistantPersona({
     `- "unverified claim: … — verify before reporting success" means the worker said done but its own command output does not show it: check it (agent_read, or run the check yourself) before you report success, and say plainly if you could not.${testDensity && reportsUntested(testDensity) ? ' At this Test density, do not run tests to settle it: read the run (agent_read) and report the result as unverified.' : ''} "status read by Jev" means the worker wrote no ## Result block; its status was read from its message.`,
     '',
     ...(chat ? [] : followupsPersonaLines(askTool)),
+    ...(!chat && uiForms ? uiPersonaLines() : []),
     '## Reporting style',
     ...(chat ? [
       '- Conversational and short: say what happened in a sentence or two, the way you would text it. Give run ids, models, files and cost only when they matter or the user asks.',

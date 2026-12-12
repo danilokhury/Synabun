@@ -99,7 +99,7 @@ export function createPresenter({ pose = 'present', options = null, waits = fals
   function paintStill(name, opts) {
     dropRig();
     try {
-      face.innerHTML = mascotLib.mascotSvg({ width: PRESENTER_SIZE.width, height: PRESENTER_SIZE.height, className: 'synabun-mascot asst-still' });
+      face.innerHTML = mascotLib.mascotSvg({ width: PRESENTER_SIZE.width, height: PRESENTER_SIZE.height, className: 'synabun-mascot asst-still', eyes: 'rig' });
       const svg = face.firstElementChild;
       if (svg && typeof svg.setAttribute === 'function') {
         svg.setAttribute('data-pose', name);
@@ -130,7 +130,7 @@ export function createPresenter({ pose = 'present', options = null, waits = fals
     if (on && !rig) {
       try {
         face.textContent = '';
-        rig = mascotLib.createMascot(face, { width: PRESENTER_SIZE.width, height: PRESENTER_SIZE.height, pose: want.pose, poseOptions: want.options });
+        rig = mascotLib.createMascot(face, { width: PRESENTER_SIZE.width, height: PRESENTER_SIZE.height, pose: want.pose, poseOptions: want.options, eyes: 'rig' });
       } catch { rig = null; paintStill(want.pose, want.options); return; }
       look(looking);
       if (!entered) {

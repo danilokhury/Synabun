@@ -58,6 +58,8 @@
 
 import { assistantEventKey } from '../../public/shared/assistant/asst-state.js';
 import { abandonedPrograms } from '../../public/shared/shell-stop-view.js';
+import { assistantMessageText } from '../assistant-continuity.js';
+import { stripUiBlocks } from '../../public/shared/assistant/asst-ui-catalog.js';
 import { stripFollowups } from '../../public/shared/assistant/asst-followups.js';
 import { brainCapsLevel, defaultRemotePolicyRegistry, effectiveLevel, remoteBrainNotice } from '../remote-policy.js';
 import { brainAccountPatch, brainSignature, resolveBrainChoice } from './brain.js';
@@ -698,8 +700,7 @@ export function createWhatsAppBridge({
     arm(turn, L.stillFirstMs, still);
   }
   function addSegment(turn, event) {
-    const blocks = Array.isArray(event.message?.content) ? event.message.content : [];
-    const text = blocks.filter((block) => block?.type === 'text' && block.text).map((block) => block.text).join('\n').trim();
+    const text = stripUiBlocks(stripFollowups(assistantMessageText(event.message))).trim();
     if (!text) return;
     // progress 'all': the previous top-level segment was narration.
     const cfg = readConfig();
@@ -724,12 +725,12 @@ export function createWhatsAppBridge({
     const result = typeof turn.resultText === 'string' ? turn.resultText.trim() : '';
     const raw = result || segments[segments.length - 1] || '';
     // A follow-ups block is the panel's buttons: a phone gets the words around it.
-    const final = stripFollowups(raw).trim();
+    const final = stripUiBlocks(stripFollowups(raw)).trim();
     if (!final) return '';
     if (final.length < 200) {
       const earlier = segments.filter((segment) => segment !== raw && segment !== final && segment.length >= 280);
       const lead = earlier[earlier.length - 1];
-      if (lead && !turn.narrated?.has(lead)) return `${stripFollowups(lead).trim()}\n\n${final}`;
+      if (lead && !turn.narrated?.has(lead)) return `${lead}\n\n${final}`;
     }
     return final;
   }

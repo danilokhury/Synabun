@@ -64,7 +64,7 @@ import { decorateCodeBlocks } from '../ui-code-copy.js';
 import { decorateOutput } from '../ui-output.js';
 import { renderStreamingMarkdown } from '../streaming-markdown.js';
 import { automationView } from './asst-automation.js';
-import { guessFollowups, splitFollowups } from './asst-followups.js';
+import { followupAction, guessFollowups, splitFollowups } from './asst-followups.js';
 import { createFollowupsCard } from './asst-followups-card.js';
 import { createAskTail } from './asst-ask-tail.js';
 import { limitFromText } from './asst-limit.js';
@@ -74,6 +74,14 @@ import { synabunToolKey, synabunToolLabel, synabunToolSummary } from '../synabun
 import { normalizeToolHeartbeat } from '../tool-heartbeat.js';
 import { createStickyScrollController } from '../ui-scroll-follow.js';
 import { createShownGate } from '../sidepanel-shown.js';
+import { createLazyModule } from '../lazy-module.js';
+
+// The boot graph is full. Until the parser arrives, show prose up to the first
+// possible fence. Only the shared parser decides whether a fence is a form.
+const uiModule = createLazyModule(() => import('./asst-ui.js'), { name: 'Assistant forms' });
+const fenceStart = /^[ \t]*(?:`{3,}|~{3,})/m;
+const mayHaveUi = (text, streaming) => fenceStart.test(text) &&
+  (streaming || /synabun-ui|createSurface/i.test(text));
 
 // ── Markdown (lazy marked, the vendored build the sidepanels use too) ───────────────
 let _marked = null;
@@ -610,7 +618,7 @@ const SUGGESTION_KINDS = { computer: 'computer', web: 'web', shopping: 'shopping
  *          brainLabel() → string, onChangeRoutes(), onRouteEvent(ev) → bool (true = handled by an open card),
  *          heroOrigin() → DOMRect | null (where the empty state's character flies in from: the host's placeholder),
  *          onMascotChange() (the character on screen changed: mascot()),
- *          onFollowup(text, { set, indices }) (a follow-up was clicked: send `text` as the user's message),
+ *          onFollowup(text, meta, card) (a click submits the stamped action or its plain text),
  *          onFollowupOther() ("Something else…": the composer), limitInfo() → the session's limit notice
  *          ({ status, resetsAt } | null), brainProvider() → the brain's provider id, onLimitRetry(text)
  *          (Retry now on the Assistant's own limit card: send `text`), onSwitchProvider(anchorEl, { excludeProvider, retryText })
@@ -677,6 +685,8 @@ export function createRenderer(transcriptEl, hooks = {}) {
   // What a turn left for the user to click: follow-up cards under its messages (asst-followups-card.js).
   // The user's next prompt answers them or they go
   // stale, and so does a new turn; live and from the journal alike, so a reload draws the same states.
+  const forms = new Map(); // runtime instance ID → row and settlement, even while its DOM module loads
+  let uiForms = null; // this socket's capability, negotiated after transcript rehydration
   const offers = new Set(); // { el, set, settle(text) → answered, stale() }
   // The cards the mascot presents (asst-ask.js): follow-ups cards and the question cards the panel appends.
   // The newest one still open is the character on screen (above any stage); see liveAsk / activateRigs.
@@ -1041,7 +1051,13 @@ export function createRenderer(transcriptEl, hooks = {}) {
 
   function prune() {
     const rows = $msgs.children;
-    while (rows.length > MAX_MESSAGES && rows[0] !== working) rows[0].remove();
+    while (rows.length > MAX_MESSAGES && rows[0] !== working) {
+      for (const record of rows[0]._formRecords || []) {
+        dropForm(record);
+        forms.delete(record.surfaceId);
+      }
+      rows[0].remove();
+    }
   }
 
   /** Insert a row before the open cards (if any) and before "Working…", so the indicator stays the last row. */
@@ -1124,13 +1140,118 @@ export function createRenderer(transcriptEl, hooks = {}) {
    * (root messages only: a subagent's offers are not the user's to answer).
    */
   function paintMessage(row, body, text, { streaming = false, scope = rootScope } = {}) {
-    const split = splitFollowups(text, { streaming });
+    let prose = text;
+    let blocks = [];
+    const ticket = row._uiPaint = (row._uiPaint || 0) + 1;
+    if (mayHaveUi(text, streaming) || (row._formRecords?.length && fenceStart.test(text))) {
+      if (!uiModule.loaded) {
+        renderStreamingMarkdown(body, text.slice(0, text.search(fenceStart)), renderMarkdownInto, { streaming });
+        uiModule.load().then(() => {
+          if (row.isConnected && row._uiPaint === ticket) paintMessage(row, body, text, { streaming, scope });
+        }, () => {
+          if (row.isConnected && row._uiPaint === ticket && !streaming) {
+            body.textContent = text.slice(0, text.search(fenceStart)) + '\n' + t('assistant.ui.fallback', 'Reply in the message box to continue.');
+          }
+        });
+        return;
+      }
+      ({ body: prose, blocks } = uiModule.module.splitUiBlocks(text, { streaming }));
+    }
+    // A malformed form's fallback is text. It cannot introduce a clickable follow-up.
+    const split = splitFollowups(prose, { streaming });
+    if (blocks.length && split.block) {
+      const stampedForm = row._formRecords?.some(record => !record.stale);
+      if ((!row._followupId && stampedForm) || !splitFollowups(text).block) split.block = null;
+    }
     renderStreamingMarkdown(body, split.body, renderMarkdownInto, { streaming });
-    if (!streaming && split.block && scope === rootScope) attachFollowups(row, split.block);
-    return split;
+    if (!streaming) {
+      if ((blocks.length || row._uiSlot) && (row._uiText !== text || row._mountedStamps !== row._formRecords)) {
+        for (const record of row._mountedStamps || []) dropForm(record);
+        row._uiSlot?.remove();
+        row._uiSlot = null;
+        row._uiText = text;
+        row._mountedStamps = row._formRecords;
+        if (blocks.length === 1 && blocks[0].error && row._formRecords?.length === 1) {
+          reportFormError(row._formRecords[0], blocks[0].error);
+        }
+        if (blocks.some(b => !b.error && b.envelopes?.length)) {
+          const slot = el('div', 'asst-ui-surfaces');
+          body.after(slot);
+          row._uiSlot = slot;
+          uiModule.module.mountUiBlocks(blocks, slot, scope === rootScope ? row._formRecords || [] : [], {
+            t, available: () => uiForms, registerAsk, markdown: renderMarkdownInto,
+            onSubmit: hooks.onUiSubmit, onError: reportFormError, onFocusComposer: hooks.onFollowupOther,
+          });
+        }
+      }
+      if (scope === rootScope) {
+        if (split.block) attachFollowups(row, split.block);
+        else if (row._followups?.isOpen()) removeFollowup(row._followups);
+      }
+    }
   }
-  /** What a streaming text shows: '' while it is nothing but the start of a block. */
-  const shownText = (text) => splitFollowups(text, { streaming: true }).body;
+
+  // Register before painting. The journal can deliver the answer or expiry in the same
+  // task as the form, before the asynchronous import has constructed a single input.
+  function reportFormError(record, error) {
+    if (!record.live || record.reported || uiForms !== true) return;
+    record.reported = true;
+    hooks.onUiError?.(record.surfaceId, error);
+  }
+
+  function dropForm(record) {
+    if (!record.form) return;
+    askCards.delete(record.form);
+    record.form.destroy();
+    record.form.el.remove();
+    record.form = null;
+    askTail.sync();
+  }
+
+  function registerForms(row, stamps) {
+    if (!Array.isArray(stamps) && !row._formRecords) return;
+    if (!Array.isArray(stamps)) stamps = [];
+    if (row._formRecords?.length === stamps.length && row._formRecords.every((record, i) =>
+      record.surfaceId === stamps[i]?.surfaceId && record.declaredId === stamps[i]?.declaredId)) {
+      for (const [i, stamp] of stamps.entries()) {
+        if (stamp.state !== 'stale') continue;
+        row._formRecords[i].stale = true;
+        row._formRecords[i].form?.stale();
+      }
+      return;
+    }
+    for (const record of row._formRecords || []) {
+      if (!stamps.some(s => s?.surfaceId === record.surfaceId)) forms.delete(record.surfaceId);
+    }
+    row._formRecords = [];
+    for (const stamp of stamps) {
+      if (!stamp || typeof stamp.surfaceId !== 'string' || typeof stamp.declaredId !== 'string') continue;
+      let record = forms.get(stamp.surfaceId);
+      if (record?.row.isConnected && record.row !== row) continue;
+      if (!record || record.row !== row) record = { surfaceId: stamp.surfaceId, declaredId: stamp.declaredId, row, live: !muted };
+      if (stamp.state === 'stale') record.stale = true;
+      row._formRecords.push(record);
+      forms.set(record.surfaceId, record);
+    }
+  }
+
+  function setUiForms(value) {
+    uiForms = value;
+    for (const [id, record] of forms) {
+      if (record.row.isConnected) record.form?.setAvailable(value);
+      else { record.form?.destroy(); forms.delete(id); }
+    }
+  }
+
+  function reconcileUiForms(openIds) {
+    if (!Array.isArray(openIds)) return;
+    const open = new Set(openIds);
+    for (const record of forms.values()) {
+      if (record.action || open.has(record.surfaceId)) continue;
+      record.stale = true;
+      record.form?.stale();
+    }
+  }
 
   // ── Offers ──
   /**
@@ -1139,7 +1260,13 @@ export function createRenderer(transcriptEl, hooks = {}) {
    */
   function attachFollowups(row, set) {
     if (!row || !set?.items?.length) return null;
-    if (row._followups?.el.isConnected) return row._followups;
+    const previous = row._followups;
+    if (previous?.el.isConnected) {
+      // A late final message can correct the options in a sealed streaming row.
+      // An accepted click must always refer to the choices the user actually saw.
+      if (!previous.isOpen() || JSON.stringify(previous.set) === JSON.stringify(set)) return previous;
+      removeFollowup(previous);
+    }
     // One turn, one card: a set offered earlier in this turn (another text segment between tool calls, a
     // streamed row the final message replaced) is superseded by this one. `offers` holds only this turn's:
     // the user's prompt and a new turn settle and drop the earlier ones (settleOffers), which stay as history.
@@ -1148,7 +1275,8 @@ export function createRenderer(transcriptEl, hooks = {}) {
       t,
       // A card drawn from the journal comes in quietly; a live one with a nod.
       entrance: calm() ? null : 'nod',
-      onSend: (text, meta) => hooks.onFollowup?.(text, meta),
+      surfaceId: () => row._followupId,
+      onSend: (text, meta) => hooks.onFollowup?.(text, meta, card),
       onOther: () => hooks.onFollowupOther?.(),
       onFocusComposer: () => hooks.onFollowupOther?.(),
     });
@@ -1162,17 +1290,18 @@ export function createRenderer(transcriptEl, hooks = {}) {
     return card;
   }
 
+  function removeFollowup(offer) {
+    offers.delete(offer);
+    askCards.delete(offer);
+    offer.destroy();
+    if (offer._row._followups === offer) offer._row._followups = null;
+    offer.el.remove();
+    askTail.sync();
+  }
+
   /** Take out this turn's open follow-ups cards that belong to a row other than `row`. */
   function supersedeFollowups(row) {
-    for (const offer of [...offers]) {
-      if (!offer._row || offer._row === row) continue;
-      offers.delete(offer);
-      askCards.delete(offer);
-      try { offer.presenter?.destroy?.(); } catch { /* gone */ }
-      if (offer._row._followups === offer) offer._row._followups = null;
-      offer.el?.remove();
-    }
-    askTail.sync();
+    for (const offer of offers) if (offer._row && offer._row !== row) removeFollowup(offer);
   }
 
   /**
@@ -1181,7 +1310,7 @@ export function createRenderer(transcriptEl, hooks = {}) {
    */
   function guessOffer() {
     const row = lastTextRow;
-    if (!row?.isConnected || row._followups || row._guessed || row.classList.contains('asst-msg-error')) return;
+    if (!row?.isConnected || row._followups || row._guessed || mayHaveUi(row._text, false) || row.classList.contains('asst-msg-error')) return;
     // The turn already offered a set from its block: a guess from the prose would be a second card.
     for (const offer of offers) if (offer._row && offer.el?.isConnected) return;
     row._guessed = true;
@@ -1201,6 +1330,32 @@ export function createRenderer(transcriptEl, hooks = {}) {
       if (!answered && offer.set?.source === 'heuristic') offer.el.remove();
     }
     if (text !== null) lastTextRow = null;
+  }
+
+  // The journal and the live settlement address exactly the card the user clicked,
+  // even when reattach has already marked the preceding turn's cards stale.
+  function settleUiAction(ev) {
+    if (!ev?.surfaceId) return false;
+    const record = forms.get(ev.surfaceId);
+    if (record) {
+      if (!ev.sourceComponentId || !ev.actionName || (ev.declaredId && record.declaredId !== ev.declaredId)) return false;
+      if (record.form && !record.form.answer(ev)) return false;
+      record.action = ev;
+      if (!record.stale) { lastTextRow = null; resetPromptState(); }
+      return true;
+    }
+    for (const card of askCards) {
+      if (card.surfaceId !== ev.surfaceId || card.state === 'answered') continue;
+      const action = followupAction(card.set, ev.context?.indices, ev.context?.text);
+      if (!action || action.name !== ev.actionName || action.sourceComponentId !== ev.sourceComponentId) return false;
+      card.answer(action.context.indices, action.context.text);
+      if (offers.delete(card)) {
+        lastTextRow = null;
+        resetPromptState();
+      }
+      return true;
+    }
+    return false;
   }
 
   const sameText = (a, b) => String(a ?? '').replace(/\s+/g, ' ').trim().toLowerCase() === String(b ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -1363,7 +1518,7 @@ export function createRenderer(transcriptEl, hooks = {}) {
       } else if (delta.type === 'text_delta' && delta.text != null) {
         s.textBuf += delta.text;
         // A row once there is something to show: a follow-ups block on its own is the card, later.
-        if (!s.bodyEl && shownText(s.textBuf).trim()) {
+        if (!s.bodyEl && splitFollowups(s.textBuf, { streaming: true }).body.trim()) {
           const { row, wrap } = assistantRow(scope, { _text: s.textBuf, _msgId: s.msgId, _claude: s.claude });
           row.classList.add('streaming');
           noteAnswer(scope, row);
@@ -1455,9 +1610,10 @@ export function createRenderer(transcriptEl, hooks = {}) {
   // ── Full messages ──
   /** A message row: the text of a real message (or narration no call followed yet). */
   function textRow(scope, text, ctx = {}) {
-    const { row, wrap } = assistantRow(scope, { _text: text, _msgId: ctx.msgId || null, _claude: !!ctx.claude });
+    const { row, wrap } = assistantRow(scope, { _text: text, _msgId: ctx.msgId || null, _followupId: ctx.followupId, _claude: !!ctx.claude });
     const body = el('div', 'asst-md');
     wrap.appendChild(body);
+    if (scope === rootScope) registerForms(row, ctx.uiSurfaces);
     paintMessage(row, body, text, { scope });
     noteAnswer(scope, row);
     if (scope === rootScope) lastTextRow = row;
@@ -1474,7 +1630,7 @@ export function createRenderer(transcriptEl, hooks = {}) {
     const thinks = content.filter(b => (b?.type === 'thinking' && b.thinking) || b?.type === 'redacted_thinking');
     const texts = content.filter(b => b?.type === 'text' && typeof b.text === 'string');
     const tools = content.filter(b => b?.type === 'tool_use' && b.name !== 'AskUserQuestion'); // AskUserQuestion: a control card
-    const ctx = { msgId: message?.id || scope.msgId || null, claude: !!ev?.uuid };
+    const ctx = { msgId: message?.id || scope.msgId || null, followupId: ev?.followupId, uiSurfaces: ev?.uiSurfaces, claude: !!ev?.uuid };
     // The final message of a reply a turn's end already sealed (a steer cut it): its text goes into that row, where
     // the reply was, whatever was drawn after it and whatever streams now.
     const sealed = message?.id && scope.stream?.msgId !== message.id ? sealedRows.get(message.id) : null;
@@ -1482,6 +1638,8 @@ export function createRenderer(transcriptEl, hooks = {}) {
       const rawText = texts.map(b => b.text).join('\n');
       if (rawText.trim()) {
         sealed.row._text = rawText;
+        sealed.row._followupId = ctx.followupId;
+        if (scope === rootScope) registerForms(sealed.row, ctx.uiSurfaces);
         paintMessage(sealed.row, sealed.bodyEl, rawText, { scope });
         (scope.kept ||= new Set()).add(textKey(rawText));
       }
@@ -1521,9 +1679,25 @@ export function createRenderer(transcriptEl, hooks = {}) {
     // Codex and OpenCode end a turn by re-sending its latest text; when that text
     // came before the last tool call, the rack (or the row kept above) already has it.
     const alreadyShown = !liveText && !!scope.kept?.has(textKey(rawMd));
+    if (alreadyShown && ctx.uiSurfaces && scope === rootScope) {
+      const kept = [...scope.container.querySelectorAll('.asst-msg.msg-assistant')].reverse()
+        .find(node => node._text && textKey(node._text) === textKey(rawMd));
+      if (kept) {
+        registerForms(kept, ctx.uiSurfaces);
+        paintMessage(kept, kept.querySelector('.asst-md'), rawMd, { scope });
+      }
+    }
+    if (alreadyShown && ctx.followupId) {
+      for (const offer of offers) {
+        const kept = offer._row;
+        if (!kept || textKey(kept._text) !== textKey(rawMd)) continue;
+        kept._followupId = ctx.followupId;
+        attachFollowups(kept, splitFollowups(rawMd).block);
+      }
+    }
     if (rawMd.trim() && !alreadyShown) {
       // Short narration directly followed by a call in the same message folds into the rack.
-      if (tools.length && shouldFoldNarration(rawMd)) {
+      if (tools.length && !mayHaveUi(rawMd, false) && shouldFoldNarration(rawMd)) {
         rack = rackFor(scope, ctx);
         foldNarration(rack, null, rawMd.trim());
       } else row = textRow(scope, rawMd, ctx);
@@ -1795,7 +1969,7 @@ export function createRenderer(transcriptEl, hooks = {}) {
   function narrationCandidate(row) {
     if (!row || row._sealed || typeof row._text !== 'string' || !row.classList.contains('msg-assistant')) return false;
     if (row.classList.contains('asst-msg-error') || row.classList.contains('asst-local-output')) return false;
-    return shouldFoldNarration(row._text);
+    return !mayHaveUi(row._text, false) && shouldFoldNarration(row._text);
   }
 
   function narrationOf(row, ctx = {}) {
@@ -2146,7 +2320,7 @@ export function createRenderer(transcriptEl, hooks = {}) {
       rack.row.classList.add('is-staged');
       watchStageWidth(rack, true);
       if (!rack.rig) {
-        try { rack.rig = mascotLib.createMascot(rack.stage.face, { width: 144, height: 72, rangeX: 10, rangeY: 7, pose: 'idle' }); } catch { rack.rig = null; }
+        try { rack.rig = mascotLib.createMascot(rack.stage.face, { width: 144, height: 72, rangeX: 10, rangeY: 7, pose: 'idle', eyes: 'rig' }); } catch { rack.rig = null; }
         rack.pose = null;
         rack.target = rack.rig ? stageTarget(rack) : null;
         if (hero?.parked) dropHero(); // the stage is the character now: a hero still on its way out goes at once
@@ -2686,13 +2860,13 @@ export function createRenderer(transcriptEl, hooks = {}) {
     host.textContent = '';
     if (typeof mascotLib.paintMascot === 'function' && typeof mascotLib.stillFrame === 'function') {
       try {
-        host.innerHTML = mascotLib.mascotSvg({ width, height, className: 'synabun-mascot asst-still' });
+        host.innerHTML = mascotLib.mascotSvg({ width, height, className: 'synabun-mascot asst-still', eyes: 'rig' });
         const svg = host.firstElementChild;
         mascotLib.paintMascot(svg, mascotLib.stillFrame(pose));
         return svg;
       } catch { host.textContent = ''; }
     }
-    if (!staticGlyph && typeof mascotLib.mascotSvg === 'function') { host.innerHTML = mascotLib.mascotSvg({ width, height }); return null; }
+    if (!staticGlyph && typeof mascotLib.mascotSvg === 'function') { host.innerHTML = mascotLib.mascotSvg({ width, height, eyes: 'rig' }); return null; }
     host.appendChild(el('span', 'asst-still-glyph', glyph));
     return null;
   }
@@ -3400,15 +3574,18 @@ export function createRenderer(transcriptEl, hooks = {}) {
     return n > 0 ? `${via} · ${t(n === 1 ? 'assistant.origin.image' : 'assistant.origin.images', n === 1 ? '1 image' : '{n} images', { n })}` : via;
   }
 
-  function appendUser(text, { images = [], files = [], memories = [], origin = null, imageCount = 0 } = {}) {
-    // The prompt answers what the last turn offered (one of its follow-ups, a retry), or it leaves it behind.
-    settleOffers(String(text ?? ''));
+  function resetPromptState() {
     limitDock.set('brain', null);
     turnFrames = [];
     directRoute = null; // a new prompt is a new task: its own route decides
     lastDirect = null;
     rootScope.kept = null;
     lastErrorText = '';
+  }
+
+  function appendUser(text, { images = [], files = [], memories = [], origin = null, imageCount = 0 } = {}) {
+    settleOffers(String(text ?? ''));
+    resetPromptState();
     const row = el('div', 'asst-msg msg-user');
     const content = el('div', 'asst-msg-content');
     const chips = [];
@@ -3544,7 +3721,7 @@ export function createRenderer(transcriptEl, hooks = {}) {
       return;
     }
     try {
-      const rig = mascotLib.createMascot(host, { width: 112, height: 56, pose: 'think' });
+      const rig = mascotLib.createMascot(host, { width: 112, height: 56, pose: 'think', eyes: 'rig' });
       const face = { still: false, rig, el: rig.el, held: false };
       face.target = { kind: 'working', rig, el: rig.el, hold(on) { face.held = !!on; }, restore() { if (workingFace === face) rig.setPose('think'); } };
       workingFace = face;
@@ -4013,7 +4190,7 @@ export function createRenderer(transcriptEl, hooks = {}) {
       <div class="asst-empty-project" role="group" aria-label="${esc(t('assistant.empty.context', 'Context'))}" hidden></div>`;
     const box = emptyEl.querySelector('.asst-empty-mascot');
     try {
-      const rig = mascotLib.createMascot(box, { width: 280, height: 140, idleVariant: 'hero' });
+      const rig = mascotLib.createMascot(box, { width: 280, height: 140, idleVariant: 'hero', eyes: 'rig' });
       hero = { rig, el: rig.el, box, parked: false, leaving: false, held: false, dock: null, egg: false, leaveTimer: 0 };
       hero.target = heroTarget(hero);
       wireEgg(hero);
@@ -4384,6 +4561,20 @@ export function createRenderer(transcriptEl, hooks = {}) {
       case 'synabun.dispatch_result':
         if (ev.run) upsertRunCard(ev.run, { result: ev.result ?? null });
         return true;
+      case 'assistant:ui_settled':
+        if (ev.state === 'stale' && ev.surfaceId) {
+          const record = forms.get(ev.surfaceId);
+          if (record) { record.stale = true; record.form?.stale(); }
+          for (const card of offers) {
+            if (card.surfaceId !== ev.surfaceId) continue;
+            card.stale();
+            offers.delete(card);
+          }
+        }
+        return true;
+      case 'synabun.ui_action':
+        settleUiAction(ev);
+        return true;
       case 'synabun.user_prompt':
         if ((!silent || replayDraw) && ev.text) userPrompt(String(ev.text), { origin: ev.origin || null, imageCount: ev.images });
         return true;
@@ -4629,6 +4820,8 @@ export function createRenderer(transcriptEl, hooks = {}) {
     limitDock.clear();
     for (const offer of offers) { try { offer.wait?.destroy(); } catch { /* gone */ } }
     offers.clear();
+    for (const record of forms.values()) record.form?.destroy();
+    forms.clear();
     dropAsks();
     lastTextRow = null;
     sealedRows.clear();
@@ -4670,6 +4863,9 @@ export function createRenderer(transcriptEl, hooks = {}) {
     clear,
     destroy: () => { clear(); scrollFollow.destroy(); topGate.cancel(); stageResizes?.disconnect(); limitDock.destroy(); stopFontWatch(); },
     appendUser,
+    settleUiAction,
+    setUiForms,
+    reconcileUiForms,
     appendAssistantMarkdown,
     appendStatus,
     appendError,

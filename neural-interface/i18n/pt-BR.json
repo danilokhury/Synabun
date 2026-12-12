@@ -11062,6 +11062,19 @@
       "unavailable": "Redirecionar precisa reiniciar o servidor; sua mensagem entrou na fila.",
       "emptyText": "Escreva primeiro o que deve mudar."
     },
+    "ui": {
+      "submitted": "Valores enviados",
+      "fallback": "Responda na caixa de mensagem para continuar.",
+      "choose": "Escolher…",
+      "other": "Outro valor",
+      "fieldError": "Confira este campo.",
+      "valueError": "Insira um valor válido.",
+      "invalid": "Confira o formulário e tente novamente.",
+      "sending": "Enviando…",
+      "retry": "Envie novamente quando o assistente estiver pronto.",
+      "expired": "Este formulário expirou.",
+      "busy": "O assistente está ocupado. Envie novamente quando ele terminar."
+    },
     "followups": {
       "title": "Próximos passos",
       "titleMulti": "Suas decisões",

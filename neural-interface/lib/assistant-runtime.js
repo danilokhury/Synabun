@@ -1,4 +1,4 @@
-import { buildAssistantHandoff, providerBinding } from './assistant-continuity.js';
+import { assistantMessageText, buildAssistantHandoff, providerBinding, uiActionText } from './assistant-continuity.js';
 import { OPENCODE_BRAIN_TOOLS } from './assistant-tools.js';
 import { storedToolList, toolListRecord } from './tool-lists.js';
 // ═══════════════════════════════════════════
@@ -14,6 +14,7 @@ import { storedToolList, toolListRecord } from './tool-lists.js';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { createRequire } from 'node:module';
 import { createClaudeBrain } from './assistant-brains/claude.js';
 import { createCodexBrain } from './assistant-brains/codex.js';
 import { createOpenCodeBrain } from './assistant-brains/opencode.js';
@@ -44,7 +45,9 @@ import { proposedPlanText } from './assistant-envelope.js';
 import { clampBrainModes, clampRouteMode, defaultRemotePolicyRegistry, effectiveLevel, isComputerTool, readRegisteredProjects, remoteBrainLimited, remoteComputerDenial, remoteComputerUse, remoteToolDenial, runExceedsPolicy } from './remote-policy.js';
 import { browserToolDenial } from './browser-tool-policy.js';
 import { browserPolicyRoots } from './browser-policy-roots.js';
-import { stripFollowups } from '../public/shared/assistant/asst-followups.js';
+import { confirmSet, followupAction, followupMessage, splitFollowups, stripFollowups } from '../public/shared/assistant/asst-followups.js';
+import { splitUiBlocks, stripUiBlocks, validateUiSubmission, validUiError, UI_LIMITS } from '../public/shared/assistant/asst-ui-catalog.js';
+import { scanUiFences } from '../public/shared/assistant/asst-ui-protocol.js';
 import { readJsonStrict } from './rulesets/fs-safe.js';
 import { redactTerminalSecrets } from './terminal-token-redaction.js';
 import { readSafeShellOutputPage } from './opencode-shell-read.js';
@@ -80,6 +83,7 @@ export function budgetStamp(setting, money = null) {
   };
 }
 const usd = (value) => `$${(Number(value) || 0).toFixed(2)}`;
+const require = createRequire(import.meta.url);
 const TRANSCRIPT_EVENT_TYPES = new Set(['assistant', 'user', 'result', 'system']);
 // Below the autonomous level a remote session's brain asks before any tool the
 // read-only classifier would refuse. These stay unasked: questions and plans (they reach
@@ -470,12 +474,13 @@ export function createAssistantRuntime({
     persistTimer = setTimeout(() => { persistTimer = null; write(); }, 300);
     persistTimer.unref?.();
   }
-  function appendTranscript(id, entry) {
+  function appendTranscript(id, entry, { required = false } = {}) {
     try {
       const path = transcriptPath(id);
       mkdirSync(dirname(path), { recursive: true });
       appendFileSync(path, JSON.stringify(entry) + '\n', 'utf8');
-    } catch {}
+      return true;
+    } catch (error) { if (required) throw error; return false; }
   }
   function readTranscript(id, limit = 400) {
     const path = transcriptPath(id);
@@ -1503,6 +1508,142 @@ export function createAssistantRuntime({
       if (rows.length) saveMeter(live, { force: true });
     });
   }
+  function brainMessage(event) {
+    return event?.type === 'assistant' && !event.error && !event.parent_tool_use_id && !event.message?.parent_tool_use_id &&
+      (!event.message?.role || event.message.role === 'assistant');
+  }
+  function formsEnabled(live) { return config.uiForms !== false && !isPhoneSession(live); }
+
+  function offerDigest(sessionId, messageId, value) {
+    return createHash('sha256').update(JSON.stringify([sessionId, messageId, value])).digest('hex').slice(0, 24);
+  }
+  // One reader reconstructs the exact offers the hosts saw from server-stamped messages
+  // and receipts. Unstamped historical/provider text can never acquire action authority.
+  function restoreOffers(live) {
+    if (live.uiForms) return;
+    live.uiForms = new Map();
+    live.uiTurnForms = new Map(); // provider message + envelope digest → issued instance ID
+    live.followup = null;
+    const retired = new Set();
+    for (const { packet } of readTranscript(live.record.id, Infinity)) {
+      const ev = packet?.event;
+      if (ev?.type === 'synabun.ui_action') {
+        live.lastUiAction = ev;
+        retired.add(ev.surfaceId);
+        live.uiForms.delete(ev.surfaceId);
+      }
+      if (['synabun.user_prompt', 'synabun.ui_action', 'synabun.continuation'].includes(ev?.type)) {
+        live.followup = null;
+        live.uiTurnForms.clear();
+        for (const [id, surface] of live.uiForms) {
+          if (surface.presentation === 'ask') { retired.add(id); live.uiForms.delete(id); }
+        }
+      }
+      if (packet?.type === 'assistant:ui_settled') {
+        retired.add(packet.surfaceId);
+        live.uiForms.delete(packet.surfaceId);
+        if (live.followup?.id === packet.surfaceId) live.followup = null;
+      }
+      if (!brainMessage(ev)) continue;
+      if (typeof ev.followupId === 'string' && ev.followupId.startsWith(`fu-${live.record.turns}-`)) {
+        const set = splitFollowups(assistantMessageText(ev.message)).block;
+        if (set) live.followup = { id: ev.followupId, set };
+      }
+      if (!formsEnabled(live) || !Array.isArray(ev.uiSurfaces) || !ev.uiSurfaces.length) continue;
+      const blocks = splitUiBlocks(assistantMessageText(ev.message)).blocks;
+      const offers = new Map();
+      for (const block of blocks) block.surfaces.forEach((surface, i) => {
+        offers.set(surface.surfaceId, { surface, envelope: block.envelopes[i] });
+      });
+      for (const stamp of ev.uiSurfaces) {
+        if (typeof stamp?.surfaceId !== 'string' || !/^ui-[0-9]+-[0-9a-f]{24}$/.test(stamp.surfaceId) ||
+          (stamp.state !== undefined && stamp.state !== 'stale')) continue;
+        const offer = offers.get(stamp.declaredId);
+        if (!offer) continue;
+        if (stamp.state === 'stale') retired.add(stamp.surfaceId);
+        if (!retired.has(stamp.surfaceId)) live.uiForms.set(stamp.surfaceId, offer.surface);
+        if (stamp.surfaceId.startsWith(`ui-${live.record.turns}-`)) {
+          const key = offerDigest(live.record.id, ev.uuid || ev.message?.id || '', offer.envelope);
+          live.uiTurnForms.set(key, stamp.surfaceId);
+        }
+      }
+    }
+  }
+  function currentFollowup(live) { restoreOffers(live); return live.followup; }
+  function settleStale(live, surfaceId) {
+    const at = iso(now());
+    const packet = { type: 'assistant:ui_settled', surfaceId, state: 'stale', at };
+    appendTranscript(live.record.id, { at, packet }, { required: true });
+    live.uiForms.delete(surfaceId);
+    if (live.followup?.id === surfaceId) live.followup = null;
+    sendToSockets(live, packet);
+  }
+  function expireAsks(live, { followups = true } = {}) {
+    restoreOffers(live);
+    if (followups && live.followup) settleStale(live, live.followup.id);
+    for (const [id, surface] of live.uiForms) if (surface.presentation === 'ask') settleStale(live, id);
+  }
+  function noteUiError(live, error) {
+    live.lastUiError = { ...error, turnSeq: live.record.turns };
+    log('assistant:ui-validation', `${live.record.id} ${live.record.brain.provider}/${live.record.brain.model || 'default'} ${error.code} at ${error.path}`);
+  }
+  function stampOffers(live, incoming) {
+    const event = { ...incoming };
+    delete event.followupId;
+    delete event.uiSurfaces;
+    if (!brainMessage(event)) return event;
+    const text = assistantMessageText(event.message);
+    const set = splitFollowups(text).block;
+    const blocks = formsEnabled(live) ? splitUiBlocks(text).blocks : [];
+    if (!set && !blocks.length) return event;
+    restoreOffers(live);
+    const messageId = event.uuid || event.message?.id || '';
+    const stamped = [];
+    let lastAskAt = -1;
+    for (const block of blocks) {
+      if (block.error) { noteUiError(live, block.error); continue; }
+      const entries = block.surfaces.map((surface, i) => ({ key: offerDigest(live.record.id, messageId, block.envelopes[i]), surface }));
+      if (live.uiTurnForms.size + entries.filter(({ key }) => !live.uiTurnForms.has(key)).length > UI_LIMITS.perTurn) {
+        noteUiError(live, { code: 'LIMIT_EXCEEDED', path: '/createSurface', message: 'At most three forms per turn.' });
+        continue;
+      }
+      for (const { key, surface } of entries) {
+        let id = live.uiTurnForms.get(key);
+        if (!id) {
+          // A CLI wakeup may repeat a provider message ID without advancing record.turns.
+          // Every new issuance gets a fresh ID so an old click can never match it.
+          id = `ui-${live.record.turns}-${randomBytes(12).toString('hex')}`;
+          if (surface.presentation === 'ask') expireAsks(live);
+          if (live.uiForms.size >= 12) {
+            const oldestStatus = [...live.uiForms].find(([, form]) => form.presentation === 'status');
+            settleStale(live, oldestStatus?.[0] || live.uiForms.keys().next().value);
+          }
+          live.uiForms.set(id, surface);
+          live.uiTurnForms.set(key, id);
+        }
+        if (surface.presentation === 'ask') lastAskAt = block.start;
+        stamped.push({ surfaceId: id, declaredId: surface.surfaceId });
+      }
+    }
+    if (set) {
+      let followupAt = Infinity;
+      if (lastAskAt >= 0) {
+        const fences = scanUiFences(text.replace(/\r\n?/g, '\n'));
+        followupAt = (fences.findLast(f => f.lang === 'synabun-followups') || fences.at(-1)).start;
+      }
+      if (followupAt > lastAskAt) {
+        expireAsks(live, { followups: false });
+        event.followupId = `fu-${live.record.turns}-${offerDigest(live.record.id, messageId || randomUUID(), set)}`;
+        live.followup = { id: event.followupId, set };
+      }
+    }
+    if (stamped.length) event.uiSurfaces = stamped.map(stamp => live.uiForms.has(stamp.surfaceId) ? stamp : { ...stamp, state: 'stale' });
+    return event;
+  }
+  function uiReattach(live) {
+    restoreOffers(live);
+    return { openUiSurfaceIds: [...live.uiForms.keys()], ...(live.lastUiAction && { lastUiAction: live.lastUiAction }) };
+  }
   function onBrainPacket(live, packet) {
     if (!packet || typeof packet !== 'object') return;
     // What a brain says reaches sockets, the transcript and observers only scrubbed of SynaBun's run secrets: its own
@@ -1514,7 +1655,11 @@ export function createAssistantRuntime({
     // The brain's list was replaced (another provider conversation): every open panel gets the list it has now.
     if (packet.type === 'assistant:shells') { sendShells(live); return; }
     if (packet.type === 'event') {
-      const event = packet.event || {};
+      let event = packet.event || {};
+      if (event.type === 'assistant') {
+        event = stampOffers(live, event);
+        packet = { ...packet, event };
+      }
       // The usage limit comes with every response: the session keeps its state and says so when
       // it changes (assistant:limit). The event itself goes to no socket, buffer or observer.
       if (event.type === 'rate_limit_event') { setLimit(live, limitNotice(event.rate_limit_info, now())); return; }
@@ -1546,10 +1691,19 @@ export function createAssistantRuntime({
         if (live.planTurn) live.planText = planTurnText(event);
         // The reply the user's next message answers (context for the learning loop; a subagent's result is not it).
         // The follow-ups block is the panel's buttons, not words of the reply.
-        if (typeof event.result === 'string' && event.result.trim() && !event.parent_tool_use_id) live.lastReply = clip(stripFollowups(event.result), 600);
+        if (typeof event.result === 'string' && event.result.trim() && !event.parent_tool_use_id) live.lastReply = clip(stripUiBlocks(stripFollowups(event.result)), 600);
         touch(live);
       }
-      if (TRANSCRIPT_EVENT_TYPES.has(event.type) && !(event.type === 'system' && event.subtype !== 'init')) appendTranscript(id, { at: iso(now()), packet });
+      if (TRANSCRIPT_EVENT_TYPES.has(event.type) && !(event.type === 'system' && event.subtype !== 'init')) {
+        const saved = appendTranscript(id, { at: iso(now()), packet });
+        if (!saved && event.uiSurfaces?.length && event.type === 'assistant') {
+          // Keep the prose visible if disk is full. An offer needs a journal entry
+          // before any client may submit it or display its controls as actionable.
+          for (const { surfaceId } of event.uiSurfaces) live.uiForms.delete(surfaceId);
+          delete event.uiSurfaces;
+          log('assistant:ui-journal', `${id}: the dispatch form could not be saved`);
+        }
+      }
     }
     // A remote session's computer tool asking for permission: the turn's one request, never a generic card.
     if (packet.type === 'control_request' && computerControlRequest(live, packet)) return;
@@ -1596,6 +1750,8 @@ export function createAssistantRuntime({
     }
     // The CLI began a turn on its own (a background agent finished, a wakeup fired).
     if (packet.type === 'turn_started' && !live.running) {
+      expireAsks(live);
+      live.uiTurnForms.clear();
       // A turn the CLI started itself is a new turn for the route gate too.
       const priorGate = live.gate?.snapshot();
       live.gate?.startTurn({ open: priorGate?.state === 'open' && priorGate.taskId === live.record.taskId, taskId: live.record.taskId, cli: true });
@@ -2217,6 +2373,7 @@ export function createAssistantRuntime({
     live.budgetStampKey = budgetStamp(budgetSetting, money).key;
     return buildAssistantPersona({
       assistantSessionId: live.record.id,
+      uiForms: formsEnabled(live),
       brain,
       project: live.record.project || 'global',
       toolPrefix: brain.provider === 'claude-code' ? 'mcp__SynaBun__' : 'SynaBun_',
@@ -2558,7 +2715,7 @@ export function createAssistantRuntime({
       // still on its way to the brain (prompts reach it in the order they came),
       // and while a Codex / OpenCode brain is mid-turn.
       if (live.closing) return refuse(live, 'SESSION_ENDED', 'This assistant session is closing.', { request: options.request });
-      const reserved = workReserved(live)
+      const reserved = (options.uiAction && sessionBusy(live) ? BUSY_MESSAGE : null) || workReserved(live)
         || (live.prompting !== null ? 'Another message is still on its way to the assistant; send this after it.' : null)
         || (live.running && live.brainProvider !== 'claude-code' ? BUSY_MESSAGE : null);
       if (reserved) return refuse(live, 'ASSISTANT_BUSY', reserved, { request: options.request });
@@ -2589,7 +2746,7 @@ export function createAssistantRuntime({
   // `offerPlan`: a system turn that revises a plan still ends with a plan card.
   // `work`: the scheduler entry this system turn is; `request`: { id, reply } of a
   // prompt a socket sent (refuse); `turnGen`: the generation runQuery entered in.
-  async function runTurn(live, { text, images = [], cwd = null, model = null, effort = null, permissionMode = null, planMode = null, system = false, taskId = null, turnModel = null, turnEffort = null, gateOpen = false, gateCarry = false, gateDecided = null, origin = null, authority = null, untrusted = false, offerPlan = false, work = null, request = null, turnGen = live.gen, computerRoutes = null, typed = null, greetingId = null } = {}) {
+  async function runTurn(live, { text, images = [], cwd = null, model = null, effort = null, permissionMode = null, planMode = null, system = false, taskId = null, turnModel = null, turnEffort = null, gateOpen = false, gateCarry = false, gateDecided = null, origin = null, authority = null, untrusted = false, offerPlan = false, work = null, request = null, turnGen = live.gen, computerRoutes = null, typed = null, greetingId = null, uiAction = null } = {}) {
     const prompt = String(text || '').trim();
     if (!prompt && !(Array.isArray(images) && images.length)) return refuse(live, 'EMPTY_PROMPT', 'No prompt provided', { packet: { type: 'error', message: 'No prompt provided' }, request });
     // The scheduler's turn goes once a Stop, the session closing or a newer
@@ -2688,7 +2845,7 @@ export function createAssistantRuntime({
         return refuse(live, 'REMOTE_GATE_MISSING', 'SynaBun could not load its safety plugin into OpenCode, so this WhatsApp conversation does not run on it. Switch the WhatsApp brain to Claude, or restart SynaBun and try again.', { request });
       }
     }
-    if (live.running && live.brainProvider !== 'claude-code') {
+    if (live.running && (uiAction || live.brainProvider !== 'claude-code')) {
       return refuse(live, 'ASSISTANT_BUSY', BUSY_MESSAGE, { packet: { type: 'error', message: BUSY_MESSAGE, code: 'ASSISTANT_BUSY' }, request });
     }
     let finalText = prompt;
@@ -2702,7 +2859,7 @@ export function createAssistantRuntime({
       const promptPacket = { type: 'event', event: { type: 'synabun.user_prompt', text: prompt, images: images.length, ...(origin && origin !== 'ui' ? { origin: String(origin) } : {}) } };
       // The chat starts with its first human prompt: from here on the session is stored and listed.
       startChat(live);
-      appendTranscript(live.record.id, { at: iso(now()), packet: promptPacket });
+      if (!uiAction) appendTranscript(live.record.id, { at: iso(now()), packet: promptPacket });
       if (origin && origin !== 'ui') sendToSockets(live, promptPacket);
       if (live.brainProvider !== 'claude-code' && memory?.recallForPrompt) {
         let recalled = null;
@@ -2796,6 +2953,25 @@ export function createAssistantRuntime({
     }
     // The last check: from here on the turn is the brain's.
     if (cancelled()) return dropTurn(live, request);
+    if (uiAction) {
+      if (currentFollowup(live)?.id !== uiAction.surfaceId && !live.uiForms.has(uiAction.surfaceId)) return refuse(live, 'STALE_SURFACE', 'This form has expired.', { request });
+      const at = iso(now());
+      const event = { type: 'synabun.ui_action', ...uiAction, at, origin: 'ui' };
+      appendTranscript(live.record.id, { at, packet: { type: 'event', event } }, { required: true });
+      live.lastUiAction = event;
+      live.uiForms.delete(event.surfaceId);
+      sendToSockets(live, { type: 'assistant:ui_settled', state: 'answered', surfaceId: event.surfaceId, action: event, at, origin: 'ui' });
+      const contextLine = event.declaredId ? '' : `\n${JSON.stringify(event.context)}`;
+      finalText = `[SynaBun UI Action] surface=${event.declaredId || event.surfaceId} action=${event.actionName}${contextLine}\n\n${finalText}`;
+    }
+    expireAsks(live, { followups: system });
+    live.followup = null;
+    live.uiTurnForms.clear();
+    if (live.lastUiError) {
+      const { code, path, message } = live.lastUiError;
+      finalText = `[SynaBun UI Notice] Previous synabun-ui block failed validation (${code} at ${path}: ${message}).\n\n${finalText}`;
+      live.lastUiError = null;
+    }
     // A route continuation starts: before any of its output, every host and observer hears where the
     // prompt it carries on came from (the WhatsApp bridge answers the chat that started the task).
     // It stays a system turn: no user_prompt, no new request cycle, nothing granted (computer use asks).
@@ -3899,7 +4075,7 @@ export function createAssistantRuntime({
     const receive = (msg) => handleClientMessage(live, ws, msg).catch((error) => {
       log('assistant:ws-error', error?.message || String(error));
       // A prompt that failed to start carries its request id back: the panel restores its text.
-      const requestId = msg?.type === 'query' && msg.request_id ? { request_id: String(msg.request_id) } : {};
+      const requestId = ['query', 'ui_action'].includes(msg?.type) && msg.request_id ? { request_id: String(msg.request_id) } : {};
       try { ws.send(JSON.stringify({ type: 'error', code: error?.code || undefined, message: error?.message || String(error), ...requestId })); } catch {}
     });
     // A close still disposing the brain: this socket attaches once it is over (the
@@ -3931,7 +4107,7 @@ export function createAssistantRuntime({
     if (live.record.status === 'ended') { live.record.status = 'idle'; if (mailboxCount(live)) scheduleMailbox(live, 0); }
     const engine = live.brain ? { type: 'engine', engine: live.brainProvider === 'claude-code' ? 'sdk' : live.brainProvider, brain: live.brainProvider, sdkVersion } : { type: 'engine', engine: 'assistant', brain: live.record.brain.provider, sdkVersion };
     try { ws.send(JSON.stringify(engine)); } catch {}
-    try { ws.send(JSON.stringify({ type: 'assistant:session', session: view(live), reason: 'attached' })); } catch {}
+    try { ws.send(JSON.stringify({ type: 'assistant:session', session: view(live), reason: 'attached', followupActions: true, uiForms: formsEnabled(live) })); } catch {}
     if (usage) try { ws.send(JSON.stringify({ type: 'assistant:usage', ...usageView(live.record.id) })); } catch {}
     // The session budget and its split as they are now.
     try { const budgetNow = sessionMoney(live.record.id); if (budgetNow) ws.send(JSON.stringify({ type: 'assistant:budget', sessionId: live.record.id, reason: 'attached', budget: budgetNow })); } catch {}
@@ -3940,7 +4116,7 @@ export function createAssistantRuntime({
     // The shell commands of the brain's tool calls as they are now (an empty list ends what this panel still follows).
     sendShells(live, [ws]);
     const replay = live.buffer.splice(0, live.buffer.length);
-    try { ws.send(JSON.stringify({ type: 'reattach_result', ok: true, sessionId: live.record.id, running: live.running, replayed: replay.length })); } catch {}
+    try { ws.send(JSON.stringify({ type: 'reattach_result', ok: true, sessionId: live.record.id, running: live.running, ...uiReattach(live), replayed: replay.length })); } catch {}
     for (const packet of replay) { try { ws.send(JSON.stringify(packet)); } catch {} }
     for (const pending of live.pendingControls.values()) { try { ws.send(JSON.stringify(pending)); } catch {} }
     // Route and clarify cards live in the router / clarifier, not the brain: replay the open ones.
@@ -3954,6 +4130,52 @@ export function createAssistantRuntime({
   async function handleClientMessage(live, ws, msg) {
     const reply = (packet) => { try { ws.send(JSON.stringify(packet)); } catch {} };
     switch (msg.type) {
+      case 'ui_error': {
+        restoreOffers(live);
+        const surface = live.uiForms.get(msg.surfaceId);
+        if (!surface) return;
+        const times = (live.uiErrorTimes || []).filter(t => now() - t < 60_000);
+        if (times.length >= 30) return;
+        live.uiErrorTimes = [...times, now()];
+        if (!validUiError(msg.error, surface.surfaceId)) return;
+        // The socket's diagnostic text is untrusted. It never enters the brain's prompt.
+        log('assistant:ui-client-error', `${live.record.id} ${msg.surfaceId}`);
+        return;
+      }
+      case 'ui_action': {
+        const request = { id: typeof msg.request_id === 'string' ? msg.request_id.slice(0, 128) : null, reply };
+        const times = (live.uiActionTimes || []).filter(t => now() - t < 10_000);
+        if (times.length >= 10) return refuse(live, 'RATE_LIMITED', 'Too many actions. Try again shortly.', { request });
+        times.push(now());
+        live.uiActionTimes = times;
+        const offer = currentFollowup(live);
+        const form = live.uiForms.get(msg.surfaceId);
+        if (form && formsEnabled(live)) {
+          if (!request.id || msg.request_id.length > 128) return refuse(live, 'VALIDATION_FAILED', 'Expected a request ID.', { request });
+          const checked = validateUiSubmission(form, msg.action, msg.values);
+          if (!checked.ok) return refuse(live, checked.error.code, checked.error.message, { request });
+          const { name, sourceComponentId, context } = checked.action;
+          const uiAction = { surfaceId: msg.surfaceId, declaredId: form.surfaceId, actionName: name, sourceComponentId, context, displayText: checked.displayText };
+          await runQuery(live, { text: uiActionText(uiAction), origin: 'ui', request, uiAction });
+          return;
+        }
+        if (!offer?.set || msg.surfaceId !== offer.id) return refuse(live, 'UNKNOWN_SURFACE', 'This response is no longer available.', { request });
+        const raw = msg.action;
+        const action = followupAction(offer.set, raw?.context?.indices, raw?.context?.text);
+        if (!action || (raw.surfaceId != null && raw.surfaceId !== offer.id) || raw.name !== action.name || raw.sourceComponentId !== action.sourceComponentId) {
+          return refuse(live, 'VALIDATION_FAILED', 'Invalid follow-up selection.', { request });
+        }
+        let set = offer.set;
+        if (set.style === 'confirm' && set.items.length === 1) {
+          const words = require(msg.locale === 'pt-BR' ? '../i18n/pt-BR.json' : '../i18n/en.json').assistant.followups;
+          set = confirmSet(set, { label: words.hold, send: words.holdSend });
+        }
+        const text = action.context.text || followupMessage(set, action.context.indices);
+        await runQuery(live, { text, origin: 'ui', request, uiAction: {
+          surfaceId: offer.id, actionName: action.name, sourceComponentId: action.sourceComponentId, context: action.context, displayText: text,
+        } });
+        return;
+      }
       case 'query': {
         // `request_id`: the panel's id for this prompt. A refusal reaches this socket
         // alone and carries it back, so this panel (only) puts the text back.
@@ -4052,7 +4274,7 @@ export function createAssistantRuntime({
         if (msg.windowId) live.record.windowId = msg.windowId;
         return;
       case 'reattach':
-        try { ws.send(JSON.stringify({ type: 'reattach_result', ok: true, sessionId: live.record.id, running: live.running })); } catch {}
+        try { ws.send(JSON.stringify({ type: 'reattach_result', ok: true, sessionId: live.record.id, running: live.running, ...uiReattach(live) })); } catch {}
         // The panel draws route and clarify cards only from control_request packets (deduped by request_id).
         for (const card of router?.pendingCards?.(live.record.id) || []) { try { ws.send(JSON.stringify(card)); } catch {} }
         for (const card of clarifier?.pendingCards?.(live.record.id) || []) { try { ws.send(JSON.stringify(card)); } catch {} }
@@ -4275,6 +4497,7 @@ export function createAssistantRuntime({
     const entries = readTranscript(live.record.id, 200);
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const event = entries[i]?.packet?.event;
+      if (event?.type === 'synabun.ui_action') return uiActionText(event);
       if (event?.type === 'synabun.user_prompt' && event.text) return String(event.text);
     }
     return '';
@@ -4288,7 +4511,7 @@ export function createAssistantRuntime({
     const entries = readTranscript(live.record.id, 200);
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const event = entries[i]?.packet?.event;
-      if (event?.type === 'synabun.user_prompt') return event.origin ? String(event.origin) : 'ui';
+      if (event?.type === 'synabun.ui_action' || event?.type === 'synabun.user_prompt') return event.origin ? String(event.origin) : 'ui';
     }
     return null;
   }

@@ -5,8 +5,8 @@
 // Drives the existing `handleCodexSkinWebSocket` (accounts, thread lifecycle,
 // approvals, MCP pins, rate limits) through a virtual socket, speaking the
 // sidepanel protocol with a fixed ownership envelope. Packets coming back are
-// translated into the unified envelope; the persona rides as
-// `developerInstructions` on every query (collaborationMode.settings).
+// translated into the unified envelope. New and resumed threads receive the
+// persona as developer instructions. Each query also carries its collaboration mode.
 
 import { randomUUID } from 'node:crypto';
 import { createVirtualSocket } from '../virtual-socket.js';
@@ -132,7 +132,7 @@ export function createCodexBrain({ session, sink, deps = {}, persona = '' } = {}
       translator.handle(packet);
     },
   });
-  deps.handleCodexSkinWebSocket(socket);
+  deps.handleCodexSkinWebSocket(socket, { assistantPersona: persona });
   const send = (message) => socket.receive({ ...message, sessionId: ownerSessionId, connectionEpoch });
   // A query: busy from before it is sent (a refusal may come back at once) until its turn ends or Codex refuses it.
   const sendQuery = (message) => {

@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createTypeSafeMetrics } from './typesafe-metrics.js';
 import { beginActivity } from './loop-stall.js';
 import { retrieveMemory, compactRecall, excerpt, estimateTokens } from '../../mcp-server/dist/services/memory-retrieval.js';
 import { getDb, updatePayload, softDeleteMemory } from '../../mcp-server/dist/services/sqlite.js';
@@ -16,7 +17,7 @@ import {
 } from '../../mcp-server/dist/services/typesafe.js';
 import {
   typesafeConfig, invalidateTypeSafeConfig, mutateTypeSafeConfig, validateTypeSafeConfigPatch, surfaceConfig,
-  readTypeSafeLog, typesafeLogCount, typesafeLogStats, typesafeSessions, annotateTypeSafeLog, cleanSessionId, redactCredentials,
+  readTypeSafeLog, typesafeSessions, annotateTypeSafeLog, cleanSessionId, redactCredentials,
   SURFACES, SURFACE_META, ORIGINS, KNOWN_MODELS, DEFAULT_BASE_URL,
 } from '../../mcp-server/dist/services/typesafe-config.js';
 import { noteEdit, takeStaleVerdicts, flushEditChecks } from '../../mcp-server/dist/services/edit-stale.js';
@@ -25,7 +26,7 @@ import { browserAssistView, resetBrowserAssistCounters } from '../../mcp-server/
 import { runBrowserBench, recordBrowserBenchRun } from '../../mcp-server/dist/services/browser-bench.js';
 import { desktopAssistView, resetDesktopAssistCounters } from '../../mcp-server/dist/services/desktop-assist-gate.js';
 import { runDesktopBench, recordDesktopBenchRun } from '../../mcp-server/dist/services/desktop-bench.js';
-import { backfillStatus, controlBackfill, judgedCoverage } from '../../mcp-server/dist/services/memory-judge-backfill.js';
+import { backfillStatus, applyBackfillAction } from '../../mcp-server/dist/services/memory-judge-backfill.js';
 import { runBench, recordBenchRun, BENCH_SURFACES } from '../../mcp-server/dist/services/typesafe-bench.js';
 
 // Whether this process was launched from a shell that exported the key. A
@@ -36,8 +37,15 @@ const LAUNCH_SHELL_KEY = process.env.TYPESAFE_API_KEY?.trim() || null;
 
 const EMPTY_SURFACE_METRICS = { calls: 0, hits: 0, failures: 0, cached: 0, skipped: 0, inputTokens: 0, outputTokens: 0, totalMs: 0, avgMs: 0 };
 
+const metrics = createTypeSafeMetrics();
+
+async function currentBackfill() {
+  return backfillStatus(await metrics.backfill(getDb()));
+}
+
 /** Everything the Judgments tab renders, in one shape. Never includes the key. */
-export function typesafeConfigView() {
+export async function typesafeConfigView() {
+  const { counts, logStats, logCount, active } = await metrics.config(getDb());
   invalidateTypeSafeConfig();
   const cfg = typesafeConfig();
   const key = typesafeKeyInfo();
@@ -58,14 +66,10 @@ export function typesafeConfigView() {
     benchRunAt: cfg.benchRunAt, bench: cfg.bench,
     browserAssist: browserAssistView(cfg),
     desktopAssist: desktopAssistView(cfg),
-    surfaces, stats, backfill: backfillStatus(), coverage: judgedCoverage(), logCount: typesafeLogCount(),
-    logStats: typesafeLogStats(), origins: [...ORIGINS], supersessions: { active: activeSupersessionCount() },
+    surfaces, stats, backfill: backfillStatus(counts), coverage: counts.coverage, logCount,
+    logStats, origins: [...ORIGINS], supersessions: { active },
     updatedAt: cfg.updatedAt,
   };
-}
-
-function activeSupersessionCount() {
-  try { return Number(getDb().prepare("SELECT count(*) AS n FROM memory_relations WHERE kind='supersedes' AND automatic=1 AND active=1").get()?.n || 0); } catch { return 0; }
 }
 
 /**
@@ -470,10 +474,10 @@ export function createMemoryApi({ heartbeat = ()=>{}, invalidate = ()=>{}, retri
   const fail = (res, error, status = 400) => res.status(status).json({ ok: false, error: error?.message || String(error) });
 
   // ── TypeSafe / Jev settings ──────────────────────────────────────────────
-  router.get('/typesafe/config', (_req, res) => {
-    try { res.json(typesafeConfigView()); } catch (error) { fail(res, error, 500); }
+  router.get('/typesafe/config', async (_req, res) => {
+    try { res.json(await typesafeConfigView()); } catch (error) { fail(res, error, 500); }
   });
-  router.put('/typesafe/config', (req, res) => {
+  router.put('/typesafe/config', async (req, res) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const { apiKey, ...rest } = body;
@@ -496,7 +500,7 @@ export function createMemoryApi({ heartbeat = ()=>{}, invalidate = ()=>{}, retri
       // (judged importance, safe auto-heal) must not be judged against a copy
       // that can be three seconds older than a bench another process recorded.
       if (Object.keys(rest).length) mutateTypeSafeConfig(current => validateTypeSafeConfigPatch(rest, current));
-      res.json(typesafeConfigView());
+      res.json(await typesafeConfigView());
     } catch (error) { fail(res, error); }
   });
   router.post('/typesafe/test', async (_req, res) => {
@@ -520,18 +524,22 @@ export function createMemoryApi({ heartbeat = ()=>{}, invalidate = ()=>{}, retri
   router.post('/typesafe/cache/clear', (_req, res) => { clearTypeSafeCache(); res.json({ ok: true, stats: typesafeStats() }); });
   router.post('/typesafe/metrics/reset', (_req, res) => { resetTypeSafeMetrics(); resetBrowserAssistCounters(); resetDesktopAssistCounters(); res.json({ ok: true, stats: typesafeStats() }); });
 
-  router.post('/typesafe/backfill', (req, res) => {
+  router.post('/typesafe/backfill', async (req, res) => {
     try {
       const { action, limit, project, confirm } = req.body || {};
       if (!['estimate', 'start', 'pause', 'resume', 'cancel'].includes(action)) throw new Error('action must be estimate, start, pause, resume or cancel.');
       const opts = { limit: limit === undefined || limit === null || limit === '' ? null : Number(limit), project: project ? String(project).trim() || null : null };
       if (opts.limit !== null && (!Number.isInteger(opts.limit) || opts.limit < 1)) throw new Error('limit must be a positive integer.');
       if (action === 'start' && confirm !== true) throw new Error('Start requires confirm:true after reviewing the estimate.');
-      res.json({ ok: true, backfill: controlBackfill(action, opts) });
+      const db = getDb();
+      const coverage = action === 'cancel' ? await metrics.coverage(db) : undefined;
+      applyBackfillAction(action, opts, coverage);
+      const counts = await metrics.afterChange(db, coverage);
+      res.json({ ok: true, backfill: backfillStatus(counts) });
     } catch (error) { fail(res, error); }
   });
-  router.get('/typesafe/backfill/status', (_req, res) => {
-    try { res.json({ ok: true, backfill: backfillStatus() }); } catch (error) { fail(res, error, 500); }
+  router.get('/typesafe/backfill/status', async (_req, res) => {
+    try { res.json({ ok: true, backfill: await currentBackfill() }); } catch (error) { fail(res, error, 500); }
   });
 
   let benchRunning = null;
@@ -590,7 +598,7 @@ export function createMemoryApi({ heartbeat = ()=>{}, invalidate = ()=>{}, retri
     } catch (error) { fail(res, error); }
   });
 
-  router.get('/typesafe/log', (req, res) => {
+  router.get('/typesafe/log', async (req, res) => {
     try {
       const q = req.query || {};
       const str = key => (q[key] ? String(q[key]) : undefined);
@@ -598,7 +606,7 @@ export function createMemoryApi({ heartbeat = ()=>{}, invalidate = ()=>{}, retri
         limit: Number(q.limit) || 50, surface: str('surface'), origin: str('origin'), entityId: str('entity'), before: str('before'),
         sessionId: str('session'), project: str('project'), after: str('after'), order: q.order === 'asc' ? 'asc' : 'desc',
       });
-      res.json({ ok: true, rows, total: typesafeLogCount() });
+      res.json({ ok: true, rows, total: await metrics.count(getDb()) });
     } catch (error) { fail(res, error, 500); }
   });
   // Sessions that asked for judgments: the Coding sessions view.
@@ -760,8 +768,8 @@ export function createMemoryApi({ heartbeat = ()=>{}, invalidate = ()=>{}, retri
     } catch (error) { fail(res, error); }
   });
 
-  router.get('/memory-maintenance',(_req,res)=>{
-    try { res.json({ ...maintenanceStatus(), backfill: backfillStatus() }); } catch (error) { fail(res, error, 500); }
+  router.get('/memory-maintenance',async (_req,res)=>{
+    try { res.json({ ...maintenanceStatus(), backfill: await currentBackfill() }); } catch (error) { fail(res, error, 500); }
   });
   router.post('/memory-maintenance',(req,res)=>{
     try {
