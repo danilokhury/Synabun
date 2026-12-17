@@ -147,7 +147,24 @@ export function createAgentsApi({ fetch: fetchFn = (...args) => globalThis.fetch
     exportAll: ({ scope = null, project = null } = {}) => send('GET', `${base}/export${queryString({ scope, project })}`),
     resolve: (ref, cwd = null) => send('GET', `${base}/resolve${queryString({ ref, cwd })}`),
     runs: async (key, { limit = 50 } = {}) => send('GET', agentUrl(key, '/runs', { limit })),
-    workRuns: () => send('GET', '/api/assistant/runs?limit=500'),
+    inboxState: () => send('GET', `${base}/inbox-state`),
+    updateInbox: (action, items) => send('PATCH', `${base}/inbox-state`, { body: { action, items } }),
+    worker: runId => send('GET', `/api/assistant/runs/${encodeURIComponent(runId)}`),
+    comparison: (id, preview) => send('GET', teamUrl(id, '/comparison') + queryString({ target: preview.targetHead, integration: preview.integrationHead })),
+    async workRuns(paged = false) {
+      const runs = new Map();
+      let afterRunId;
+      do {
+        const page = await send('GET', '/api/assistant/runs' + queryString({ limit: 500, view: paged ? 'studio' : null, afterRunId }));
+        if (!Array.isArray(page.runs)) throw new AgentsApiError('Invalid worker list');
+        const size = runs.size;
+        for (const run of page.runs) runs.set(run.runId, run);
+        if (page.runs.length < 500) return { runs: [...runs.values()], capped: false };
+        if (!paged || runs.size === size) break;
+        afterRunId = page.runs.at(-1).runId;
+      } while (afterRunId);
+      return { runs: [...runs.values()], capped: true };
+    },
     async answerWorkerQuestion(runId, requestId, response) {
       try {
         return await send('POST', `/api/assistant/runs/${encodeURIComponent(runId)}/permission`, {

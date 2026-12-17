@@ -1,3 +1,21 @@
+# SynaBun v.2.5.2
+
+SynaBun no longer freezes for half a minute when a Claude Code session starts, and Agents Studio is reorganised around what you need to do next. Money protection is now one switch you control in Settings and in Browser Bridge, which also checks every click it makes, and SynaBun reads X again after X changed its layout.
+
+## ✨ New
+
+- **Agents Studio, reorganised.** The Studio now has Inbox, Running, Agents, Teams and History. The Inbox puts questions and permission requests that are blocking a worker first, then work waiting for you to accept, then reports, and every row has one clear action. Reports open in a new dialog that says how the run ended in plain words and lists the next steps first. Reports you have opened, or marked as seen, move to History. You can undo marking them seen. Failures are cleared only when you confirm it, and finished teams can be cleaned up in one confirmed step.
+- **One switch for money protection.** Money protection keeps SynaBun's browser away from ads, boosts, payments and billing pages. It is now a single setting that stays on until you turn it off. Change it in Settings → Browser or from the Browser Bridge popup. While it is off, the Browser Bridge icon shows a "!" so you always know. Agents, loops and workers cannot change it.
+- **Browser Bridge 1.11.0.** Before Browser Bridge clicks something on a page, it checks the button and refuses ad, boost and payment controls and links to ads or billing addresses. On X, a loop's click is checked twice and only goes through if the button did not change in between. A browser command that would run past the time left for its request is no longer sent. SynaBun offers the update in Settings.
+
+## 🛠 Fixed
+
+- **No more freezes when a session starts.** On some machines, picking a model or starting a Claude Code session could freeze SynaBun for 20 to 55 seconds, and the app showed "server offline" in the meantime. Recording which skills a session uses no longer re-reads its settings over and over, and a smaller pause that happened every minute is gone too.
+- **SynaBun reads X again.** X stopped labelling posts in a way SynaBun recognised, so reading a timeline returned nothing. Timelines, post times, reply, repost and like counts, and trends are read again, in any interface language. When nothing is found, SynaBun now says whether the page had no posts or had posts it could not read. It also recognises X's new post and reply boxes.
+- **Billing pages are caught by their full address.** Some ads and billing addresses, such as Facebook's business pages, could get past the address check in SynaBun's own browser. They are now refused there as well.
+
+---
+
 # SynaBun v.2.5.1
 
 The Assistant can now ask for several details at once with a small form, and it remembers exactly which suggestion you clicked. Its mascots have their blinking pill eyes back, the Assistant on Codex keeps its instructions when you resume a conversation, and opening Settings no longer slows down memory searches.

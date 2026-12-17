@@ -895,6 +895,17 @@ export function createAssistantApi({
           workflowId: req.query.workflowId || null,
           status: req.query.status || null,
           limit: clampInt(req.query.limit, 1, 500, 100),
+          ...(typeof req.query.afterRunId === 'string' ? { afterRunId: req.query.afterRunId } : {}),
+        }).map(run => {
+          if (req.query.view !== 'studio') return run;
+          // Keep result evidence and live controls, without shipping every transcript on every refresh.
+          const turn = run.turns?.at(-1);
+          const { runId, title, state, terminal, createdAt, finishedAt, resultTurn, lastResult, error, outcome,
+            turnState, pending, route, provider, model, project, cwd, agentRef, agentPin, teamId, team, elapsedMs } = run;
+          return { runId, title, state, terminal, createdAt, finishedAt, resultTurn, lastResult, error, outcome,
+            turnState, pending, route, provider, model, project, cwd, agentRef, teamId, team, elapsedMs,
+            agentPin: agentPin && { id: agentPin.id, scope: agentPin.scope, name: agentPin.name },
+            turns: turn ? [{ n: turn.n, endedAt: turn.endedAt, label: turn.label }] : [] };
         }),
         totals: dispatcher.totals({ assistantSessionId: scopedSession, workflowId: req.query.workflowId || null }),
       });

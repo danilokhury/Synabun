@@ -282,13 +282,14 @@ export function createSkillDiscover({ dataDir, cacheDir = resolve(dataDir, '..',
    */
   const storedMemo = new WeakMap();
   function allStored(state) {
-    const sig = settings().sources.join(',');
+    const sources = settings().sources;
+    const sig = sources.join(',');
     const held = storedMemo.get(state);
     if (held?.sig === sig) return held;
     const rows = [];
     const byId = new Map();
     for (const source of DISCOVER_SOURCES) {
-      if (!isEnabled(source.id)) continue;
+      if (!sources.includes(source.id)) continue;
       const catalog = state.catalogs[source.id];
       for (const item of storedItems(source.id, catalog)) { const row = { item, source, catalog }; rows.push(row); if (!byId.has(item.id)) byId.set(item.id, row); }
     }
@@ -492,9 +493,10 @@ export function createSkillDiscover({ dataDir, cacheDir = resolve(dataDir, '..',
   const codexFilesGone = (catalog) => !!catalog?.store?.version && !codexStore.has(catalog.store.version);
 
   function sourceRows(state) {
+    const sources = settings().sources;
     return DISCOVER_SOURCES.map((s) => {
       const catalog = state.catalogs[s.id] || {};
-      const on = isEnabled(s.id);
+      const on = sources.includes(s.id);
       const gone = s.id === CODEX_SOURCE_ID && codexFilesGone(catalog);
       const checkedAt = gone ? null : catalog.checkedAt || null;
       const kept = catalog.store && !gone ? catalog.store : null;
@@ -908,8 +910,9 @@ export function createSkillDiscover({ dataDir, cacheDir = resolve(dataDir, '..',
     const started = [];
     // What agy says is installed is read again when it is over a minute old (never for a reader's request).
     agy.touch();
+    const sources = settings().sources;
     for (const source of DISCOVER_SOURCES) {
-      if (!refreshable(source) || !isEnabled(source.id) || refreshing.has(source.id)) continue;
+      if (!refreshable(source) || !sources.includes(source.id) || refreshing.has(source.id)) continue;
       const catalog = state.catalogs[source.id] || {};
       // (A Codex catalog whose files are gone, after a restore, counts as never read.)
       const gone = source.id === CODEX_SOURCE_ID && codexFilesGone(catalog);

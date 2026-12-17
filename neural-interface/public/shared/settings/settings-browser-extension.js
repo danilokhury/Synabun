@@ -53,7 +53,16 @@ export function extensionSettingsHTML(kit) {
   const cardButton = (action, key, extra = '') => `<button type="button" class="cli-detect-btn" data-extension-action="${action}"${extra}>${c(key)}</button>`;
   const modes = [['full', t('modeFull')], ['restricted', t('modeRestricted')]];
   const symbols = Object.entries(SYMBOL).map(([name, path]) => `<svg class="bc-ext-sym" data-sym="${name}" viewBox="0 0 24 24">${path}</svg>`).join('');
-  return `${extensionUpdateHTML(kit)}<div class="stg-field bc-extension" id="bc-extension" data-card-state="loading" data-stage="loading" hidden>
+  return `<div class="stg-toggle-field" id="bc-extension-money-row" hidden>
+    <div class="stg-toggle-text">
+      <label class="stg-toggle-label" for="bc-extension-money" id="bc-extension-money-label">${c('moneyTitle')}</label>
+      <div class="stg-help" id="bc-extension-money-help" role="status">${c('moneyUnknown')}</div>
+      <div class="stg-help" id="bc-extension-money-error" role="alert" hidden>${c('moneyError')}</div>
+    </div>
+    <div class="stg-toggle-control">
+      <button type="button" class="cc-toggle" id="bc-extension-money" aria-labelledby="bc-extension-money-label" aria-describedby="bc-extension-money-help" disabled></button>
+    </div>
+  </div>${extensionUpdateHTML(kit)}<div class="stg-field bc-extension" id="bc-extension" data-card-state="loading" data-stage="loading" hidden>
     <div class="bc-ext-head" id="bc-extension-head" data-tone="">
       <div class="bc-ext-product">
         <span class="bc-ext-mark" aria-hidden="true">${MARK}</span>
@@ -352,6 +361,53 @@ export function wireExtensionSettings(root, { tx, signal, hydrated = true, revea
     if (!res.ok) throw Object.assign(new Error(value.error || t('restart')), { code: value.code || '', status: res.status });
     return value;
   }
+  // This row is shared by all connection modes. Its dedicated endpoint keeps
+  // changes out of browser config saves and never starts the extension setup.
+  const money = query('money'), moneyHelp = query('money-help');
+  let protection = null, writing = false, reading = false, revision = 0;
+  function showMoney(value) {
+    protection = typeof value === 'boolean' ? value : null;
+    money.disabled = writing || protection === null;
+    money.classList.toggle('on', protection === true);
+    money.setAttribute('aria-pressed', protection === null ? 'mixed' : String(protection));
+    const off = protection === false;
+    moneyHelp.classList.toggle('stg-badge-warn', off);
+    const text = off ? c('moneyOff') + ' ' + c('moneyLegacy') : protection ? c('moneyOn') : c('moneyUnknown');
+    if (moneyHelp.textContent !== text) moneyHelp.textContent = text;
+  }
+  async function moneyRequest(value) {
+    const write = value !== undefined;
+    const response = await fetch('/api/browser/money-guard', write ? {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-SynaBun-UI': '1' },
+      body: JSON.stringify({ moneyGuard: value }), signal,
+    } : { cache: 'no-store', signal });
+    const result = await response.json();
+    if (!response.ok || typeof result.moneyGuard !== 'boolean') throw new Error('money-guard');
+    return result.moneyGuard;
+  }
+  async function refreshMoney() {
+    if (!hydrated || writing || reading || signal.aborted) return;
+    reading = true;
+    const seen = revision;
+    const value = await moneyRequest().catch(() => null);
+    reading = false;
+    if (seen === revision && !signal.aborted) showMoney(value);
+  }
+  money.addEventListener('click', async () => {
+    if (writing || protection === null) return;
+    revision++;
+    writing = true;
+    money.disabled = true;
+    query('money-error').hidden = true;
+    const value = await moneyRequest(!protection).catch(() => null);
+    writing = false;
+    if (signal.aborted) return;
+    showMoney(value);
+    if (value === null) {
+      query('money-error').hidden = false;
+      void refreshMoney();
+    }
+  }, { signal });
   const el = (tag, className, text) => { const node = document.createElement(tag); if (className) node.className = className; if (text != null) node.textContent = text; return node; };
   const browsers = () => (Array.isArray(inventory?.installedBrowsers) ? inventory.installedBrowsers : []).map(b => ({ ...b, short: shortName(b) }));
   const targetBrowser = () => browsers().find(b => b.id === guide.target) || (lastSetup?.browser?.id === guide.target ? { ...lastSetup.browser, short: shortName(lastSetup.browser) } : null);
@@ -854,6 +910,8 @@ export function wireExtensionSettings(root, { tx, signal, hydrated = true, revea
     // Before the saved mode is known the menu holds its first option, not the owner's: nothing shows, polls or starts.
     pane.hidden = !hydrated || mode?.value !== 'extension';
     if (!hydrated) return;
+    query('money-row').hidden = false;
+    void refreshMoney();
     if (!restored) restoreGuide();
     // The guide belongs to the extension mode: another mode closes it (its progress is kept).
     if (pane.hidden && guide.open) { guide.open = false; drawGuide(); }
@@ -865,7 +923,7 @@ export function wireExtensionSettings(root, { tx, signal, hydrated = true, revea
   root.querySelectorAll('.bc-dropdown[data-for="bc-connectMode"] .cc-dropdown-item').forEach(item => item.addEventListener('click', chosen, { signal }));
   // Settings' deep links and search results (settings-shell.js revealSettingsTarget) announce their target first.
   root.addEventListener('settings-reveal', event => { if (guide.open && outsideGuide(event.target)) closeGuide({ focus: false }); }, { signal });
-  const timer = setInterval(() => { if (hydrated && !pane.hidden && !busy) void perform('refresh'); }, 3000);
+  const timer = setInterval(() => { void refreshMoney(); if (hydrated && !pane.hidden && !busy) void perform('refresh'); }, 3000);
   signal.addEventListener('abort', () => clearInterval(timer), { once: true });
   show();
   return () => { hydrated = true; show(); };

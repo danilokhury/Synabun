@@ -389,6 +389,7 @@ export function createTeamScheduler({
     return {
       id: record.teamId, project: record.projectPath, title: record.title || record.teamId, status: record.status,
       density: record.density, slices: Object.keys(record.slices || {}).length, createdAt: record.createdAt,
+      settledAt: record.cleanedAt || record.landing?.at || null,
       updatedAt: record.updatedAt, sessionId: record.sessionId || null, workflowId: record.workflowId,
     };
   }
@@ -429,7 +430,7 @@ export function createTeamScheduler({
    * landing, and the end of the team's timeline (events and messages). `landing.preview` is what a landing sent now
    * by `by` (default: the owner), with no target named and no override, would be told: the library's own checks.
    */
-  async function status(teamId, { timeline = limits.timeline, by = { kind: 'owner' } } = {}) {
+  async function status(teamId, { timeline = limits.timeline, cleanupPreview = false, by = { kind: 'owner' } } = {}) {
     const record = records.get(String(teamId || ''));
     if (!record) return refuse('TEAM_NOT_FOUND', `No team named "${teamId}" is known here.`, { status: 404 });
     let journal = await journalOf(record.teamId);
@@ -474,6 +475,14 @@ export function createTeamScheduler({
     const removal = CLOSED_STATUSES.has(record.status) ? removalView(await removalOf(record, journal)) : null;
     // A ready team whose work is on its base branch already (merged outside land): where, and whether it is clean.
     const alreadyOnTarget = await onTargetOf(record, { full: true });
+    // A removal hint alone doesn't say if the worktrees are clean or all branches merged.
+    if (cleanupPreview && by?.kind === 'owner' && removal?.next === 'cleanup' && !plan.readOnly) {
+      try {
+        const check = await cleanup(record.teamId, { by, previewOnly: true });
+        removal.safeToClean = check.ok === true && !check.alreadyClean;
+        if (!check.ok) removal.blocker = check.message || check.code;
+      } catch { removal.safeToClean = false; }
+    }
     const tests = journal?.integration?.tests || null;
     // The landing as it stands: the branch that would move, both heads, and whether a landing would be accepted.
     let preview = null;
@@ -1866,7 +1875,7 @@ export function createTeamScheduler({
    * word. Anybody else (the Assistant's agent_team) needs, besides `userConfirmed`, an owner UI turn in the team's
    * session after the landing, so a worktree is never deleted on the model's word alone.
    */
-  function cleanup(teamId, { sessionId = null, userConfirmed = false, by = null } = {}) {
+  function cleanup(teamId, { sessionId = null, userConfirmed = false, by = null, previewOnly = false } = {}) {
     const record = records.get(String(teamId || ''));
     if (!record) return Promise.resolve(refuse('TEAM_NOT_FOUND', `No team named "${teamId}" is known here.`));
     return teamStep(record, async () => {
@@ -1923,9 +1932,11 @@ export function createTeamScheduler({
             : ['All team runs ended and final workers reported done.', goneNote].filter(Boolean).join(' ') });
       const preflight = await teams.modules.worktrees.remove(record.teamId, { guarded: true, checkOnly: true });
       checks.push(...(preflight.checks || []));
-      const failed = checks.find(c => !c.ok);
+      // A preview runs exactly the same worker and Git checks, and never reaches remove.
+      const failed = checks.find(c => !c.ok && !(previewOnly && c.name === 'confirmed'));
       if (failed) return refuse({ confirmed: 'CLEANUP_NOT_CONFIRMED', landed: 'TEAM_NOT_LANDED', 'runs ended': 'TEAM_RUNS_ACTIVE', merged: 'BRANCH_NOT_MERGED', clean: 'WORKTREE_DIRTY' }[failed.name], failed.detail, { checks });
       if (!preflight.ok) return { ...preflight, checks };
+      if (previewOnly) return { ok: true };
       const out = await teams.remove(record.teamId, { guarded: true });
       if (!out.ok) return { ...out, checks: [...checks, ...(out.checks || [])] };
       record.cleanedAt = iso(now());

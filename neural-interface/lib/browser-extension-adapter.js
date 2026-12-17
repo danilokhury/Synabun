@@ -3,7 +3,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { basename, extname, isAbsolute, resolve } from 'node:path';
 import express from 'express';
 import { readConfinedFileWithMetadata } from './confined-fs.js';
-import { errorDetail, EVALUATE_SCRIPT_MAX, EVALUATE_TIMEOUT_MAX, EVALUATE_WORLDS, fail, FRONT_SINCE, handle, HISTORY, LOAD_STATES, MAX_FILE, NETWORK_IDLE_TIMEOUT_MAX, PAGED_READERS, RAISE_SINCE, READER_IDS, READS_SINCE, safeError, uploadType } from './browser-extension-protocol.js';
+import { errorDetail, EVALUATE_SCRIPT_MAX, EVALUATE_TIMEOUT_MAX, EVALUATE_WORLDS, fail, FRONT_SINCE, GUARDED_SINCE, guardOutcome, handle, HISTORY, LOAD_STATES, MAX_FILE, MONEY_GUARD_SINCE, NETWORK_IDLE_TIMEOUT_MAX, PAGED_READERS, RAISE_SINCE, READER_IDS, READER_SINCE, READS_SINCE, safeError, uploadType } from './browser-extension-protocol.js';
+import { moneyAddress, moneyClickRefusal, moneyLinkRefusal, moneyNavigationRefusal, xPublishRefusal } from './browser-write-guard.js';
 import sharp from 'sharp';
 import { parseScreenshotOptions, screenshotPathRefusal, defaultScreenshotPath, writeScreenshotFile } from './browser-screenshot.js';
 import { ownerOnlyCreateFields } from './browser-automation-routes.js';
@@ -19,7 +20,7 @@ export function uploadMimeType(name) {
   return (ext && express.static.mime.lookup(ext)) || named;
 }
 const aliases = { 'screenshot-base64': 'screenshot' };
-const supported = new Set(['navigate', 'back', 'forward', 'reload', 'snapshot', 'click', 'hover', 'fill', 'type', 'press', 'select', 'scroll', 'wait', 'content', 'markdown', 'extract', 'screenshot', 'upload', 'evaluate']);
+const supported = new Set(['navigate', 'back', 'forward', 'reload', 'snapshot', 'click', 'hover', 'fill', 'type', 'press', 'select', 'scroll', 'wait', 'content', 'markdown', 'extract', 'screenshot', 'upload', 'evaluate', 'x-compose-state']);
 // The Playwright routes' reading contract (server.js /content and /markdown), which the extension's readers answer to
 // as well: the default page size of each, and the note a cut page ends with (the same words, the same next offset).
 export const TEXT_PAGE_DEFAULT = 50000;
@@ -47,6 +48,12 @@ export function frontNeedsUpdate(running, required = FRONT_SINCE) {
   const what = required === FRONT_SINCE ? 'browser_session front' : 'browser_session front with raise';
   return `${what} needs SynaBun Browser Bridge ${required} or later in the owner's everyday browser, and the paired browser runs ${running ? `version ${running}` : 'an older version'}. Nothing was changed. The owner updates the extension in SynaBun Settings → Browser (or reloads it on the browser's extensions page once SynaBun has put the new version in its folder). Until then, in full control, browser_screenshot selects your tab (it may also focus the browser window).`;
 }
+// browser_x_compose_state in the owner's everyday browser: the extension's fixed reader 'x.compose_state' (READER_SINCE,
+// 1.9.0), which is the script SynaBun's own browser evaluates (lib/x-compose-state.js).
+export const X_COMPOSE_STATE_READER = 'x.compose_state';
+export function composeStateNeedsUpdate(running, required = READER_SINCE[X_COMPOSE_STATE_READER]) {
+  return `browser_x_compose_state needs SynaBun Browser Bridge ${required} or later in the owner's everyday browser, and the paired browser runs ${running ? `version ${running}` : 'an older version'}. Nothing was read. The owner updates the extension in SynaBun Settings → Browser (or reloads it on the browser's extensions page once SynaBun has put the new version in its folder).`;
+}
 // ── The automatic raise (Browser Bridge 1.8.0) ──
 // A site whose page draws nothing useful while it is hidden: WhatsApp Web keeps its message list at one row in a
 // background tab or a minimized / covered window (live tests 2026-12-04), and a Send can stall with the media editor
@@ -71,6 +78,33 @@ const worded = result => (result && result.ok === false && result.code && typeof
 // evaluate refusals after which the page's script certainly did not run (a paced write then takes no slot).
 const NOTHING_RAN = ['USER_SCRIPTS_DISABLED', 'USER_SCRIPTS_UNSUPPORTED', 'EXTENSION_RELOAD_REQUIRED', 'EXTENSION_NOT_CONNECTED', 'BLANK_PAGE', 'FRAME_NOT_FOUND',
   'RESTRICTED_PAGE', 'SYNABUN_PAGE_BLOCKED', 'SITE_NOT_APPROVED', 'NOT_OWNED', 'AUTH_FAILED', 'INVALID_MESSAGE'];
+// ── The request's own deadline ──
+// A command an agent's request sends never waits past what is left of that request's deadline (requestWait): the
+// bridge caps its wait and the deadline the command carries (bridge.request `waitMs`). With nothing left it is never
+// sent: the answer is the request layer's own 408 (lib/browser-execution.js BROWSER_DEADLINE_EXCEEDED).
+export const BRIDGE_DEADLINE_ERROR = 'Browser deadline exceeded before execution: no time was left to send this to Browser Bridge. Nothing was sent.';
+const deadlineExceeded = () => Object.assign(new Error('BROWSER_DEADLINE_EXCEEDED'), { code: 'BROWSER_DEADLINE_EXCEEDED', notSent: true, writeStarted: false,
+  answer: { ok: false, code: 'BROWSER_DEADLINE_EXCEEDED', error: BRIDGE_DEADLINE_ERROR, actionStarted: false } });
+// The HTTP status of an operation's answer. 409: the X publish gate's refusals, and a tab front selected but whose page
+// stays hidden, as the Playwright routes answer them; 408: the request's deadline left no time to send the command.
+const statusOf = result => (result.ok ? 200 : result.code === 'TAB_CLOSED' ? 410 : result.code === 'BROWSER_DEADLINE_EXCEEDED' ? 408
+  : result.quoteGuard || result.code === 'TAB_NOT_VISIBLE' ? 409 : 400);
+// ── The guarded click (Browser Bridge 1.10.0, protocol.js GUARDED_SINCE) ──
+// Extension answers after which the element was certainly not clicked: refused before the page acted.
+const NOT_CLICKED = ['STALE_REF', 'NO_MATCH', 'AMBIGUOUS_TARGET', 'UNSUPPORTED_IN_EXTENSION_MODE', 'EXTENSION_RELOAD_REQUIRED', 'INVALID_MESSAGE', 'NOT_OWNED'];
+// The words of SynaBun's own click route (server.js) for a target that changed while its write waited its turn.
+export const CLICK_TARGET_REPLACED = 'Click target was replaced or changed its item while waiting; inspect before retrying.';
+export const CLICK_TARGET_CHANGED = 'Click target changed while waiting; inspect before retrying.';
+export const CLICK_TARGET_PAID = 'Click target became a paid control while waiting.';
+const GUARD_REASONS = ['form_uncertain', 'quote_misfire', 'empty_composer', 'unverifiable'];
+// The publish gate's decision as the extension reported it, kept to its known shape: a reason of the list, a quote
+// card type of plain letters, and the loop log's line made here (nothing of the page is logged as it came).
+function gateDecision(decision) {
+  const reason = GUARD_REASONS.includes(decision?.reason) ? decision.reason : 'unverifiable';
+  const quoteCardType = typeof decision?.quoteCardType === 'string' && /^[a-z_-]{1,24}$/i.test(decision.quoteCardType) ? decision.quoteCardType : 'unknown';
+  return reason === 'quote_misfire' ? { reason, quoteCardType, log: `blocked quote misfire (quoteCard.type=${quoteCardType})` }
+    : { reason, log: reason === 'empty_composer' ? 'blocked empty-composer publish' : null };
+}
 // What an agent may see of its tab's address. Full control: the address. Restricted mode: an approved site's URL, or
 // the blank start page; a page that history (or a redirect) took the tab to on an unapproved site stays the owner's:
 // the session listing shows no URL for it.
@@ -93,8 +127,13 @@ const HISTORY_DESTINATION = 'The page this history step reached is not on an app
 /** Owns routing only; extension sessions intentionally expose no Playwright/CDP surface. */
 // `evaluateGate` holds page JavaScript to the rules the Playwright evaluate route holds a loop's tab to (server.js):
 // `refusal({ session, req, tabId, script })` answers the X publish gate's refusal (or null), `run({ session, req, execute })`
-// spaces a social write (`pace` in the body) and answers { result } or { paced } with it. Without one, nothing is gated
-// (tests of the adapter alone).
+// spaces a social write (`pace` in the body) and answers { result } or { paced } with it,
+// `writeRefusal({ session, req, tabId, op, key?, urls, guarded })` answers the refusal of a click or a key press (or
+// null): no loop Enter on X, and no loop click on X while the extension cannot guard clicks (`guarded` false: older
+// than 1.10.0), and `click({ session, req, tabId, urls, selector, check, inspect, approve })` runs a guarded click
+// (1.10.0) with those steps (clickStep) and answers the route's answer: one step ('check'), or for a loop's click on X
+// 'inspect', its write queue and pacing, then 'approve' (server.js). Without one, nothing is gated (tests of the
+// adapter alone).
 // `htmlToMarkdown(html)` is the Playwright Markdown route's converter (server.js nhm.translate), so both backends turn a
 // page into the same Markdown; `now` / `sleep` are the paged extraction's clock (tests pass their own).
 // `ensureConnected({ waitMs })` (lib/browser-extension-launch.js createExtensionLauncher ensure): when the bridge is not
@@ -103,7 +142,7 @@ const HISTORY_DESTINATION = 'The page this history step reached is not on an app
 // `userActive()`: true while the owner is using the mouse or keyboard, by computer use's own signal (server.js
 // _desktopControlProbe → control.userActiveUntil; it exists only while the desktop helper runs). The automatic raise
 // then only selects the tab (no window is raised under the owner's hands). Without one, nobody counts as active.
-export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, ownerPage, selected, dataHome, log = () => {}, evaluateGate = null,
+export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, ownerPage, selected, dataHome, log = () => {}, evaluateGate = null, moneyGuardActive = () => true,
   htmlToMarkdown = null, ensureConnected = null, userActive = null, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   const salt = randomBytes(32).toString('hex');
   const agent = owner => createHash('sha256').update(`${salt}:${owner}`).digest('hex');
@@ -149,6 +188,14 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
   // What is left of a request's own deadline (the caller's X-Synabun-Deadline, lib/browser-execution.js), less a margin
   // for the answer to reach it; undefined without one (a loop, a dispatch: they wait for the whole attempt).
   const requestWait = req => { const deadline = req?.browserRequest?.deadline; return Number.isFinite(deadline) ? Math.max(0, deadline - now() - 1500) : undefined; };
+  // A command for an agent's request: never waits past that request's deadline, and with nothing of it left is never
+  // sent (deadlineExceeded: `answer` is the 408 the route gives, `notSent` tells a write queue nothing was written).
+  async function send(op, tab, owner, args, req, upload) {
+    const waitMs = requestWait(req);
+    if (waitMs !== undefined && waitMs < 1) throw deadlineExceeded();
+    if (waitMs !== undefined) return bridge.request(op, tab, agent(owner), args, upload, { waitMs });
+    return upload === undefined ? bridge.request(op, tab, agent(owner), args) : bridge.request(op, tab, agent(owner), args, upload);
+  }
   // `adopt`: the handle of one of the owner's open tabs to take over (browser_session list shows them in full
   // control; in restricted mode a shared tab). Without it: full control opens a new tab of the agent's own (it never
   // takes one of the owner's by itself); restricted mode takes the first shared tab, else opens one.
@@ -251,9 +298,11 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
     const execute = async () => {
       // A paced write may have waited a minute: it runs only in the tab this request named, if the agent still holds it.
       if (sessions.get(s.id) !== s || !ownsTab(s, owner, tab)) throw Object.assign(new Error('TAB_CLOSED'), { code: 'TAB_CLOSED', writeStarted: false });
+      // Within what the pace wait left of the request's deadline (send): never sent with none left, never waited on
+      // past it. A command that never left ran nothing (notSent).
       let result;
-      try { result = finish(s, tab, await bridge.request('evaluate', tab, agent(owner), args)); }
-      catch (error) { if (NOTHING_RAN.includes(error?.code)) error.writeStarted = false; throw error; }
+      try { result = finish(s, tab, await send('evaluate', tab, owner, args, req)); }
+      catch (error) { if (NOTHING_RAN.includes(error?.code) || error?.notSent === true) error.writeStarted = false; throw error; }
       if (result.ok) {
         // `value` is the JSON text of what the script returned. One that was cut is the beginning of that text (not
         // valid JSON): it is answered as that text, flagged.
@@ -275,11 +324,83 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
     if (outcome.paced?.pending) return { ok: true, paced: outcome.paced };
     return { ok: true, result: outcome.result === undefined ? null : outcome.result, ...(cut || {}), ...(outcome.paced ? { paced: outcome.paced } : {}) };
   }
+  // The tab's page as the adapter knows it from both sides: what the agent was last shown and the extension's live
+  // inventory (a page the tab moved to by itself).
+  const pageUrls = (s, tab) => [s.tabs.get(tab)?.url, bridge.status().tabs.find(t => t.handle === tab)?.url].filter(url => typeof url === 'string' && url);
+  // A click or a key press, held to the gate's rules before anything is sent (`writeRefusal`, answered as the publish
+  // gate's 409). An extension older than 1.10.0 clicks with a bare el.click() and every extension presses with a
+  // synthetic key event, and neither reaches the X publish gate, the write queue or the money guard of SynaBun's own
+  // browser: server.js refuses a loop's Enter on X always, and its click on X while the extension cannot guard clicks
+  // (`guarded`: it runs 1.10.0 or later, guardsClicks). Without a gate nothing is refused (tests of the adapter alone).
+  function writeRefusal(s, req, tab, op, key, guarded = false) {
+    if (typeof evaluateGate?.writeRefusal !== 'function') return null;
+    const refusal = evaluateGate.writeRefusal({ session: s, req, tabId: tab, op, ...(op === 'press' ? { key } : {}), urls: pageUrls(s, tab), guarded });
+    return refusal ? { ok: false, ...refusal } : null;
+  }
+  // ── The guarded click (Browser Bridge 1.10.0, protocol.js GUARDED_SINCE) ──
+  // Every click of an extension that has it is guarded in the page, in the same synchronous step as the click:
+  // by default a money control or a link to a money address is refused on any page, the owner's own included. A loop's click on X
+  // takes two steps, which the server's gate runs (evaluateGate.click: its write queue, its pacing and the X publish
+  // gate between them): 'inspect' (the target's engagement class, and a ref to that very element), then 'approve' (the
+  // element clicked only while it is still that class, and while the publish gate lets the composer go). Every other
+  // click is one step, 'check'. Without the gate's `click` (tests of the adapter alone) every click is one step.
+  const guardsClicks = () => compareVersions(bridge.status().extensionVersion, GUARDED_SINCE) >= 0;
+  // One guarded command. Answers { clicked, answer, ... }: `clicked` true (the element was clicked), false (certainly
+  // not: inspected, refused by the guard, or refused before the page acted) or null (not known: an answer that came
+  // after the click may have happened); `answer` is the route's answer when this step is the last. 'inspect' adds
+  // `inspected`, `engagementClass` and `guardRef`; a refusal adds `refused` and, for the publish gate, `decision`.
+  // A transport failure throws (the route answers it; `notSent` says the command never left).
+  async function clickStep(s, owner, tab, req, args) {
+    const approving = args.guard === 'approve';
+    // A click that waited its turn runs only in the tab this request named, if the agent still holds it.
+    if (sessions.get(s.id) !== s || !ownsTab(s, owner, tab)) return { clicked: false, answer: { ...safeError({ code: 'TAB_CLOSED' }), actionStarted: false } };
+    // Re-read on approval after pacing. Never take this argument from the caller.
+    if (!moneyGuardActive(s) && compareVersions(bridge.status().extensionVersion, MONEY_GUARD_SINCE) >= 0) args.moneyGuard = false;
+    const result = finish(s, tab, await send('click', tab, owner, args, req));
+    if (!result.ok) {
+      const certain = args.guard === 'inspect' || NOT_CLICKED.includes(result.code);
+      const answer = approving && result.code === 'STALE_REF' ? { ok: false, code: 'STALE_REF', error: CLICK_TARGET_REPLACED, staleTarget: true } : worded(result);
+      return { clicked: certain ? false : null, answer: certain ? { ...answer, actionStarted: false } : answer };
+    }
+    const { guarded, value: _value, ...page } = result;
+    // A link with `download`: the extension downloaded it in place of a click (an action all the same).
+    if (guarded !== true) return { clicked: true, answer: result };
+    const outcome = guardOutcome(result);
+    if (!outcome) return { clicked: null, answer: { ...safeError({ code: 'OPERATION_FAILED' }) } };
+    if (outcome.clicked) return { clicked: true, answer: page };
+    if (outcome.inspected) {
+      if (args.guard !== 'inspect' || typeof outcome.guardRef !== 'string' || !outcome.guardRef) return { clicked: false, answer: { ...safeError({ code: 'OPERATION_FAILED' }), actionStarted: false } };
+      return { clicked: false, inspected: true, engagementClass: typeof outcome.engagementClass === 'string' ? outcome.engagementClass : '', guardRef: outcome.guardRef, answer: page };
+    }
+    const money = outcome.refused === 'money' || outcome.refused === 'money_url';
+    const decision = outcome.refused === 'x_gate' ? gateDecision(outcome.decision) : null;
+    const composeState = outcome.composeState && typeof outcome.composeState === 'object' ? outcome.composeState : null;
+    const refusal = money && approving ? { error: CLICK_TARGET_PAID, moneyGuard: true }
+      : outcome.refused === 'money' ? moneyClickRefusal(String(outcome.label ?? '').slice(0, 60))
+      : outcome.refused === 'money_url' ? moneyLinkRefusal(String(outcome.url ?? ''))
+      : outcome.refused === 'changed' ? { error: CLICK_TARGET_CHANGED, staleRef: true }
+      : xPublishRefusal(decision, composeState);
+    return { clicked: false, refused: outcome.refused, ...(decision ? { decision } : {}), answer: { ok: false, ...refusal, actionStarted: false } };
+  }
+  async function guardedClick(s, owner, tab, args, req) {
+    // The extension's version and the agent's hold on the tab, before anything is sent or waited for.
+    bridge.authorize('click', tab, agent(owner), { ...args, guard: 'check' });
+    const target = {};
+    for (const k of ['ref', 'selector', 'nthMatch']) if (args[k] !== undefined) target[k] = args[k];
+    const steps = {
+      check: () => clickStep(s, owner, tab, req, { ...target, guard: 'check' }),
+      inspect: () => clickStep(s, owner, tab, req, { ...target, guard: 'inspect' }),
+      // The element 'inspect' named (its ref), still of the class it had, held to the publish gate when `xGate`.
+      approve: ({ guardRef, approve, publish, xGate }) => clickStep(s, owner, tab, req, { guard: 'approve', ref: guardRef, approve, publish, xGate: xGate === true }),
+    };
+    if (typeof evaluateGate?.click !== 'function') return (await steps.check()).answer;
+    return evaluateGate.click({ session: s, req, tabId: tab, urls: pageUrls(s, tab), selector: typeof args.selector === 'string' ? args.selector : '', ...steps });
+  }
   // ── The extension's fixed readers (1.5.0): protocol.js READER_IDS, run by id, never a script ──
   const readsReaders = () => compareVersions(bridge.status().extensionVersion, READS_SINCE) >= 0;
   const coded = result => Object.assign(new Error(result?.code || 'OPERATION_FAILED'), { code: result?.code || 'OPERATION_FAILED', detail: errorDetail(result), answer: worded(result) });
-  async function read(s, owner, tab, args) {
-    const result = finish(s, tab, await bridge.request('read', tab, agent(owner), args));
+  async function read(s, owner, tab, args, req = null) {
+    const result = finish(s, tab, await send('read', tab, owner, args, req));
     if (!result.ok) throw coded(result);
     return result;
   }
@@ -289,16 +410,16 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
     try { return JSON.parse(result.value); } catch { fail('OPERATION_FAILED'); }
   }
   // browser_content format "text" (GET /content): the page's innerText, paged as the Playwright route pages it.
-  async function contentText(s, owner, tab, body) {
+  async function contentText(s, owner, tab, body, req) {
     if (!readsReaders()) {
       // An extension from before the readers: its own content command, as it always answered.
       const args = {};
       for (const k of ['selector', 'maxChars', 'offset']) if (body[k] !== undefined && body[k] !== null && body[k] !== '') args[k] = k === 'selector' ? String(body[k]) : Number(body[k]);
-      return finish(s, tab, await bridge.request('content', tab, agent(owner), args));
+      return finish(s, tab, await send('content', tab, owner, args, req));
     }
     const selector = typeof body.selector === 'string' && body.selector ? body.selector : undefined;
     let result;
-    try { result = await read(s, owner, tab, { reader: 'page.text', ...(selector ? { selector } : {}) }); }
+    try { result = await read(s, owner, tab, { reader: 'page.text', ...(selector ? { selector } : {}) }, req); }
     catch (error) { if (['NO_MATCH', 'AMBIGUOUS_TARGET', 'INVALID_SELECTOR'].includes(error.code)) return { ok: false, code: error.code, error: SELECTOR_ONE }; throw error; }
     const page = pageOf(result.text || '', body, TEXT_PAGE_DEFAULT, '\n');
     return { ok: true, url: result.url, title: result.title ?? '', text: page.text, totalChars: page.totalChars, ...(selector ? { selector } : {}),
@@ -307,12 +428,12 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
   // browser_content format "markdown" (GET /markdown): the page's main content as HTML, read by the same page function
   // the Playwright route runs (lib/browser-extraction.js contentHtmlOf, shipped as the reader 'page.html'), turned into
   // Markdown by the same converter, paged the same way.
-  async function contentMarkdown(s, owner, tab, body) {
+  async function contentMarkdown(s, owner, tab, body, req) {
     if (!readsReaders()) fail('EXTENSION_RELOAD_REQUIRED');
     if (typeof htmlToMarkdown !== 'function') throw unsupported('Markdown is unavailable in this server build.');
     const selector = typeof body.selector === 'string' && body.selector ? body.selector : undefined;
     let result;
-    try { result = await read(s, owner, tab, { reader: 'page.html', ...(selector ? { selector } : {}) }); }
+    try { result = await read(s, owner, tab, { reader: 'page.html', ...(selector ? { selector } : {}) }, req); }
     catch (error) { if (['NO_MATCH', 'AMBIGUOUS_TARGET', 'INVALID_SELECTOR'].includes(error.code)) return { ok: false, code: error.code, error: SELECTOR_ONE }; throw error; }
     const html = result.text || '';
     if (!html) return { ok: true, url: result.url, title: result.title ?? '', markdown: '', tokens: 0 };
@@ -360,7 +481,7 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
     };
     const readOnce = async () => {
       active();
-      const result = await read(s, owner, tab, { reader: id });
+      const result = await read(s, owner, tab, { reader: id }, req);
       const items = valueOf(result);
       if (!Array.isArray(items) || items.some(item => !item || typeof item !== 'object' || Array.isArray(item))) throw new Error('Extractor must return an array of objects.');
       return { items, loading: result.loading === true };
@@ -383,7 +504,7 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
         if (round >= scrolls + bonusRounds) break;
         active();
         const distance = (opts.scrollDistance ?? 1200) * opts.scrollDirection;
-        const scrolled = await read(s, owner, tab, { reader: id, step: 'scroll', distance: Math.min(100000, Math.abs(distance)), direction: distance < 0 ? 'up' : 'down' });
+        const scrolled = await read(s, owner, tab, { reader: id, step: 'scroll', distance: Math.min(100000, Math.abs(distance)), direction: distance < 0 ? 'up' : 'down' }, req);
         let loadingBefore = scrolled.loading === true;
         scrollsUsed++;
         // Wait, within settleMs, for the feed to show an item not seen yet (or for its loading marker to end).
@@ -416,12 +537,12 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
   // (`body.extractor`; mcp-server/src/tools/browser-readers.ts): that reader runs, and the script never does. An id the
   // extension does not have is refused (never "run the script instead"). Only an extension from before the readers
   // gets the script, as browser_evaluate, exactly as before (Allow User Scripts and the publish gate apply).
-  async function evaluateReader(s, owner, tab, body) {
+  async function evaluateReader(s, owner, tab, body, req) {
     const id = body.extractor;
     if (typeof id !== 'string' || !READER_IDS.includes(id) || PAGED_READERS.includes(id) || ['page.text', 'page.html'].includes(id)) {
       return { ok: false, code: 'INVALID_MESSAGE', error: `INVALID_MESSAGE: ${typeof id === 'string' ? JSON.stringify(id.slice(0, 64)) : 'This value'} is not one of the extension's one-shot readers. Nothing was run.` };
     }
-    try { return { ok: true, result: valueOf(await read(s, owner, tab, { reader: id })) }; }
+    try { return { ok: true, result: valueOf(await read(s, owner, tab, { reader: id }, req)) }; }
     catch (error) { if (error?.answer) return error.answer; throw error; }
   }
   // browser_session "front" (POST /sessions/:id/front): the extension selects the agent's own tab in its window
@@ -434,13 +555,13 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
   // older extension (its protocol refuses a front with arguments) and never quietly dropped to a plain front: it is
   // EXTENSION_RELOAD_REQUIRED with requiredVersion 1.8.0, and the caller decides (the automatic rule falls back on
   // purpose, and says so).
-  async function front(s, owner, tab, { raise = false } = {}) {
+  async function front(s, owner, tab, { raise = false, req = null } = {}) {
     const running = bridge.status().extensionVersion, required = raise ? RAISE_SINCE : FRONT_SINCE;
     if (compareVersions(running, required) < 0) {
       return { ok: false, code: 'EXTENSION_RELOAD_REQUIRED', error: `EXTENSION_RELOAD_REQUIRED: ${frontNeedsUpdate(running, required)}`, tabId: tab,
         requiredVersion: required, ...(running ? { extensionVersion: running } : {}) };
     }
-    const result = worded(finish(s, tab, await bridge.request('front', tab, agent(owner), raise ? { raise: true } : {})));
+    const result = worded(finish(s, tab, await send('front', tab, owner, raise ? { raise: true } : {}, req)));
     const raised = raise && result.raised === true;
     const how = { tabId: tab, method: raised ? FRONT_RAISE_METHOD : FRONT_EXTENSION_METHOD, windowFocused: raised && result.windowFocused === true,
       ...(raise ? { raised } : {}) };
@@ -451,13 +572,27 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
     return { ok: true, ...how, url: result.url, ...(typeof result.title === 'string' ? { title: result.title } : {}), before: result.before || 'unknown',
       visibilityState: result.visibilityState, visible: true, waitedMs: result.waitedMs ?? 0 };
   }
+  // browser_x_compose_state (POST /sessions/:id/x-compose-state): the fixed reader 'x.compose_state' in the agent's own
+  // tab, in the isolated world, without "Allow User Scripts". The answer has the Playwright route's shape: { ok: true,
+  // result } with the probe's object (null when the page answered nothing). An extension from before the reader
+  // (READER_SINCE) is never sent it (it would end the connection on an id it does not know) and never answered as if it
+  // had read: EXTENSION_RELOAD_REQUIRED with the versions, as `front` answers.
+  async function composeState(s, owner, tab, req) {
+    const running = bridge.status().extensionVersion, required = READER_SINCE[X_COMPOSE_STATE_READER];
+    if (compareVersions(running, required) < 0) {
+      return { ok: false, code: 'EXTENSION_RELOAD_REQUIRED', error: `EXTENSION_RELOAD_REQUIRED: ${composeStateNeedsUpdate(running, required)}`,
+        requiredVersion: required, ...(running ? { extensionVersion: running } : {}) };
+    }
+    try { return { ok: true, result: valueOf(await read(s, owner, tab, { reader: X_COMPOSE_STATE_READER }, req)) }; }
+    catch (error) { if (error?.answer) return error.answer; throw error; }
+  }
   // The automatic raise (AUTO_RAISE_HOSTS). Before `op` on the agent's own tab: null when nothing is to be said (not
   // such a host or action, the owner's page, confirmed visible within AUTO_RAISE_FRESH_MS, or front worked), else
   // `{ notice, ... }` for the action's answer. Never refuses the action: whatever happens here, the action runs.
   // Cost: nothing for any other site; for a WhatsApp tab one front command (two reads of the page, no effect when the
   // tab is already shown) at most every AUTO_RAISE_FRESH_MS, and a raise only when the page reads hidden.
   const shownAt = new Map(), warnedOld = new Set();
-  async function autoRaise(s, owner, tab, op) {
+  async function autoRaise(s, owner, tab, op, req = null) {
     if (!AUTO_RAISE_OPS.includes(op) || owner === OWNER_PAGE || !ownsTab(s, owner, tab) || !autoRaiseHost(s.tabs.get(tab)?.url)) return null;
     const seen = shownAt.get(tab);
     if (seen !== undefined && now() - seen < AUTO_RAISE_FRESH_MS) return null;
@@ -472,7 +607,7 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
     try { active = typeof userActive === 'function' && userActive() === true; } catch {}
     const canRaise = compareVersions(running, RAISE_SINCE) >= 0;
     let answer;
-    try { answer = await front(s, owner, tab, { raise: canRaise && !active }); } catch (error) { answer = safeError(error); }
+    try { answer = await front(s, owner, tab, { raise: canRaise && !active, req }); } catch (error) { answer = safeError(error); }
     if (answer?.ok) {
       shownAt.set(tab, now());
       try { log({ command: 'autoRaise', tab: null, code: answer.raised ? 'RAISED' : 'SHOWN' }); } catch {}
@@ -495,7 +630,7 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
   async function operation(s, owner, tab, action, body = {}, req = null) {
     const op = aliases[action] || action;
     if (!AUTO_RAISE_OPS.includes(op) || !bridge.status().connected || !s?.tabs?.has(tab)) return operate(s, owner, tab, action, body, req);
-    const raising = await autoRaise(s, owner, tab, op);
+    const raising = await autoRaise(s, owner, tab, op, req);
     const result = await operate(s, owner, tab, action, body, req);
     return raising && result && typeof result === 'object' ? { ...result, visibilityNotice: raising.notice, autoRaise: raising.autoRaise, ...(raising.autoRaiseCode ? { autoRaiseCode: raising.autoRaiseCode } : {}) } : result;
   }
@@ -510,10 +645,11 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
     // `raise` (1.8.0) when the caller asks for it.
     if (op === 'front') return front(s, owner, tab, { raise: body.raise === true || body.raise === 'true' });
     if (!supported.has(op)) throw unsupported('This operation is not supported by the extension backend. No debugger is attached; page JavaScript runs through browser_evaluate only.');
-    if (op === 'evaluate' && body.extractor !== undefined && body.extractor !== null && readsReaders()) return evaluateReader(s, owner, tab, body);
+    if (op === 'evaluate' && body.extractor !== undefined && body.extractor !== null && readsReaders()) return evaluateReader(s, owner, tab, body, req);
     if (op === 'evaluate') return evaluate(s, owner, tab, body, req);
-    if (op === 'content') return contentText(s, owner, tab, body);
-    if (op === 'markdown') return contentMarkdown(s, owner, tab, body);
+    if (op === 'x-compose-state') return composeState(s, owner, tab, req);
+    if (op === 'content') return contentText(s, owner, tab, body, req);
+    if (op === 'markdown') return contentMarkdown(s, owner, tab, body, req);
     if (op === 'extract') return extract(s, owner, tab, body, req);
     let shot;
     if (op === 'screenshot') {
@@ -527,22 +663,29 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
       // a selector sent with it is not used). None of them needs "Allow User Scripts".
       if (!LOAD_STATES.includes(body.loadState)) return { ok: false, error: 'Invalid loadState. Use: load, domcontentloaded, networkidle' };
       const timeout = milliseconds(body.timeout, NETWORK_IDLE_TIMEOUT_MAX);
-      return worded(finish(s, tab, await bridge.request('wait', tab, agent(owner), { loadState: body.loadState, ...(timeout ? { timeout } : {}) })));
+      return worded(finish(s, tab, await send('wait', tab, owner, { loadState: body.loadState, ...(timeout ? { timeout } : {}) }, req)));
     }
     if (op === 'snapshot' && body.mode && body.mode !== 'ai') throw unsupported('Extension snapshots support mode="ai" (DOM refs) only.');
     if (HISTORY.includes(op)) {
       // Back and forward take no arguments on the wire; the server and the extension check the landing page.
       bridge.authorize(op, tab, agent(owner), {});
-      try { return finish(s, tab, await bridge.request(op, tab, agent(owner), {})); }
+      try { return finish(s, tab, await send(op, tab, owner, {}, req)); }
       catch (error) { if (error?.code === 'SITE_NOT_APPROVED') error.reason = HISTORY_DESTINATION; throw error; }
     }
     const args = {};
     for (const k of argumentKeys) if (body[k] !== undefined && body[k] !== null) args[k] = ['nthMatch', 'distance', 'maxChars', 'offset', 'timeout'].includes(k) ? Number(body[k]) : body[k];
+    // The money guard on an address (Browser Bridge has no network layer under it: moneyAddress also reads the host).
+    if (op === 'navigate' && moneyGuardActive(s) && typeof args.url === 'string' && moneyAddress(args.url)) return { ok: false, ...moneyNavigationRefusal(args.url), actionStarted: false };
+    if (op === 'click' || op === 'press') {
+      const refusal = writeRefusal(s, req, tab, op, args.key, guardsClicks());
+      if (refusal) return refusal;
+    }
+    if (op === 'click' && guardsClicks()) return guardedClick(s, owner, tab, args, req);
     if (op === 'snapshot') {
       // An extension with the readers pages its snapshot (offset, default 0) and says how long it is; an older one
       // never gets an offset (it would not know what to answer with).
       if (readsReaders()) args.offset = Number.isSafeInteger(args.offset) && args.offset > 0 ? args.offset : 0; else delete args.offset;
-      const result = finish(s, tab, await bridge.request('snapshot', tab, agent(owner), args));
+      const result = finish(s, tab, await send('snapshot', tab, owner, args, req));
       if (!result.ok || result.snapshotTotal === undefined) return result;
       const { snapshotTotal, snapshotNext, ...rest } = result, more = snapshotNext < snapshotTotal;
       return { ...rest, snapshotBudgetApplied: true, snapshotOffset: args.offset, snapshotTotalChars: snapshotTotal, ...(more ? { snapshotTruncated: true, snapshotNextOffset: snapshotNext } : {}) };
@@ -553,7 +696,7 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
       upload = uploadFiles(body.filePaths);
       args.files = upload.names;
     }
-    const result = finish(s, tab, await bridge.request(op, tab, agent(owner), args, upload));
+    const result = finish(s, tab, await send(op, tab, owner, args, req, upload));
     if (op === 'upload' && result.ok && !result.files) {
       // A still-loaded 1.3.0 extension may already have dispatched events. Do not replay it.
       return { ok: false, error: 'The extension returned no file details. Check the page before retrying and reload SynaBun Browser Bridge.' };
@@ -632,7 +775,7 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
           let nav, failure = null;
           try { nav = await operation(created, owner, acq.browserTabId, 'navigate', { url: req.body.url }); } catch (error) { failure = error; }
           if (failure || !nav?.ok) {
-            const body = failure ? await describeError(failure) : { ...safeError(nav), ...(typeof nav?.error === 'string' ? { error: nav.error } : {}) };
+            const body = failure ? await describeError(failure) : { ...safeError(nav), ...(typeof nav?.error === 'string' ? { error: nav.error } : {}), ...(nav?.moneyGuard ? { moneyGuard: true } : {}) };
             let released = false;
             if (!acq.reused) { try { await release(acq.browserSessionId, owner, acq.browserTabId); released = true; } catch {} }
             const closing = acq.reused ? 'Your tab stays as it was.' : released ? (adopt ? 'The taken-over tab went back to the owner, open; you hold no tab from this create.' : 'The tab this create opened was closed; nothing was left open.') : 'The tab this create opened could not be closed (the extension did not answer); it stays yours: close it with browser_session close.';
@@ -662,10 +805,14 @@ export function createExtensionAdapter({ bridge, sessions, uploadRoot, caller, o
       if (!['GET', 'POST'].includes(req.method)) throw unsupported('Tab management is through the extension popup.');
       // Every extension session endpoint is intercepted, including CDP, raw screenshot and UI routes.
       const result = await operation(s, owner, tab, match[2], body, req);
-      // 409: the publish gate's refusal, and a tab front selected but whose page stays hidden, as the Playwright routes answer them.
-      return res.status(result.ok ? 200 : result.code === 'TAB_CLOSED' ? 410 : result.quoteGuard || result.code === 'TAB_NOT_VISIBLE' ? 409 : 400).json(result);
+      return res.status(statusOf(result)).json(result);
     } catch (error) {
       const command = supported.has(match?.[2]) || match?.[2] === 'front' ? match[2] : req.method === 'POST' && ['/sessions', '/acquire'].includes(req.path) ? 'create' : 'session', said = safeError(error);
+      // An answer of its own (the request's deadline left no time to send the command: 408, nothing sent).
+      if (error?.code === 'BROWSER_DEADLINE_EXCEEDED' && error.answer) {
+        try { log({ command, tab: null, code: 'TIMEOUT' }); } catch {}
+        return res.status(statusOf(error.answer)).json(error.answer);
+      }
       try { log({ command, tab: null, code: said.code, ...(errorDetail(said) ? { detail: errorDetail(said) } : {}) }); } catch {}
       return denied(res, error);
     }

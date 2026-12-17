@@ -36,8 +36,8 @@
 // needs it.
 
 import { html, setHTML, ICONS } from '../../skills/studio/sx-dom.js';
-import { teamRows, teamView, splitTeams, clearableTeams, quickActionOf, landQuestionOf, landWithPreview, landCopy } from './ax-teams.js';
-import { baseName } from './ax-library.js';
+import { teamRows, teamView, clearableTeams, quickActionOf, landQuestionOf, landWithPreview, landCopy } from './ax-teams.js';
+import { cleanupDialog } from './ax-inbox-actions.js';
 import { AX_ICONS } from './ax-icons.js';
 import { timeTag, loadingHTML, errorHTML, emptyHTML, errorText, wordOr, shellText } from './ax-ui.js';
 
@@ -115,20 +115,30 @@ const QUICK = Object.freeze({
 
 function listHTML(ctx, st) {
   const { t } = ctx;
-  if (st.loading && !st.rows) return loadingHTML(t);
+  const label = (key, params) => shellText(t, 'agentsStudio.work.' + key, params);
+  if (!st.rows && !st.error) return loadingHTML(t);
   if (st.error) return errorHTML(t, st.error);
-  const rows = st.rows || [];
+  const rows = (st.rows || []).filter(row => !ctx.work.project || row.project === ctx.work.project);
   if (!rows.length) {
     return emptyHTML({
-      icon: AX_ICONS.teams, title: t('agentsStudio.teams.emptyTitle'),
-      lines: [t('agentsStudio.teams.emptyHelp'), st.available === false ? t(st.notRunning ? 'agentsStudio.teams.notRunning' : 'agentsStudio.teams.notAvailable') : t('agentsStudio.teams.emptyHow')],
+      icon: AX_ICONS.teams, title: st.available === false ? label('missingTeams') : label('emptyTeams'),
+      lines: [st.available === false ? t(st.notRunning ? 'agentsStudio.teams.notRunning' : 'agentsStudio.teams.notAvailable') : label('teamsHelp')],
+      actions: html`<button type="button" class="sx-btn" data-act="browse-agents">${label('browseAgents')}</button>`,
     });
   }
-  const { open, finished } = splitTeams(rows);
+  const facts = new Map(ctx.work.model?.groups.flatMap(g => g.tasks.filter(t => t.team).map(t => [t.team.id, t])) || []);
+  const groups = { inProgress: [], readyTeams: [], remaining: [], landedTeams: [], closed: [] };
+  for (const row of rows) {
+    const task = facts.get(row.id);
+    const group = row.finished && row.removable ? 'closed' : task?.candidate ? 'landedTeams' : task?.group === 'ready' ? 'readyTeams'
+      : task?.group === 'running' || !task && row.status === 'running' ? 'inProgress'
+      : ['reports', 'history'].includes(task?.group) || !task && row.removable ? 'closed' : 'remaining';
+    groups[group].push(row);
+  }
   // Whether the server can say a finished team still has worktrees (and remove the ones that do not).
   const removing = ctx.caps.has('teams-remove');
   const clear = clearableTeams(rows);
-  const canClear = ctx.owner && removing && clear.removable.length > 0;
+  const canClear = ctx.owner && !ctx.work.project && removing && clear.removable.length > 0;
   let first = true;
   const rowHTML = (row) => {
     const autofocus = first;
@@ -137,20 +147,31 @@ function listHTML(ctx, st) {
     // beside it, never inside it, and the team's title describes it.
     const quick = ctx.owner ? quickActionOf(row, ctx.caps) : null;
     const titleId = `ax-team-t-${row.id}`;
-    return html`<li class="ax-team-item"><button type="button" class="ax-team-row" data-act="open-team" data-team="${row.id}"${autofocus ? html` data-autofocus` : ''}>
-      <span class="ax-team-row-main"><span class="ax-team-title" id="${titleId}">${row.title || row.id}</span><span class="sx-mono ax-team-id">${row.id}</span></span>
-      <span class="ax-team-row-meta">${statusChip(t, row)}${row.onTarget && !row.onTarget.clean ? html`<span class="ax-team-left">${t('agentsStudio.teams.onTargetBlocked')}</span>` : ''}${row.finished && removing && !row.removable ? html`<span class="ax-team-left">${t('agentsStudio.teams.leftTag')}</span>` : ''}${row.slices !== null ? html`<span>${ctx.tp('agentsStudio.teams.slices', row.slices)}</span>` : ''}${row.density ? html`<span>${wordOr(t, 'agentsStudio.teams.density', row.density)}</span>` : ''}${row.project ? html`<span class="sx-tag" title="${row.project}">${AX_ICONS.pin}<span>${baseName(row.project)}</span></span>` : ''}<span class="sx-spacer"></span>${timeTag(row.createdAt, ctx.locale)}</span>
-    </button>${quick ? html`<span class="ax-team-quick"><button type="button" class="sx-btn sx-btn--sm sx-btn--${QUICK[quick].kind}" data-act="quick" data-quick="${quick}" data-team="${row.id}" aria-describedby="${titleId}"${st.busy ? html` disabled` : ''}>${ICONS.trash}${t(QUICK[quick].label)}</button></span>` : ''}</li>`;
+    const task = facts.get(row.id);
+    const parts = task?.team?.slices;
+    const readOnly = task?.team?.plan?.readOnly;
+    const count = Array.isArray(parts) ? parts.filter(p => [p.phase, p.status].includes(readOnly ? 'completed' : 'integrated')).length : 0;
+    const progress = !row.finished && Array.isArray(parts) && parts.length ? label(readOnly ? 'reviewed' : 'joined', { count, total:parts.length }) : '';
+    const fact = task?.candidate ? label(task.reason.key.split('.').pop(), task.reason.params)
+      : task && !['history','reports','running'].includes(task.group) ? label(task.reason.key.split('.').pop(),task.reason.params) : '';
+    return html`<li class="ax-team-item"><button type="button" class="ax-team-row" id="ax-team-row-${row.id}" data-closed="${String(row.finished)}" data-act="open-team" data-team="${row.id}"${autofocus ? html` data-autofocus` : ''}>
+      <span class="ax-glyph">${AX_ICONS.teams}</span>
+      <span class="ax-team-row-main"><span class="ax-team-title" id="${titleId}">${row.title || row.id}</span>
+      <span class="ax-team-id sx-sr">${row.id}</span>
+      <span class="ax-team-row-meta">${[task?.qualifier || '',progress,fact].filter(Boolean).join(' · ')}</span></span>
+      <span class="ax-team-stage">${statusChip(t, row)}
+      ${row.onTarget && !row.onTarget.clean ? html`<span class="ax-team-left">${t('agentsStudio.teams.onTargetBlocked')}</span>` : ''}
+      ${progress && !row.finished ? html`<span class="ax-strip" aria-hidden="true">${parts.map((_,i) => html`<i class="${i < count ? 'joined' : ''}"></i>`)}</span>` : ''}</span>${ICONS.chevron}
+    </button>${quick ? html`<span class="ax-team-quick"><button type="button" class="sx-btn sx-btn--sm sx-btn--${QUICK[quick].kind}" data-act="quick" data-quick="${quick}" data-team="${row.id}" aria-describedby="${titleId}"${st.busy ? html` disabled` : ''}>${t(QUICK[quick].label)}</button></span>` : ''}</li>`;
   };
   return html`<div class="ax-team-groups">
-    <section class="ax-team-group" aria-labelledby="ax-teams-open-title">
-      <header class="ax-team-group-head"><h4 class="sx-section-title" id="ax-teams-open-title">${t('agentsStudio.teams.openTitle')}</h4><span class="ax-team-group-count">${open.length}</span></header>
-      ${open.length ? html`<ul class="ax-team-list" aria-labelledby="ax-teams-open-title">${open.map(rowHTML)}</ul>` : html`<p class="sx-note">${t('agentsStudio.teams.openEmpty')}</p>`}
-    </section>
-    ${finished.length ? html`<section class="ax-team-group" aria-labelledby="ax-teams-finished-title">
-      <header class="ax-team-group-head"><h4 class="sx-section-title" id="ax-teams-finished-title">${t('agentsStudio.teams.finishedTitle')}</h4><span class="ax-team-group-count">${finished.length}</span><span class="sx-spacer"></span>${canClear ? html`<button type="button" class="sx-btn sx-btn--sm" data-act="clear-finished"${st.busy ? html` disabled` : ''}>${ICONS.trash}${t('agentsStudio.teams.clearFinished')}</button>` : ''}</header>
-      <ul class="ax-team-list" aria-labelledby="ax-teams-finished-title">${finished.map(rowHTML)}</ul>
-    </section>` : ''}
+    ${Object.entries(groups).filter(([,items]) => items.length).map(([name,items]) => html`<section class="ax-team-group" aria-labelledby="ax-teams-${name}">
+      <header class="ax-team-group-head"><h4 class="sx-section-title" id="ax-teams-${name}">${label(name)}</h4><span class="ax-team-group-count">${items.length}</span><span class="sx-spacer"></span>
+      ${name === 'landedTeams' && items.length > 1 && ctx.caps.has('teams-cleanup') ? html`<button type="button" class="sx-btn" data-act="cleanAll">${label('cleanAll')}</button>` : ''}
+      ${name === 'closed' && canClear ? html`<button type="button" class="sx-btn sx-btn--ghost" data-act="clear-finished"${st.busy ? html` disabled` : ''}>${ICONS.trash}${t('agentsStudio.teams.clearFinished')}</button>` : ''}</header>
+      <ul class="ax-team-list">${(name === 'closed' && !st.more ? items.slice(0,5) : items).map(rowHTML)}</ul>
+      ${name === 'closed' && items.length > 5 ? html`<button type="button" data-act="more" class="sx-btn sx-btn--ghost" aria-expanded="${String(!!st.more)}">${label(st.more ? 'less' : 'more', {count:items.length-5})}</button>` : ''}
+    </section>`)}
   </div>`;
 }
 
@@ -257,6 +278,7 @@ function detailHTML(ctx, st) {
   if (st.detailError) return errorHTML(t, st.detailError);
   if (!st.team) return emptyHTML({ icon: AX_ICONS.teams, title: t('agentsStudio.teams.goneTitle'), lines: [t('agentsStudio.teams.goneHelp')], actions: html`<button type="button" class="sx-btn" data-act="back">${t('agentsStudio.teams.backToList')}</button>` });
   const team = teamView(st.team);
+  const report = ctx.work?.model?.groups.flatMap(g => g.tasks).find(task => task.team?.id === team.id && task.outcome === 'report');
   const i = team.integration;
   const l = team.landing;
   const tests = i.tests;
@@ -267,8 +289,8 @@ function detailHTML(ctx, st) {
   // server's own sentence for a code the page does not know), or, without a preview, that the team is not ready yet.
   const landHelp = team.onTarget ? t('agentsStudio.teams.onTargetNothingToLand', { branch: team.onTarget.branch })
     : why ? (why.key ? say(t, why.key, why.params) : why.text)
-      : t('agentsStudio.teams.landNotReady');
-  // With a preview Land is drawn only while it can land; without one it is there and disabled, as before.
+      : team.status === 'ready' && !preview ? shellText(t, 'agentsStudio.work.noPreview') : t('agentsStudio.teams.landNotReady');
+  // Without a preview the branch cannot move.
   const landButton = !preview || team.canLand;
   const busy = st.busy ? html` disabled` : '';
   return html`<div class="ax-team">
@@ -282,7 +304,9 @@ function detailHTML(ctx, st) {
       </dl>
       ${team.attention ? html`<p class="sx-field-note sx-warn-text ax-team-attention" role="note">${team.attention}</p>` : ''}
     </section>
+    ${report ? html`<button type="button" class="sx-btn" data-act="team-report">${shellText(t,'agentsStudio.work.readReport')}</button>` : ''}
     ${onTargetHTML(ctx, st, team)}
+    ${st.team.removal?.blocker ? html`<p class="sx-warn-text">${st.team.removal.blocker}</p>` : ''}
     ${diskHTML(ctx, st, team)}
     <section aria-labelledby="ax-team-slices-title">
       <h4 class="sx-section-title" id="ax-team-slices-title">${ctx.tp('agentsStudio.teams.slices', team.slices.length)}</h4>
@@ -299,6 +323,7 @@ function detailHTML(ctx, st) {
           <div><dt>${t('agentsStudio.teams.tests')}</dt><dd>${!tests ? t('agentsStudio.teams.testsNone') : html`<span class="sx-state-chip ax-run-state ax-run-state--${tests.passed === true ? 'ok' : tests.passed === false ? 'err' : 'idle'}">${t(tests.passed === true ? 'agentsStudio.teams.testsPassed' : tests.passed === false ? 'agentsStudio.teams.testsFailed' : 'agentsStudio.teams.testsUnknown')}</span>${tests.at ? html` ${timeTag(tests.at, ctx.locale)}` : ''}`}</dd></div>
           ${tests?.command ? html`<div><dt>${t('agentsStudio.teams.testCommand')}</dt><dd class="sx-mono">${tests.command}</dd></div>` : ''}
         </dl>
+        ${ctx.owner && team.status === 'ready' && ctx.caps.has('team-comparison') && preview?.targetHead && preview.integrationHead ? html`<button type="button" class="sx-btn" data-act="compare">${shellText(t,'agentsStudio.work.compare')}</button>` : ''}
         ${tests?.summary ? html`<details class="sx-details"><summary>${t('agentsStudio.teams.testOutput')}</summary><pre class="sx-pre sx-pre--sm">${tests.summary}</pre></details>` : ''}
       </section>
       <section class="ax-side-card" aria-labelledby="ax-team-land-title">
@@ -401,14 +426,20 @@ export function renderTeams(main, ctx, st) {
   const title = teamId ? (st.team ? teamView(st.team).title : row?.title) || teamId : t('agentsStudio.rail.teams');
   setHTML(main, html`<section class="sx-place ax-place" aria-labelledby="ax-teams-title">
     <header class="sx-place-head">
-      <button type="button" class="sx-link" data-act="back">${ICONS.back}${shellText(t, ctx.view.from === 'manage-teams' ? 'agentsStudio.teams.manage' : 'agentsStudio.rail.work')}</button>
+      ${teamId ? html`<button type="button" class="sx-link" data-act="back">${ICONS.back}${shellText(t, 'agentsStudio.work.' + (ctx.view.from || 'teams'))}</button>` : ''}
       <h3 class="sx-place-title" id="ax-teams-title" tabindex="-1"${teamId ? html` data-autofocus` : ''}>${title}</h3>
-      ${teamId ? html`<span class="sx-mono sx-dim">${teamId}</span>` : html`<p class="sx-place-sub">${t('agentsStudio.teams.sub')}</p>`}
+      ${teamId ? html`<span class="sx-mono sx-dim">${teamId}</span>` : ctx.work?.project ? html`<button type="button" class="sx-btn" data-act="all-projects">${shellText(t,'agentsStudio.work.allProjects')}</button>` : ''}
       <span class="sx-spacer"></span>
       <button type="button" class="sx-btn sx-btn--sm" data-act="refresh">${ICONS.update}${t('agentsStudio.runs.refresh')}</button>
     </header>
     <div class="sx-place-scroll" id="ax-teams-body">${teamId ? detailHTML(ctx, st) : listHTML(ctx, st)}</div>
   </section>`);
+  if (!teamId && st.returnTo) {
+    const list = main.querySelector('#ax-teams-body');
+    list.scrollTop = st.returnTo.top;
+    document.getElementById(st.returnTo.id)?.focus({ preventScroll:true });
+    st.returnTo = null;
+  }
   // The feed opens at its newest entry.
   const feed = main.querySelector('#ax-team-feed');
   if (feed) feed.scrollTop = feed.scrollHeight;
@@ -633,9 +664,37 @@ export function renderTeams(main, ctx, st) {
     const el = e.target.closest?.('[data-act]');
     if (!el || !main.contains(el) || el.disabled) return;
     const act = el.dataset.act;
-    if (act === 'open-team') ctx.go({ type: 'team', teamId: el.dataset.team });
+    if (act === 'team-report') {
+      const report = ctx.work.model.groups.flatMap(g => g.tasks).find(task => task.team?.id === teamId && task.outcome === 'report');
+      if (report) ctx.readOutcome(report);
+    } else if (act === 'open-team') {
+      st.returnTo = { id: el.id, top: main.querySelector('#ax-teams-body').scrollTop };
+      ctx.go({ type: 'team', teamId: el.dataset.team });
+    } else if (act === 'all-projects') {
+      ctx.work.project = '';
+      ctx.saveWork();
+      ctx.refreshWork();
+      ctx.render();
+    } else if (act === 'browse-agents') ctx.go({ type:'place', place:'agents' });
+    else if (act === 'more') { st.more = !st.more; ctx.render({keepFocus:true}); }
+    else if (act === 'compare') {
+      const view = teamView(st.team);
+      el.disabled = true;
+      ctx.api.comparison(view.id, view.landPreview).then(out => {
+        if (signal.aborted) return;
+        const extra = document.createElement('pre');
+        extra.className = 'sx-pre';
+        extra.textContent = out.diff;
+        return ctx.ask({ title: view.title, wide: true, lines: [out.targetHead + ' → ' + out.integrationHead], extra,
+          buttons: [{ id:'close', label:shellText(t,'agentsStudio.work.close') }] });
+      }).catch(error => { if (!signal.aborted) { ctx.toast(errorText(t,error),'error'); reload(); } })
+        .finally(() => { el.disabled = false; });
+    } else if (act === 'cleanAll') {
+      const candidates = ctx.work.model.buckets.cleanup.flatMap(task => task.candidate ? [task.candidate] : []);
+      cleanupDialog(ctx, candidates, (key, params) => shellText(t, 'agentsStudio.work.' + key, params)).then(result => { if (result) reload(); });
+    }
     else if (act === 'back') ctx.go({ type: 'back' });
-    else if (act === 'refresh' || act === 'retry') { st.error = null; st.detailError = null; reload(); }
+    else if (act === 'refresh' || act === 'retry') { st.error = null; st.detailError = null; ctx.refreshWork?.(); reload(); }
     else if (act === 'focus-run') ctx.focusRun(el.dataset.run);
     else if (act === 'land' || act === 'land-untested') land(act === 'land-untested');
     else if (act === 'discard') discard();

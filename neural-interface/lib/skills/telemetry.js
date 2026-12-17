@@ -17,26 +17,17 @@ const turnOf = (run) => Number(run.usageState?.turn?.n || run.resumeInfo?.inFlig
 export function createSkillTelemetry({ dataDir, deployer, settings, now = Date.now }) {
   const store = localRecord(dataDir, 'usage', { events: [] });
   const pending = new Map();
-  const trim = (events) => events.filter((e) => e.at >= now() - settings().retentionDays * 86400000).slice(-10000);
-  function read() {
+  const maxEvents = 10000;
+  function load() {
     const previous = store.read().events || [];
-    const events = trim(previous);
-    if (events.length !== previous.length) store.write({ events });
-    return events;
+    const cutoff = now() - settings().retentionDays * 86400000;
+    const events = previous.filter((e) => e.at >= cutoff).slice(-maxEvents);
+    return { events, trimmed: events.length !== previous.length };
   }
-  function add(run, inst, kind, method, eventId, strength = 'measured') {
-    if (!eventId) return;
-    const runtime = run.provider === 'claude-code' ? 'claude' : run.provider;
-    const key = hash(`${run.runId}\0${turnOf(run)}\0${eventId}\0${inst.installationId}\0${kind}`);
-    const events = read();
-    if (events.some((e) => e.key === key)) return;
-    // Only attribute bytes that still match the installed export. Drift is health evidence, not approved usage.
-    // (deploy.js installedDigest: where files keep no executable bit, Windows, the bit is the installation's.)
-    if (deployer.installedDigest(inst) !== inst.export.artifactDigest) return;
-    events.push({ key, at: now(), turn: turnOf(run), runRef: hash(String(run.runId)), installationId: inst.installationId,
-      skillId: inst.skillId, revisionId: inst.sourceRevisionId, exportDigest: inst.export.artifactDigest,
-      runtime, kind, method, strength, outcome: null, costUsd: null });
-    store.write({ events: trim(events) });
+  function read() {
+    const { events, trimmed } = load();
+    if (trimmed) store.write({ events });
+    return events;
   }
   function eligible(run) {
     const runtime = run.provider === 'claude-code' ? 'claude' : run.provider;
@@ -50,26 +41,55 @@ export function createSkillTelemetry({ dataDir, deployer, settings, now = Date.n
     const init = initOf(payload);
     const results = run.provider === 'claude-code' && payload?.event?.type === 'user' && Array.isArray(payload.event.message?.content) ? payload.event.message.content.filter((b) => b?.type === 'tool_result') : [];
     if (!calls.length && !init?.skills?.length && !results.length) return;
-    const installs = eligible(run);
-    const unique = (name) => { const found = installs.filter((i) => i.destination.relativePath === name); return found.length === 1 ? found[0] : null; };
-    for (const name of init?.skills || []) { const i = unique(name); if (i) add(run, i, 'discovered', 'runtime_catalog', `init:${name}`); }
+    let installs;
+    const catalog = () => (installs ??= eligible(run));
+    const unique = (name) => { const found = catalog().filter((i) => i.destination.relativePath === name); return found.length === 1 ? found[0] : null; };
+    let batch;
+    let lastIndex;
+    const digests = new Map();
+    const pendingChanges = new Map();
+    function add(inst, kind, method, eventId, strength = 'measured') {
+      if (!eventId) return;
+      if (!batch) {
+        batch = load();
+        lastIndex = new Map(batch.events.map((e, index) => [e.key, index]));
+      }
+      const events = batch.events;
+      const turn = turnOf(run);
+      const key = hash(`${run.runId}\0${turn}\0${eventId}\0${inst.installationId}\0${kind}`);
+      // Only keys still in the rolling retention window count as duplicates.
+      if (lastIndex.get(key) >= Math.max(0, events.length - maxEvents)) return;
+      // Verify the installed bytes once for this installation in this provider event.
+      if (!digests.has(inst)) digests.set(inst, deployer.installedDigest(inst));
+      if (digests.get(inst) !== inst.export.artifactDigest) return;
+      lastIndex.set(key, events.length);
+      const runtime = run.provider === 'claude-code' ? 'claude' : run.provider;
+      events.push({ key, at: now(), turn, runRef: hash(String(run.runId)), installationId: inst.installationId,
+        skillId: inst.skillId, revisionId: inst.sourceRevisionId, exportDigest: inst.export.artifactDigest,
+        runtime, kind, method, strength, outcome: null, costUsd: null });
+      batch.changed = true;
+    }
+    function recordFileRead(path, id) {
+      if (!path.endsWith(`${sep}SKILL.md`)) return;
+      const matches = catalog().filter((i) => path === join(i.destination.path, 'SKILL.md'));
+      if (matches.length === 1) add(matches[0], 'loaded', 'successful_skill_file_read', id, 'inferred');
+    }
+    for (const name of init?.skills || []) { const i = unique(name); if (i) add(i, 'discovered', 'runtime_catalog', `init:${name}`); }
     for (const c of calls) {
       if (!c.id || c.sub) continue;
-      if ((run.provider === 'claude-code' && c.tool === 'Skill') || (run.provider === 'opencode' && c.tool === 'skill')) {
+      if ((run.provider === 'claude-code' && c.tool === 'Skill') || (run.provider === 'opencode' && c.tool === 'skill' && typeof c.ok === 'boolean')) {
         const name = c.input.skill ?? c.input.id ?? c.input.name;
         const i = typeof name === 'string' ? unique(name) : null;
         if (!i) continue;
         if (run.provider === 'claude-code') {
-          add(run, i, 'requested', 'native_skill_tool', c.id);
-          pending.set(`${run.runId}:${turnOf(run)}:${c.id}`, i);
-          if (pending.size > 2000) pending.delete(pending.keys().next().value);
-        } else if (c.ok === true) add(run, i, 'invoked', 'native_skill_tool', c.id);
-        else if (c.ok === false) add(run, i, 'failed', 'native_skill_tool', c.id);
+          add(i, 'requested', 'native_skill_tool', c.id);
+          pendingChanges.set(`${run.runId}:${turnOf(run)}:${c.id}`, i);
+        } else if (c.ok === true) add(i, 'invoked', 'native_skill_tool', c.id);
+        else if (c.ok === false) add(i, 'failed', 'native_skill_tool', c.id);
       }
       // Antigravity reads an installed skill's SKILL.md with its own file tool: a completed read of that exact file.
       if (run.provider === 'antigravity' && (c.tool === 'read_file' || c.tool === 'view_file') && c.ok === true && typeof c.input.path === 'string') {
-        const matches = installs.filter((i) => resolve(c.input.path) === join(i.destination.path, 'SKILL.md'));
-        if (matches.length === 1) add(run, matches[0], 'loaded', 'successful_skill_file_read', c.id, 'inferred');
+        recordFileRead(resolve(c.input.path), c.id);
       }
       if (run.provider === 'codex' && c.tool === 'shell' && c.phase === 'done' && c.ok === true) {
         // A conservative grammar: no pipes, substitutions, multiple commands, or merely mentioning a path.
@@ -78,9 +98,7 @@ export function createSkillTelemetry({ dataDir, deployer, settings, now = Date.n
         if (wrapper) command = wrapper[2];
         const m = /^(?:\/bin\/)?cat\s+(?:--\s+)?(?:"([^"$`\n]+)"|'([^'\n]+)'|(\/[^\s;&|<>$`]+))\s*$/.exec(command);
         if (!m) continue;
-        const path = m[1] || m[2] || m[3];
-        const matches = installs.filter((i) => path === join(i.destination.path, 'SKILL.md'));
-        if (matches.length === 1) add(run, matches[0], 'loaded', 'successful_skill_file_read', c.id, 'inferred');
+        recordFileRead(m[1] || m[2] || m[3], c.id);
       }
     }
     if (run.provider === 'claude-code' && payload?.event?.type === 'user') {
@@ -88,10 +106,17 @@ export function createSkillTelemetry({ dataDir, deployer, settings, now = Date.n
         if (block?.type !== 'tool_result') continue;
         const key = `${run.runId}:${turnOf(run)}:${block.tool_use_id}`;
         const inst = pending.get(key);
-        if (!inst) continue;
-        pending.delete(key);
-        add(run, inst, block.is_error ? 'failed' : 'invoked', 'native_skill_tool', block.tool_use_id);
+        if (!inst || pendingChanges.has(key)) continue;
+        pendingChanges.set(key, null);
+        add(inst, block.is_error ? 'failed' : 'invoked', 'native_skill_tool', block.tool_use_id);
       }
+    }
+    if (batch && (batch.trimmed || batch.changed)) store.write({ events: batch.events.slice(-maxEvents) });
+    // Keep result correlation retryable if the atomic usage write fails.
+    for (const [key, inst] of pendingChanges) {
+      if (inst) pending.set(key, inst);
+      else pending.delete(key);
+      if (pending.size > 2000) pending.delete(pending.keys().next().value);
     }
   }
   function complete(run) {
@@ -113,7 +138,7 @@ export function createSkillTelemetry({ dataDir, deployer, settings, now = Date.n
       if (!groups.has(key)) groups.set(key, { skillId: e.skillId, revisionId: e.revisionId, runtime: e.runtime, discovered: 0, requested: 0, invoked: 0, loaded: 0, failed: 0, lastAt: e.at, costUsd: null });
       const g = groups.get(key); g[e.kind]++; g.lastAt = Math.max(g.lastAt, e.at);
     }
-    return { localOnly: true, enabled: settings().telemetryEnabled, retentionDays: settings().retentionDays, maxEvents: 10000, coverage: USAGE_COVERAGE, rows: [...groups.values()], events: events.slice(-100) };
+    return { localOnly: true, enabled: settings().telemetryEnabled, retentionDays: settings().retentionDays, maxEvents, coverage: USAGE_COVERAGE, rows: [...groups.values()], events: events.slice(-100) };
   }
   return { observe, complete, summary, prune: read, clear() { pending.clear(); store.write({ events: [] }); } };
 }

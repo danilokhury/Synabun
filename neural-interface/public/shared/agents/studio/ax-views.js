@@ -2,13 +2,10 @@
 // SynaBun Neural Interface — Agents Studio: the view machine
 // ═══════════════════════════════════════════
 //
-// Where the window is: Work, an Agents view (Library, Create or Definition reviews), or a detail opened from
-// a place, with its tabs (Edit · Revisions · Runs · Test run). A view is a small plain object; `navigate` is the one
-// function that moves it, so every way in (a rail button, a card, the menu's "Review queue", a link from the
-// Assistant) lands the same way, and what is saved when the window closes is the view itself.
+// Saved routes, menu links, rail destinations and detail return paths.
 // No DOM and no imports.
 
-export const PLACES = Object.freeze(['work', 'agents']);
+export const PLACES = Object.freeze(['inbox', 'running', 'agents', 'teams']);
 export const AGENT_TABS = Object.freeze(['edit', 'revisions', 'runs', 'test']);
 /** The ways into Create (the creator's first step). */
 export const CREATE_MODES = Object.freeze(['blank', 'template', 'copy', 'import', 'describe']);
@@ -37,16 +34,18 @@ export function keyOf(agent) {
   return { id, scope: cleanScope(agent?.scope) || { kind: 'global' } };
 }
 
-export const DEFAULT_VIEW = Object.freeze({ place: 'work', agent: null, tab: 'edit', create: null, teamId: null, from: 'work' });
+export const DEFAULT_VIEW = Object.freeze({ place: 'inbox', agent: null, tab: 'edit', create: null, teamId: null, from: 'inbox' });
 const agentPlaces = ['library', 'review', 'create'];
 const validTeam = id => typeof id === 'string' && TEAM_ID_RE.test(id) ? id : null;
 
 // Menu links and saved windows from before Work use the four original place names.
-function destination(place, teamId) {
+function destination(place, teamId, filter) {
   if (place === 'agents') return 'library';
-  if (place === 'teams') return teamId ? 'teams' : 'work';
-  if (place === 'work' || agentPlaces.includes(place)) return place;
-  return null;
+  if (place === 'work' && ['active', 'finished', 'in-review', 'needs-you'].includes(filter)) place = filter;
+  if (place === 'active') return 'running';
+  if (place === 'finished') return 'history';
+  if (['work', 'needs-you', 'in-review'].includes(place)) return 'inbox';
+  return [...PLACES, ...agentPlaces, 'history'].includes(place) ? place : null;
 }
 
 export function parseOpen(detail) {
@@ -56,7 +55,10 @@ export function parseOpen(detail) {
   const tab = AGENT_TABS.includes(d.tab) ? d.tab : null;
   const create = CREATE_MODES.includes(d.create) ? d.create : null;
   const teamId = validTeam(d.teamId);
-  let place = destination(named, teamId);
+  let place = destination(named, teamId, d.group || d.filter || d.tab);
+  if (named === 'report' && (validTeam(d.runId) || teamId)) return {
+    place: 'inbox', explicit: true, reportLink: validTeam(d.runId) ? 'run-' + d.runId : 'team-' + teamId,
+  };
   if (named === 'new') place = 'create';
   if (named === 'queue') place = 'review';
   if (id && (!place || place === 'library')) place = 'agent';
@@ -73,19 +75,15 @@ export function initialView(saved) {
     const from = destination(s.from, null) || 'library';
     return { ...DEFAULT_VIEW, place: 'agent', agent, tab: AGENT_TABS.includes(s.tab) ? s.tab : 'edit', from };
   }
-  return navigate(DEFAULT_VIEW, { type: 'place', place: destination(s.place, teamId) || 'work', teamId });
+  return navigate(DEFAULT_VIEW, { type: 'place', place: destination(s.place, teamId, s.group || s.filter || s.tab) || 'inbox', teamId });
 }
 
 export function viewToSave(view) {
   return { place: view.place, agent: view.agent, tab: view.tab, teamId: view.teamId, from: view.from };
 }
 
-/** Resolve the actual run's pin against the library. Deleted or unpinned agents still have an Assistant run. */
-export function runDestination(open, agents, caps) {
-  const key = keyOf(open.agent);
-  if (key && caps.has('runs') && (!agents || agents.some(a => agentKeyText(a) === agentKeyText(key)))) {
-    return { type: 'agent', key, tab: 'runs', from: 'work' };
-  }
+// Even a pinned worker needs its own control card, not the agent's run list.
+export function runDestination(open) {
   return { type: 'focus-run', runId: open.runId };
 }
 
@@ -95,16 +93,16 @@ export function navigate(view, a) {
     const teamId = validTeam(a.teamId);
     const place = destination(a.place, teamId);
     if (!place) return view;
-    return { ...DEFAULT_VIEW, place, from: place === 'teams' ? 'work' : place,
+    return { ...DEFAULT_VIEW, place, from: place,
       create: place === 'create' && CREATE_MODES.includes(a.create) ? a.create : null, teamId: place === 'teams' ? teamId : null };
   }
+  if (a.type === 'review-agent') return { ...DEFAULT_VIEW, place: 'review', agent: keyOf(a.key), from: view.place };
   if (a.type === 'agent') {
     const key = keyOf(a.key);
     if (!key) return view;
     const sameAgent = view.place === 'agent' && agentKeyText(view.agent) === agentKeyText(key);
     const previous = view.place === 'agent' ? view.from : view.place;
-    const from = a.from === 'work' || (view.place === 'agent' && previous === 'work') ? 'work'
-      : agentPlaces.includes(previous) ? previous : 'library';
+    const from = destination(a.from || previous) || 'library';
     const tab = AGENT_TABS.includes(a.tab) ? a.tab : (sameAgent ? view.tab : 'edit');
     return { ...DEFAULT_VIEW, place: 'agent', agent: key, from, tab };
   }
@@ -112,15 +110,15 @@ export function navigate(view, a) {
     if (view.place !== 'agent' || !AGENT_TABS.includes(a.tab) || a.tab === view.tab) return view;
     return { ...view, tab: a.tab };
   }
-  if (a.type === 'manage-teams') return { ...DEFAULT_VIEW, place: 'teams' };
+  if (a.type === 'manage-teams') return navigate(view, { type: 'place', place: 'teams' });
   if (a.type === 'team') {
     const teamId = validTeam(a.teamId);
     if (!teamId || (view.place === 'teams' && view.teamId === teamId)) return view;
-    return { ...DEFAULT_VIEW, place: 'teams', teamId, from: view.place === 'teams' && !view.teamId ? 'manage-teams' : 'work' };
+    return { ...DEFAULT_VIEW, place: 'teams', teamId, from: view.teamId ? view.from : view.place };
   }
   if (a.type === 'back') {
-    if (view.place === 'teams' && view.from === 'manage-teams') return navigate(view, { type: 'manage-teams' });
-    if (view.place === 'teams') return { ...DEFAULT_VIEW };
+    if (view.place === 'teams') return view.teamId ? navigate(view, { type: 'place', place: view.from }) : { ...DEFAULT_VIEW };
+    if (view.place === 'review') return navigate(view, { type: 'place', place: view.from });
     if (view.place === 'agent') return navigate(view, { type: 'place', place: view.from });
     if (view.place === 'create') return navigate(view, { type: 'place', place: view.create ? 'create' : 'library' });
     return view;
@@ -133,13 +131,11 @@ export function navigate(view, a) {
   return view;
 }
 
-/** Both places are available on older servers. Badges count outstanding decisions only. */
 export function railModel(view, counts = {}, caps = null) {
-  const work = view.place === 'work' || view.place === 'teams' || (view.place === 'agent' && view.from === 'work');
-  return [
-    { place: 'work', current: work, count: counts.needsYou || null },
-    { place: 'agents', current: !work, count: (!caps || caps.has('reviews')) && counts.review || null },
-  ];
+  const current = view.place === 'agent' || agentPlaces.includes(view.place) ? 'agents' : view.place;
+  return PLACES.filter(place => place !== 'teams' || !caps || caps.has('teams')).map(place => ({
+    place, current: place === current, count: ['inbox', 'running'].includes(place) ? counts[place] || null : null,
+  }));
 }
 
 /** The tabs of an agent the server can serve (`revisions`, `runs`, `test-run` are capabilities of their own). */

@@ -46,6 +46,9 @@ export function agentSections(ctx) {
  * runs the new Studio with the old locale file, and these strings must not show their keys there.
  */
 export const SHELL_COPY = Object.freeze({
+  'agentsStudio.rail.inbox': 'Inbox',
+  'agentsStudio.rail.running': 'Running',
+  'agentsStudio.rail.teams': 'Teams',
   'agentsStudio.rail.work': 'Work',
   'agentsStudio.rail.agents': 'Agents',
   'agentsStudio.rail.taskStatus': 'Task status',

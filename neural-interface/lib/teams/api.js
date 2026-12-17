@@ -21,6 +21,7 @@
 // message, … }`, with the HTTP status that fits.
 
 import { AGENT_DENSITIES, AGENT_DENSITY_WORKERS } from '../agents/density.js';
+import { createGitRunner } from './git.js';
 import { LANDING_MODES } from './landing.js';
 import { TEAM_MESSAGE_KINDS } from './brief.js';
 import { CLOSED_TEAM_STATUSES } from './scheduler.js';
@@ -255,6 +256,7 @@ const count = (value) => (Number.isInteger(value) && value >= 0 ? value : null);
  */
 export const teamListRow = (team) => ({
   id: team.id, project: team.project, title: team.title, status: team.status, density: team.density, slices: team.slices, createdAt: team.createdAt,
+  ...(team.settledAt ? { settledAt: team.settledAt } : {}),
   removable: team.removable === true,
   alreadyOnTarget: onTargetRow(team.alreadyOnTarget),
   liveRuns: count(team.liveRuns),
@@ -358,9 +360,25 @@ export function registerTeamStudioRoutes({ route, reader, owner, json, scheduler
   route('get', '/teams/:id', reader, teamReader, idCheck, run(async (req, res, teams) => {
     const session = sessionOf(req);
     if (session !== null && teams.get(req.params.id) && !teams.ownedBy(req.params.id, session)) return send(res, { ok: false, code: 'TEAM_FORBIDDEN', message: 'That team belongs to another Assistant session.' });
-    const answer = await teams.status(req.params.id, { timeline: 100, by: session !== null ? { kind: 'assistant', sessionId: session } : { kind: 'owner' } });
+    const answer = await teams.status(req.params.id, { timeline: 100, cleanupPreview: session === null, by: session !== null ? { kind: 'assistant', sessionId: session } : { kind: 'owner' } });
     if (!answer.ok) return send(res, answer);
     res.json(teamDetail(answer));
+  }));
+  // Neither paths nor revisions come from the page. Compare only the two
+  // tips of this team's current preview, never an arbitrary Git expression.
+  route('get', '/teams/:id/comparison', owner, idCheck, run(async (req, res, teams) => {
+    const answer = await teams.status(req.params.id, { timeline: 1, by: { kind: 'owner' } });
+    if (!answer.ok) return send(res, answer);
+    const { targetHead, integrationHead } = answer.landing?.preview || {};
+    if (answer.team.status !== 'ready' || !answer.team.project ||
+        ![targetHead, integrationHead].every(h => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(h))
+        || targetHead !== req.query.target || integrationHead !== req.query.integration) {
+      return send(res, { ok: false, code: 'LANDING_PREVIEW_STALE', message: 'Refresh landing checks.' });
+    }
+    const git = createGitRunner({ maxBuffer: 1024 * 1024, timeoutMs: 15000 });
+    const diff = await git(['diff', '--no-ext-diff', '--no-textconv', '--no-color', targetHead, integrationHead, '--'], { cwd: answer.team.project });
+    if (!diff.ok) return send(res, { ok: false, code: 'DIFF_UNAVAILABLE', message: 'Comparison unavailable or too large.' });
+    res.json({ ok: true, targetHead, integrationHead, diff: diff.stdout });
   }));
   route('post', '/teams/:id/land', json, owner, idCheck, run(async (req, res, teams) => {
     const body = req.body || {};

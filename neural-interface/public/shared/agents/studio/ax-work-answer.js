@@ -1,6 +1,29 @@
-import { buildControlResponse, normalizeControlRequest } from '../../assistant/asst-control.js';
+import { buildControlResponse, normalizeControlRequest, CONTROL_KINDS, decisionName } from '../../assistant/asst-control.js';
 import { buildSynaBunChoiceContent } from '../../cdx/cdx-protocol.js';
 import { attr, html } from '../../skills/studio/sx-dom.js';
+
+// Only offer a one-request decision for a provider that supports it and a
+// resource we can describe in full. Rich or persistent grants use the worker card.
+export function permissionChoice(worker, pending) {
+  if (pending?.kind !== 'permission') return null;
+  const provider = pending.protocol?.provider || worker.provider;
+  const method = pending.protocol?.method;
+  const input = pending.input;
+  if (!input || !['claude-code', 'codex', 'opencode'].includes(provider)) return null;
+  const request = { ...pending, method };
+  const normalized = normalizeControlRequest({ requestId:pending.requestId, provider, request });
+  if (normalized?.kind !== CONTROL_KINDS.PERMISSION || normalized.provider !== provider) return null;
+  if (provider === 'codex') {
+    const choices = normalized.decisions?.map(decisionName) || [];
+    if (method !== 'item/commandExecution/requestApproval' || !choices.includes('accept') || !choices.includes('decline')) return null;
+  } else if (pending.toolName !== 'Bash' && pending.toolName !== 'bash') return null;
+  if (typeof input.command !== 'string' || !input.command.trim()) return null;
+  return {
+    lines: [provider, input.cwd || worker.cwd || worker.project, input.description || input.reason, input.command].filter(s => typeof s === 'string' && s),
+    allow: buildControlResponse(normalized, { behavior:'allow', always:false }),
+    deny: buildControlResponse(normalized, { behavior:'deny' }),
+  };
+}
 
 // ACP and Codex both use MCP form elicitation. The Assistant's form normalizer
 // handles schema values, typed answers and the companion field for a custom choice.

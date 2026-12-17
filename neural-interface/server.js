@@ -44,7 +44,7 @@ import { HOOK_SCRIPTS, hookDefinitionsForEvent, hookCommandString, hookInstallBl
 import { claudeHooksStatus } from './lib/claude-hooks-status.js';
 import { createToolPermissionChoices, reconcileToolPermissions, TOOL_CHOICES_FILE } from './lib/tool-permission-choices.js';
 import { createBrowserStartHandoff, startWaitMs } from './lib/browser-start-handoff.js';
-import { browserRequestDeadline, browserV2Enabled, browserRequestMiddleware, assertBrowserRequestActive, browserActionTimeout, markBrowserActionStarted, runBrowserRequest, cancellableBrowserDelay, measureBrowserPhase, createEngagementScheduler, engagementTargetSelector, isEngagementWriteSelector, isXShortcutPublish, isXScriptedWrite } from './lib/browser-execution.js';
+import { browserRequestDeadline, browserV2Enabled, browserRequestMiddleware, assertBrowserRequestActive, browserActionTimeout, markBrowserActionStarted, runBrowserRequest, cancellableBrowserDelay, measureBrowserPhase, createEngagementScheduler, engagementTargetSelector, isEngagementWriteSelector, isXShortcutPublish, isXScriptedWrite, isXBridgeWrite, isXPage, X_BRIDGE_WRITE_REFUSAL, X_BRIDGE_ENTER_REFUSAL } from './lib/browser-execution.js';
 import { sessionCloseDecision, profileStopDecision, otherSessionOwners } from './lib/browser-session-close.js';
 import { isAutomationBrowserRoute, ownerOnlyCreateFields } from './lib/browser-automation-routes.js';
 import { withOnDeviceModelBlocked } from './lib/chromium-on-device-model.js';
@@ -778,7 +778,10 @@ import { createOpencodeCompletionEngine } from './lib/editor-completion-opencode
 import { createEndpointCompletionEngine } from './lib/editor-completion-endpoint.js';
 import { ownerRouteGuard } from './lib/http-guards.js';
 import { createBridgeStore, createExtensionBridge, EXTENSION_ID } from './lib/browser-extension-bridge.js';
+import { createMoneyGuard } from './lib/browser-money-guard.js';
 import { createExtensionAdapter } from './lib/browser-extension-adapter.js';
+import { X_COMPOSE_STATE_SCRIPT } from './lib/x-compose-state.js';
+import { MONEY_TEXT_RE, MONEY_GUARD_MSG, moneyAddress, moneyLabelOf, moneyHit, moneyClickRefusal, moneyNavigationRefusal, xFormSubmitSelector, xSubmitMatches, xPublishDecision, xPublishRefusal } from './lib/browser-write-guard.js';
 import { browserRunningState, createExtensionLauncher, findExtensionHomes, runLaunchPlan } from './lib/browser-extension-launch.js';
 import { detectBrowsers } from './lib/browser-default.js';
 import { compareVersions } from './lib/browser-extension-folder.js';
@@ -25566,6 +25569,7 @@ const agentForgeHost = createAgentForgeHost({
 // ── agents-p6 END ──
 registerAgentsStudioRoutes(app, {
   registry: agentDefinitions, resolver: agentDefinitionResolver, isGuestRequest,
+  inboxChanged: () => broadcastSync({ type: 'assistant:agents-changed', event: { action: 'inbox' } }),
   forge: agentForgeHost, // agents-p6
   // The runs of an agent and the owner's test run (the dispatcher is made later, with the Assistant).
   dispatcher: () => _assistantDispatcher,
@@ -33686,6 +33690,10 @@ app.post('/api/terminal/links/:id/nudge', (req, res) => {
 // Exposes CDP endpoint so Claude Code's Playwright MCP can connect.
 
 const browserSessions = new Map(); // sessionId → { browser, context, page, clients, cdpSession, screencastActive, ... }
+const moneyProtection = createMoneyGuard({
+  store: createBridgeStore(resolve(DATA_HOME, 'browser-extension', 'money-guard.json')),
+  sessions: browserSessions, route: configureMoneyGuardRoute,
+});
 // The listener is lazy: the owner's pairing action opens its loopback port, and so does a pairing a previous process
 // stored (restore() below), so the extension reconnects by itself after a restart.
 const extensionUploadRoot = resolve(DATA_HOME, 'data/extension-uploads');
@@ -33709,6 +33717,7 @@ function extensionRunsActive() {
   return !collectActivity({ assistant, loop }).idle;
 }
 const extensionBridge = createExtensionBridge({
+  moneyProtection,
   runsActive: extensionRunsActive,
   onConnected: version => { extensionUpdate.connected(version); extensionLauncher.connected(); },
   updateStatus: version => {
@@ -33743,8 +33752,40 @@ const extensionLauncher = createExtensionLauncher({
 // (xGateBypassRefusal: no scripted click on a publish / like / repost / follow control) and the spacing of social
 // writes (`pace` in the body, socialWritePacer). The same functions with the same scoping: a loop-owned tab only.
 // One paired browser is one signed-in account, whatever the session object is called: one queue per platform.
+// Clicks (Browser Bridge 1.10.0, the guarded click): the extension checks every click in the page with the money guard
+// of lib/browser-write-guard.js. A loop's click on X (isLoopOwnedRequest, whatever the pacing switch says, as the X
+// publish gate itself) takes two steps (`click`): the extension inspects the target (its engagement class, a ref to
+// it), the server holds the write to its own rules (rateLimitEngagement: the write queue and its pacing, humanThink),
+// then the extension clicks that very element only while it is still that class and the publish gate lets the
+// composer go (`xGate`; SYNABUN_X_GATE=0 switches the gate off as on SynaBun's own browser). A refused click takes no
+// write slot (`wrote`). An Enter press on X stays refused on a loop's tab (`writeRefusal`: a synthetic Enter in the
+// composer publishes with no click to check), and so does a click there while the extension is older than 1.10.0
+// (it cannot guard one). Reads, navigation, typing and every interactive tab are left as they are.
 const extensionEvaluateGate = {
   refusal: ({ session, req, tabId, script }) => xGateBypassRefusal(session, req, { page: session.tabs.get(tabId)?.page, tabId }, 'evaluate', script),
+  writeRefusal({ session, req, op, key, urls, guarded = false }) {
+    if (process.env.SYNABUN_X_GATE === '0' || !isLoopOwnedRequest(session, req)) return null;
+    if (op === 'click' && guarded) return null;
+    if (!(Array.isArray(urls) ? urls : []).some(url => isXBridgeWrite(op, key, url))) return null;
+    loopLog(_paceTerminalId(req), 'browser:x-gate', `refused Browser Bridge ${op === 'press' ? 'Enter press' : 'click'} on X`, {});
+    return { error: op === 'press' && guarded ? X_BRIDGE_ENTER_REFUSAL : X_BRIDGE_WRITE_REFUSAL, quoteGuard: true, actionStarted: false };
+  },
+  // A guarded click (1.10.0): `check`, `inspect` and `approve` are the adapter's steps (lib/browser-extension-adapter.js
+  // clickStep); each answers { clicked, answer, ... }. Answers the route's answer.
+  async click({ session, req, urls, selector, check, inspect, approve }) {
+    if (!isLoopOwnedRequest(session, req) || !(Array.isArray(urls) ? urls : []).some(isXPage)) return (await check()).answer;
+    const seen = await inspect();
+    if (!seen.inspected) return seen.answer;
+    // What the queue and the gate read, as on SynaBun's own browser: the element's engagement class, else the selector.
+    const publish = seen.engagementClass || selector || '';
+    const done = await rateLimitEngagement(session, req, publish, async () => {
+      try { await humanThink(session, req, !seen.engagementClass); assertBrowserRequestActive(req); }
+      catch (error) { throw Object.assign(error, { notSent: true }); }
+      return approve({ guardRef: seen.guardRef, approve: seen.engagementClass, publish, xGate: process.env.SYNABUN_X_GATE !== '0' });
+    }, { key: session.id, wrote: (step, error) => (error ? error.notSent !== true : step?.clicked !== false) });
+    if (done.decision?.log) loopLog(_paceTerminalId(req), 'browser:x-gate', done.decision.log, {});
+    return done.answer;
+  },
   async run({ session, req, execute }) {
     const pace = socialPaceRequest(req?.body);
     if (!pace || !isLoopPaced(session, req)) return { result: await execute() };
@@ -33760,6 +33801,7 @@ const extensionAdapter = createExtensionAdapter({
   bridge: extensionBridge, sessions: browserSessions, uploadRoot: extensionUploadRoot, dataHome: DATA_HOME,
   // The bridge handshake identifies the connection. Local profile settings belong to mirror/attach.
   caller: browserCaller, ownerPage: browserOwnerPageOnly, evaluateGate: extensionEvaluateGate,
+  moneyGuardActive: session => moneyGuardActive(session),
   // browser_content markdown in extension mode: the Playwright route's own converter (nhm, below), called per request.
   htmlToMarkdown: html => nhm.translate(html),
   selected: req => loadBrowserConfig().connectMode === 'extension' && !runMoreLoginPin(browserCaller(req).id),
@@ -35914,10 +35956,8 @@ async function ensureChromeDebuggable(opts = {}) {
 // ad/boost/payment surfaces at the navigation, element, and network layers so no
 // charge can ever originate from the automation. Defense-in-depth: any one layer
 // catches the others' misses.
-
-// URLs the agent must never navigate to (ad creation/management + billing). Does NOT
-// match /professional_dashboard/ (the legit, read-only Page Insights surface).
-const MONEY_URL_RE = /(?:^|\.)business\.facebook\.com|(?:^|\.)adsmanager\.facebook\.com|facebook\.com\/(?:ads\/(?:create|manage|manager|campaign|audience)|adsmanager|ads_manager|ad_center|payments|billing)|secure\.facebook\.com\/payments|\/payments\/(?:dialog|edit|orders)/i;
+// The addresses (MONEY_URL_RE, asked through moneyAddress: the address as written or its host name), the labels (MONEY_TEXT_RE, moneyLabelOf, moneyHit) and the refusal texts come from
+// lib/browser-write-guard.js, which Browser Bridge's guarded click (1.10.0) runs too: one list for both backends.
 
 // Network requests to abort outright (hard money-stop): ad-account graph nodes and
 // the boost/billing hosts. Deliberately EXCLUDES facebook.com/api/graphql/* used by
@@ -35925,21 +35965,9 @@ const MONEY_URL_RE = /(?:^|\.)business\.facebook\.com|(?:^|\.)adsmanager\.facebo
 // match, so organic posting is unaffected while any boost/charge request is killed.
 const MONEY_NET_RE = /(?:business\.facebook\.com|adsmanager\.facebook\.com)|facebook\.com\/(?:ads\/(?:create|manage|manager|campaign|audience)|adsmanager|ads_manager|ad_center|payments|billing)|secure\.facebook\.com\/(?:payments|ads)|graph\.facebook\.com\/v?[0-9.]*\/?act_\d+/i;
 
-// Visible button/link/field labels that mean "spend money". Tested against the SINGLE
-// element the agent is about to act on (not page content), so it is safe to be
-// aggressive. Multi-locale: this account's UI is PT-BR ("Turbinar"/"Impulsionar").
-const MONEY_TEXT_RE = /\b(?:boost(?:\s+post)?|turbinar|impulsionar|promote(?:\s+post)?|promover|promocionar|promouvoir|bewerben|advertise|anuncie|criar an[úu]ncio|create ad|ads?\s+manager|gerenciador de an[úu]ncios|or[çc]amento(?:\s+di[áa]rio)?|daily budget|set\s+(?:a\s+)?budget|definir or[çc]amento|add\s+payment|payment method|forma de pagamento|m[ée]todo de pagamento|confirm(?:ar)?\s+(?:and pay|payment|pagamento)|spend limit)\b/i;
-
-const MONEY_GUARD_MSG = 'SynaBun posts ORGANICALLY only and must never spend money. Do NOT retry — skip this and continue with the next organic action.';
-
-// The guard is ON for every session by default, so SynaBun's autonomous organic loops
-// (Page posts, group seeds, comment replies) can never wander into a Boost/pay control.
-// A session opened for DELIBERATE ads work can opt out via
-// POST /api/browser/sessions/:id/paid-surfaces {allow:true}. The exemption is per
-// session and dies with it — there is no global kill switch, so one ads session can
-// never silently disarm the loops running beside it.
+// The owner switch survives a restart. A session lift lasts only for that session.
 function moneyGuardActive(session) {
-  return !session?.allowPaidAdsSurfaces;
+  return moneyProtection.active(session);
 }
 
 // Read the label of a resolved Playwright locator; return the offending phrase if it
@@ -35948,12 +35976,8 @@ function moneyGuardActive(session) {
 async function moneyGuardLabel(target, session) {
   if (!moneyGuardActive(session)) return null;
   try {
-    const label = await target.evaluate(el => {
-      const get = (a) => (el.getAttribute && el.getAttribute(a)) || '';
-      return [el.innerText || el.textContent || '', get('aria-label'), el.value || '', get('placeholder'), get('title')]
-        .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 300);
-    });
-    if (label && MONEY_TEXT_RE.test(label)) return label.slice(0, 60);
+    const hit = moneyHit(await target.evaluate(moneyLabelOf));
+    if (hit) return hit;
   } catch { /* detached/cross-origin — network guard still covers it */ }
   return null;
 }
@@ -35973,12 +35997,12 @@ function browserAutoHealAllowed() {
   } catch { return false; }
 }
 
-// The money guard's view of a heal target, from the facts the collector read:
-// a session that lifted the guard can never heal, and neither can anything the
-// guard's own vocabulary or URL list would block. Returns a static code or null.
+// Skip the money veto when the owner switches protection off globally.
+// With protection on, the session lift still excludes a tab from auto-heal.
 function autoHealServerVeto(session, facts) {
+  if (!moneyGuardActive({})) return null;
   if (!moneyGuardActive(session)) return 'paid_surfaces_session';
-  if (facts?.hrefRaw && MONEY_URL_RE.test(facts.hrefRaw)) return 'money_url';
+  if (facts?.hrefRaw && moneyAddress(facts.hrefRaw)) return 'money_url';
   if (MONEY_TEXT_RE.test(Object.values(facts?.names || {}).join(' '))) return 'money_label';
   return null;
 }
@@ -35986,13 +36010,23 @@ function autoHealServerVeto(session, facts) {
 // Abort every ad/boost/billing request in a context so no charge can land even if a
 // click or evaluate() slips a boost through. Native Fetch patterns keep unrelated
 // public requests and HTTP cache untouched; Playwright route matchers do not.
-async function installMoneyGuardRoute(ctx) {
-  if (!ctx || ctx.__moneyGuardInstalled) return;
-  await setBrowserNetworkRule(ctx, 'money', {
-    patterns: MONEY_PATTERNS,
-    decide: request => MONEY_NET_RE.test(request.url) ? { abort: true } : null,
-  });
-  ctx.__moneyGuardInstalled = true;
+async function configureMoneyGuardRoute(ctx, active, enabled) {
+  if (ctx.__moneyGuardInstalled === enabled || (!enabled && ctx.__moneyGuardInstalled === undefined)) return;
+  try {
+    await setBrowserNetworkRule(ctx, 'money', enabled ? {
+      patterns: MONEY_PATTERNS,
+      decide: request => active() && MONEY_NET_RE.test(request.url) ? { abort: true } : null,
+    } : null);
+    ctx.__moneyGuardInstalled = enabled;
+  } catch (error) {
+    // A transport can fail after changing its rule. Force the rollback to reapply it.
+    ctx.__moneyGuardInstalled = null;
+    throw error;
+  }
+}
+
+async function installMoneyGuardRoute(session) {
+  return moneyProtection.attach(session);
 }
 
 // ── SynaBun's own OpenCode serves: never opened by the automation browser ──
@@ -36809,6 +36843,7 @@ async function createBrowserSession(options = {}) {
     await cdpStealth.detach().catch(() => {});
   }
 
+  let finishMoneySetup;
   try {
     // browser_console reads what this tab logs from its first page on.
     attachConsoleBuffer(page);
@@ -36820,7 +36855,8 @@ async function createBrowserSession(options = {}) {
     // uses native URL patterns so other public traffic retains its native cache.
     const startServeDenial = browserServePortDenial(startUrl, liveOpencodeServePorts());
     if (startServeDenial) throw new Error(startServeDenial);
-    await installMoneyGuardRoute(context);
+    const session = { context };
+    finishMoneySetup = await installMoneyGuardRoute(session);
     await installServePortGuard(context);
     if (typeof _pageSession !== 'undefined') {
       const marked = await _pageSession.markWorkerBrowserContext(context, { port: PORT, hostNames: machineNames.names() });
@@ -36848,9 +36884,8 @@ async function createBrowserSession(options = {}) {
     // Generate first tab ID
     const firstTabId = randomBytes(4).toString('hex');
 
-    const session = {
+    Object.assign(session, {
       browser,
-      context,
       page,              // alias → active tab's page (backward compat)
       cdpSession,        // alias → active tab's CDP session (backward compat)
       _isPersistent,
@@ -36879,7 +36914,7 @@ async function createBrowserSession(options = {}) {
       // ── Multi-tab support ──
       tabs: new Map(),          // tabId → { page, cdpSession, url, title }
       activeTabId: firstTabId,
-    };
+    });
 
     // Register the first tab
     session.tabs.set(firstTabId, {
@@ -36979,9 +37014,6 @@ async function createBrowserSession(options = {}) {
     // Store the wiring function on the session for creating new tabs
     session._wireTabPageEvents = wireTabPageEvents;
 
-    // ── Money-safety: block all ad/boost/billing network requests in this context ──
-    // Applies to the first tab and every future tab (context-level route).
-    await installMoneyGuardRoute(context);
     // ── SynaBun's own OpenCode serves: no request of this context reaches one ──
     await installServePortGuard(context);
 
@@ -37056,6 +37088,8 @@ async function createBrowserSession(options = {}) {
       }
     }
     throw error;
+  } finally {
+    finishMoneySetup?.();
   }
 }
 
@@ -38430,6 +38464,31 @@ app.post('/api/browser/extension/:action', async (req, res) => {
     return res.json({ ok: true, ...extensionBridge.status() });
   } catch (error) { return res.status(400).json(extensionSafeError(error)); }
 });
+// Browser Settings is available with any backend. Even an automation browser
+// granted owner access cannot change its own financial protection.
+function moneyGuardOwnerOnly(req, res, next) {
+  if (browserCaller(req).automation || !browserOwnerPageOnly(req) || _pageSession.isAutomationBrowser(req)
+    || Object.keys(req.headers).some(name => /^(?:x-synabun-(?:agent|loop|worker|run|mcp)(?:-|$)|mcp-session-id$)/i.test(name))) {
+    return res.status(403).json({ code: 'OWNER_ROUTE', error: 'Only the owner can manage money protection.' });
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+}
+app.get('/api/browser/money-guard', extensionOwnerGuard, moneyGuardOwnerOnly, (_req, res) => {
+  res.json({ moneyGuard: moneyProtection.read() });
+});
+app.post('/api/browser/money-guard', extensionOwnerGuard, moneyGuardOwnerOnly, extensionSettingsOnly, async (req, res) => {
+  if (typeof req.body?.moneyGuard !== 'boolean' || Object.keys(req.body).length !== 1) {
+    return res.status(400).json({ code: 'INVALID_MESSAGE', error: 'Send a boolean moneyGuard value.' });
+  }
+  try {
+    const moneyGuard = await moneyProtection.set(req.body.moneyGuard, 'Settings');
+    extensionBridge.publishMoneyGuard();
+    res.json({ ok: true, moneyGuard });
+  } catch {
+    res.status(500).json({ error: 'Could not change money protection.' });
+  }
+});
 // Semantic context itself runs only on Playwright sessions; the extension adapter has already answered.
 app.use('/api/browser', createBrowserAssistRouter({ browserSessions, getTargetPage, normalizeSelector }));
 
@@ -38822,6 +38881,11 @@ function isLoopPaced(session, req) {
   const tid = _paceTerminalId(req);
   return !!(tid && session?._loopOwned?.has(tid));
 }
+/** Whether the request's run holds this session as a loop, whatever SYNABUN_HUMAN_PACING says (for a rule that must stay closed). */
+function isLoopOwnedRequest(session, req) {
+  const tid = _paceTerminalId(req);
+  return !!(tid && session?._loopOwned?.has(tid));
+}
 async function humanThink(session, req, nonWriting = false) {
   assertBrowserRequestActive(req);
   if (!isLoopPaced(session, req) || (nonWriting && browserV2Enabled())) return;
@@ -38832,9 +38896,12 @@ function loopTypeDelay(session, req) {
 }
 // The write-selector test lives in lib/browser-execution.js (isEngagementWriteSelector) so the
 // auto-heal path refuses on exactly what this queue would hold.
-async function rateLimitEngagement(session, req, selector, execute) {
+// `key`: the session's queue (the route's :id; Browser Bridge's guarded click names its session). `wrote(result,
+// error)`: whether the run took a write slot (lib/browser-execution.js createEngagementScheduler): Browser Bridge's
+// guarded click says false for a click the extension refused or that never left.
+async function rateLimitEngagement(session, req, selector, execute, { key = req?.params?.id, wrote } = {}) {
   if (!isLoopPaced(session, req) || !isEngagementWriteSelector(selector)) return execute();
-  return engagementScheduler.run(req.params.id, req, execute);
+  return typeof wrote === 'function' ? engagementScheduler.run(key, req, execute, { wrote }) : engagementScheduler.run(key, req, execute);
 }
 // Social writes a tool makes through a page script (Bluesky's bluesky_post / bluesky_action / bluesky_dm send) name
 // their platform in the evaluate body (`pace`): a loop's write waits out the account's gap inside this call, or
@@ -38872,87 +38939,11 @@ function routedPageGone(sessionId, session, routed) {
 }
 
 // ── X/Twitter compose-state probe + publish gate ──
-// Deterministic read of the X composer so loops branch on structured state instead of
-// eyeballing screenshots. Lives here (not the MCP server) because the publish hard-gate
-// below needs it server-side; the browser_x_compose_state MCP tool forwards to the
-// /x-compose-state endpoint. Read-only DOM inspection — never types or clicks.
-// quoteCard.type is the crux: 'quote' = a real embedded tweet card rendered (safe to post a
-// quote); 'link' = only a plain link-preview card (posting = a bare reply); 'none' = nothing.
-const X_COMPOSE_STATE_SCRIPT = `
-(() => {
-  const vis = el => { if (!el) return false; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 4 && r.height > 4 && cs.visibility !== 'hidden' && cs.display !== 'none' && el.getAttribute('aria-hidden') !== 'true'; };
-  const MAXLEN = 280;
-  const tas = [...document.querySelectorAll('[data-testid="tweetTextarea_0"]')];
-  const visTas = tas.filter(vis);
-  // Prefer the textarea inside a modal dialog (active reply), else the first visible one.
-  const ta = visTas.find(t => t.closest('[role="dialog"][aria-modal="true"]')) || visTas[0] || tas[0] || null;
-  const composerOpen = !!ta;
-  const composerText = ta ? (ta.innerText || ta.textContent || '').replace(/\\u200b/g, '').replace(/\\u00a0/g, ' ').trim() : '';
-  const charCount = composerText.length;
-
-  // Modal = a visible centered reply dialog that contains a composer.
-  const dialog = [...document.querySelectorAll('[role="dialog"][aria-modal="true"]')].filter(vis).find(d => d.querySelector('[data-testid="tweetTextarea_0"]')) || null;
-  const isModal = !!dialog;
-
-  // Submit button: prefer inline (reply) then compose; scope to the dialog if modal.
-  const scope = dialog || document;
-  // When a modal dialog is open, the button MUST come from inside it — falling back to
-  // document.querySelector would grab an unrelated button elsewhere on the page (e.g. the
-  // home feed's own always-present inline composer sitting behind the compose overlay).
-  const pick = sel => { const b = dialog ? dialog.querySelector(sel) : document.querySelector(sel); return (b && vis(b)) ? b : null; };
-  const inlineBtn = pick('[data-testid="tweetButtonInline"]');
-  const postBtn = pick('[data-testid="tweetButton"]');
-  const sEl = inlineBtn || postBtn;
-  const sTestid = inlineBtn ? 'tweetButtonInline' : (postBtn ? 'tweetButton' : null);
-  const submitButton = sEl ? {
-    testid: sTestid, present: true,
-    enabled: sEl.getAttribute('aria-disabled') !== 'true' && !sEl.disabled,
-    selector: '[data-testid="' + sTestid + '"]'
-  } : { testid: null, present: false, enabled: false, selector: null };
-
-  // Quote-card detection — scope to the composer's nearest [data-testid="attachments"] region
-  // (walk up from the textarea so a feed tweet behind the composer is never matched).
-  let att = null, node = ta;
-  for (let i = 0; i < 8 && node; i++) {
-    const a = node.querySelector && node.querySelector('[data-testid="attachments"]');
-    if (a) { att = a; break; }
-    node = node.parentElement;
-  }
-  const warnings = [];
-  let quoteCard = { present: false, type: 'none', author: null, handle: null, text: null, url: null };
-  if (att) {
-    const embText = att.querySelector('[data-testid="tweetText"]');
-    const embUser = att.querySelector('[data-testid="User-Name"]');
-    const embTweet = att.querySelector('[data-testid="tweet"]');
-    const statusLink = att.querySelector('a[href*="/status/"]');
-    const linkCard = att.querySelector('[data-testid="card.wrapper"], [data-testid^="card.layout"]');
-    const isEmbeddedTweet = !!(embTweet || (embUser && embText) || (att.querySelector('time') && statusLink));
-    if (isEmbeddedTweet) {
-      const lines = embUser ? embUser.innerText.split('\\n').filter(Boolean) : [];
-      quoteCard = { present: true, type: 'quote', author: lines[0] || null, handle: lines.find(l => l.startsWith('@')) || null, text: embText ? embText.innerText : null, url: statusLink ? statusLink.href : null };
-    } else if (linkCard) {
-      quoteCard = { present: true, type: 'link', author: null, handle: null, text: null, url: (att.querySelector('a[href]') || {}).href || null };
-    } else if (statusLink) {
-      quoteCard = { present: true, type: 'quote', author: null, handle: null, text: null, url: statusLink.href };
-      warnings.push('quote card matched by structural fallback (status link in attachments, no card testid) — verify before posting');
-    }
-  }
-
-  const overLimit = charCount > MAXLEN;
-  const _lines = composerText.split('\\n').map(s => s.trim()).filter(s => s.length > 8);
-  const hasStaleDraft = _lines.length > 1 && new Set(_lines).size < _lines.length;
-
-  let recommendedAction = 'unknown';
-  if (!composerOpen) recommendedAction = 'open-composer';
-  else if (quoteCard.type === 'link') recommendedAction = 'fix-quote-url';
-  else if (overLimit) recommendedAction = 'trim-text';
-  else if (!composerText) recommendedAction = 'type';
-  else if (submitButton.present && submitButton.enabled) recommendedAction = 'submit';
-
-  return { composerOpen, composerText: composerText.slice(0, 600), charCount, overLimit, quoteCard, submitButton, isModal, composerCount: tas.length, hasStaleDraft, recommendedAction, warnings };
-})()
-`.trim();
-
+// Deterministic read of the X composer so loops branch on structured state instead of eyeballing screenshots. The
+// script is lib/x-compose-state.js X_COMPOSE_STATE_SCRIPT (one source: the Browser Bridge runs the same text as its
+// fixed reader 'x.compose_state', 1.9.0). It is evaluated here because the publish hard-gate below needs it
+// server-side; the browser_x_compose_state MCP tool forwards to the /x-compose-state endpoint. Read-only DOM
+// inspection — never types or clicks.
 async function getXComposeState(page) {
   const r = await page.evaluate(X_COMPOSE_STATE_SCRIPT);
   return r === undefined ? null : r;
@@ -38961,34 +38952,34 @@ async function getXComposeState(page) {
 // Publish hard-gate for loop-owned tabs: block a tweetButton/tweetButtonInline click that
 // would publish a broken post — a status URL in the body with no quoted-tweet card rendered
 // (the documented "quote misfires into a bare reply" failure), or an empty/stale composer.
-// A probe error blocks the click (inspect, then retry); no composer found lets it through.
-// SYNABUN_X_GATE=0 disables it. Interactive/manual tabs are never gated (same scoping as
-// the rate-limiter). xGateBypassRefusal() below closes the two paths around this gate.
-const _X_STATUS_URL_RE = /https?:\/\/(?:x|twitter)\.com\/[^\s]+\/status\/\d+/i;
-async function xPublishGate(session, req, routed, rawSelector) {
+// The plain form must still expose the one probed button when the queue releases it.
+// A missing legacy composer retains the original behaviour for other controls.
+// SYNABUN_X_GATE=0 disables it. Interactive/manual tabs are never gated. A loop's tab is gated
+// whatever SYNABUN_HUMAN_PACING says (isLoopOwnedRequest, not isLoopPaced): switching the pacing
+// off must not switch off a safety rule. xGateBypassRefusal() below closes the two paths around this gate.
+// What blocks and the words of each refusal are lib/browser-write-guard.js (xPublishDecision, xPublishRefusal), which
+// Browser Bridge's guarded click (1.10.0) runs in the page with the same probe: one gate for both backends.
+async function xPublishGate(session, req, routed, rawSelector, target) {
   if (process.env.SYNABUN_X_GATE === '0') return null;
-  if (!isLoopPaced(session, req)) return null;
+  if (!isLoopOwnedRequest(session, req)) return null;
   if (!rawSelector || !/tweetButton/.test(rawSelector)) return null;
   let st;
-  try { st = await runBrowserRequest(req, () => getXComposeState(routed.page)); } catch { return { error: 'Cannot verify composer state; inspect before publishing.', quoteGuard: true }; }
-  if (!st || !st.composerOpen) return null;
-  const body = (st.composerText || '').trim();
-  if (_X_STATUS_URL_RE.test(body) && st.quoteCard && st.quoteCard.type !== 'quote') {
-    loopLog(_paceTerminalId(req), 'browser:x-gate', `blocked quote misfire (quoteCard.type=${st.quoteCard.type})`, {});
-    return { error: `Publish blocked: the composer body contains a status URL but no quoted-tweet card rendered (quoteCard.type="${st.quoteCard.type}"). Posting now would publish a bare reply/link, not a quote. Wait for the card to render, fix the status URL, or skip this target — do NOT retry the same click.`, quoteGuard: true, composeState: st };
-  }
-  if (!body) {
-    loopLog(_paceTerminalId(req), 'browser:x-gate', 'blocked empty-composer publish', {});
-    return { error: 'Publish blocked: the composer is empty (nothing typed, or a stale/cleared draft). Type your content first; if old text / a "Save draft?" prompt is stuck, discard it and reopen a fresh composer.', quoteGuard: true, composeState: st };
-  }
-  return null;
+  try { st = await runBrowserRequest(req, () => getXComposeState(routed.page)); } catch { return xPublishRefusal({ reason: 'unverifiable' }); }
+  const formSelector = rawSelector === 'x:tweetButton:form' ? xFormSubmitSelector(st) : null;
+  const matched = !!formSelector && await runBrowserRequest(req, () => target.evaluate(xSubmitMatches, formSelector));
+  const decision = xPublishDecision(st, rawSelector, matched);
+  if (!decision) return null;
+  if (decision.log) loopLog(_paceTerminalId(req), 'browser:x-gate', decision.log, {});
+  return xPublishRefusal(decision, st);
 }
 
 // Publishing on X must go through a tweetButton click so xPublishGate and the write
 // queue see it. On loop-owned tabs, refuse the two ways around that: a Cmd/Ctrl+Enter
-// press in the composer, and a browser_evaluate script that clicks a write control.
+// press in the composer, and a browser_evaluate script that clicks a write control (SynaBun's
+// own browser and Browser Bridge's evaluate alike). Loop-owned whatever SYNABUN_HUMAN_PACING says,
+// as the gate itself.
 function xGateBypassRefusal(session, req, routed, kind, payload) {
-  if (process.env.SYNABUN_X_GATE === '0' || !isLoopPaced(session, req)) return null;
+  if (process.env.SYNABUN_X_GATE === '0' || !isLoopOwnedRequest(session, req)) return null;
   let url = '';
   try { url = routed.page.url(); } catch { return null; }
   const hit = kind === 'press' ? isXShortcutPublish(payload, url) : isXScriptedWrite(payload, url);
@@ -39008,22 +38999,14 @@ function xGateBypassRefusal(session, req, routed, kind, payload) {
  * this session and dies with it, so autonomous organic loops running alongside keep all
  * three guard layers. Re-arm with {allow:false}. See MONEY_GUARD_MSG.
  */
-app.post('/api/browser/sessions/:id/paid-surfaces', async (req, res) => {
+app.post('/api/browser/sessions/:id/paid-surfaces', moneyGuardOwnerOnly, async (req, res) => {
   const session = browserSessions.get(req.params.id);
   if (!session) return res.status(404).json({ error: 'Session not found' });
   const allow = req.body?.allow === true;
-  try {
-    if (allow) {
-      // Drop the context-level abort route; the per-call guards read the flag directly.
-      if (session.context) await setBrowserNetworkRule(session.context, 'money', null);
-      if (session.context) session.context.__moneyGuardInstalled = false;
-    } else if (session.context) {
-      await installMoneyGuardRoute(session.context);
-    }
-  } catch (e) {
+  try { await moneyProtection.lift(session, allow); }
+  catch (e) {
     return res.status(500).json({ error: `Failed to ${allow ? 'lift' : 'restore'} the network guard: ${e.message}` });
   }
-  session.allowPaidAdsSurfaces = allow;
   console.warn(`[money-guard] ${allow ? 'LIFTED (ads work)' : 'restored'} for session ${req.params.id}`);
   res.json({ ok: true, sessionId: req.params.id, allowPaidAdsSurfaces: allow });
 });
@@ -39032,8 +39015,8 @@ app.post('/api/browser/sessions/:id/navigate', async (req, res) => {
   const session = browserSessions.get(req.params.id);
   if (!session) return res.status(404).json({ error: 'Session not found' });
   const { url, returnSnapshot, snapshot, compact } = req.body;
-  if (moneyGuardActive(session) && typeof url === 'string' && MONEY_URL_RE.test(url)) {
-    return res.status(400).json({ error: `Blocked navigation to a paid Facebook ads/boost/billing surface (${url.slice(0, 80)}). ${MONEY_GUARD_MSG}`, moneyGuard: true });
+  if (moneyGuardActive(session) && typeof url === 'string' && moneyAddress(url)) {
+    return res.status(400).json(moneyNavigationRefusal(url));
   }
   const servePort = typeof url === 'string' ? browserServePortDenial(url, liveOpencodeServePorts()) : null;
   if (servePort) return res.status(403).json({ error: servePort, servePortGuard: true });
@@ -39484,8 +39467,8 @@ app.post('/api/browser/sessions/:id/click', async (req, res) => {
       }
       return res.status(400).json(resolved.error);
     }
-    const moneyHit = await runBrowserRequest(req, () => moneyGuardLabel(resolved.target, session));
-    if (moneyHit) return res.status(400).json({ error: `Blocked click on a paid Boost/Ads/payment control ("${moneyHit}"). ${MONEY_GUARD_MSG}`, moneyGuard: true });
+    const moneyLabel = await runBrowserRequest(req, () => moneyGuardLabel(resolved.target, session));
+    if (moneyLabel) return res.status(400).json(moneyClickRefusal(moneyLabel));
     if (!ref) targetIdentity = await runBrowserRequest(req, () => captureTargetIdentity(resolved.target, browserActionTimeout(req)));
     if (heal) {
       // Recomputed here from the element itself: the MCP layer's view of risk is never trusted.
@@ -39507,7 +39490,7 @@ app.post('/api/browser/sessions/:id/click', async (req, res) => {
       if (targetIdentity && !await runBrowserRequest(req, () => matchesTargetIdentity(resolved.target, targetIdentity, browserActionTimeout(req)))) {
         return { error: 'Click target was replaced or changed its item while waiting; inspect before retrying.', staleTarget: true };
       }
-      const xGate = await xPublishGate(session, req, routed, guardedSelector);
+      const xGate = await xPublishGate(session, req, routed, guardedSelector, resolved.target);
       if (xGate) return xGate;
       const semanticNow = await runBrowserRequest(req, () => engagementTargetSelector(resolved.target));
       if (semanticNow !== semanticSelector) return { error: 'Click target changed while waiting; inspect before retrying.', staleRef: true };
@@ -40602,6 +40585,7 @@ app.put('/api/browser/config', async (req, res) => {
   try {
     // Full replacement — the frontend sends the complete config object
     const body = validateBrowserLanguageConfig(req.body || {});
+    delete body.moneyGuard; // Only the owner route writes the separate setting.
     // Finding 1 of the re-review of 2026-11-11: only the owner's page changes the default AI browser (connect mode,
     // default MoreLogin profile). browserTerminalGate already keeps this route from automations; this is the route's own.
     if (browserDefaultChangeRefused(req, body, loadBrowserConfig())) return refuseDefaultBrowserChange(res);

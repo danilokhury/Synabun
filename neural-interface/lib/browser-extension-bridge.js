@@ -63,7 +63,7 @@ export function createBridgeStore(path) {
 // `blockedPorts` (its ports; the bridge's own is always added) on this computer, which is localhost, a loopback address
 // or one of `selfHosts` (its names and interface addresses) or a name that resolves to one (`lookupAddresses`).
 export function createExtensionBridge({ port = 3345, log = () => {}, onInventory = () => {}, onConnected = () => {}, updateStatus = () => null, runsActive = () => false, resolvePublic = publicDestination, now = Date.now, forbiddenOrigins = () => [], revokedTabsKept = 1024,
-  commandWait = COMMAND_WAIT, clock = () => performance.now(), fullControl = true, store = null, blockedPorts = () => [], selfHosts = () => [],
+  commandWait = COMMAND_WAIT, clock = () => performance.now(), fullControl = true, store = null, moneyProtection = null, blockedPorts = () => [], selfHosts = () => [],
   lookupAddresses = host => lookup(host, { all: true }) } = {}) {
   if (!Number.isSafeInteger(commandWait) || commandWait < 1 || commandWait > COMMAND_WAIT) fail('INVALID_MESSAGE');
   const waitOf = (op, args) => commandWait < COMMAND_WAIT ? commandWait : operationWait(op, args);
@@ -172,12 +172,31 @@ export function createExtensionBridge({ port = 3345, log = () => {}, onInventory
     to.updateKey = key;
     void to.send(payload(message)).catch(() => { if (to.updateKey === key) to.updateKey = null; });
   }
+  // A status without an id advertises support on this channel. Older extensions
+  // reject unknown payloads. A popup request never goes through the agent command queue.
+  function guardPeer(to) {
+    return moneyProtection && to?.ready && peer === to && enabled && to.ws.readyState === 1
+      && to.generation === authentication && to.key === credential && now() < credentialUntil
+      && compareVersions(to.version, requiredVersion('moneyGuardStatus')) >= 0;
+  }
+  function publishMoneyGuard(to = peer, id, ok = true) {
+    if (!guardPeer(to)) return;
+    const status = { type: 'moneyGuardStatus', moneyGuard: moneyProtection.read(), ok, ...(id && { id }) };
+    void to.send(payload(status)).catch(() => to.ws.close());
+  }
+  async function popupMoneyGuard(to, message) {
+    const current = () => guardPeer(to);
+    try {
+      if (message.moneyGuard !== undefined) await moneyProtection.set(message.moneyGuard, 'extension', current);
+      publishMoneyGuard(to, message.id);
+    } catch { publishMoneyGuard(to, message.id, false); }
+  }
   function update(value, from = null) {
     const { versions, fullControl: fullControlNow, modeVersion, ...next } = inventory(value);
     if (from && modeVersion !== undefined) peerMode(from, fullControlNow, modeVersion);
     if (from && !from.ready) {
       from.ready = true;
-      onConnected(from.version); publishUpdate();
+      onConnected(from.version); publishUpdate(); publishMoneyGuard(from);
       // Only an extension that knows `reset` (it reports a mode) is sent one; an older one keeps what it holds.
       if (resetDue && modeVersion !== undefined) { resetDue = false; void request('reset', null, 'owner').catch(() => { resetDue = true; }); }
     }
@@ -315,6 +334,12 @@ export function createExtensionBridge({ port = 3345, log = () => {}, onInventory
         }
         if (peer?.ws !== ws || !enabled) fail('AUTH_FAILED');
         const message = payload(await wire.decode(raw.toString())); lastSeen = Date.now();
+        if (message.type === 'moneyGuardRequest') {
+          if (peer?.ws !== ws || !guardPeer(peer)) fail('AUTH_FAILED');
+          // A slow network rule update must never hold up incoming command results.
+          void popupMoneyGuard(peer, message);
+          return;
+        }
         if (message.type === 'pong') return;
         if (message.type === 'unpair') { revoke(); return; }
         // A report from this socket's peer only (the decoding above awaited: the peer may have changed meanwhile).
@@ -377,14 +402,34 @@ export function createExtensionBridge({ port = 3345, log = () => {}, onInventory
     if (args.url && !state.sites.includes(publicOrigin(args.url))) fail('SITE_NOT_APPROVED');
     if (op === 'download' && !state.downloads) fail('PERMISSION_REQUIRED');
   }
-  async function request(op, tab, owner, args = {}, upload) {
-    // The revocation generation this command was issued in; an owner revocation that begins later cancels it.
-    const issued = revocations, stale = () => !CONTROL.includes(op) && issued !== revocations;
-    if (pending.size >= 32) fail('TIMEOUT');
-    // This command's wait: an ordinary command's, or a long operation's own. The timer, `expires` and the deadline the
-    // command carries are all this one number.
-    const wait = waitOf(op, args);
-    const msg = command({ type: 'command', id: nonce(), op, tab, owner, args, ...targets(), deadline: wait });
+  // `waitMs`: the most this command may wait (what is left of the caller's own deadline): the wait, and the deadline the
+  // command carries, are never longer. Less than 1 ms left is TIMEOUT before anything is sent. An error thrown before
+  // the command was handed to the connection carries `notSent: true` (a write that certainly did not happen).
+  async function request(op, tab, owner, args = {}, upload, { waitMs } = {}) {
+    let sent = false;
+    try {
+      // The revocation generation this command was issued in; an owner revocation that begins later cancels it.
+      const issued = revocations, stale = () => !CONTROL.includes(op) && issued !== revocations;
+      if (pending.size >= 32) fail('TIMEOUT');
+      // This command's wait: an ordinary command's, or a long operation's own, at most what the caller has left. The
+      // timer, `expires` and the deadline the command carries are all this one number.
+      const until = Number.isFinite(waitMs) ? clock() + waitMs : Infinity;
+      const wait = Math.min(waitOf(op, args), Math.floor(until - clock()));
+      if (!(wait >= 1)) fail('TIMEOUT');
+      const msg = command({ type: 'command', id: nonce(), op, tab, owner, args, ...targets(), deadline: wait });
+      // Checked again right before it is sent (the checks before it may take a DNS lookup): what is left then is the wait.
+      const sending = () => {
+        const left = Math.min(msg.deadline, Math.floor(until - clock()));
+        if (!(left >= 1)) fail('TIMEOUT');
+        msg.deadline = left; sent = true; return left;
+      };
+      return await dispatch(op, tab, owner, args, upload, issued, stale, msg, sending);
+    } catch (error) {
+      if (!sent && error && typeof error === 'object') error.notSent = true;
+      throw error;
+    }
+  }
+  async function dispatch(op, tab, owner, args, upload, issued, stale, msg, sending) {
     try {
       authorize(op, tab, owner, args);
       const version = revision, connection = peer, full = mode.fullControl;
@@ -399,6 +444,7 @@ export function createExtensionBridge({ port = 3345, log = () => {}, onInventory
       if (stale()) fail('CANCELLED');
       if (version !== revision || connection !== peer) authorize(op, tab, owner, args);
       const via = peer;
+      const wait = sending();
       const result = await new Promise((resolve, reject) => {
         // The wait starts here, and the deadline the command carries is what is left of it when it is sent. When the
         // wait ends the command is forgotten (a late result finds no pending entry and is dropped) and the extension is
@@ -450,7 +496,7 @@ export function createExtensionBridge({ port = 3345, log = () => {}, onInventory
   }
   return {
     probe,
-    request, authorize, publishUpdate,
+    request, authorize, publishUpdate, publishMoneyGuard,
     // Whether an agent may be shown or given this page in full control (the session listing): never a browser page
     // or SynaBun's own.
     openable: url => { try { openable(url); return true; } catch { return false; } },

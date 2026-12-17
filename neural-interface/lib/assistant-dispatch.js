@@ -4517,22 +4517,23 @@ export function createAssistantDispatcher({
   }
 
   // ── queries ────────────────────────────────────────────────────────────────
-  function get(runId) {
+  function get(runId, { sync = true } = {}) {
     const entry = entries.get(runId) || null;
     // agent_status reads here: a remember made since the run's last event counts.
-    if (entry && !entry.memoryStored && (entry.lastResult || TERMINAL_STATES.has(entry.state))) syncMemory(entry);
+    if (sync && entry && !entry.memoryStored && (entry.lastResult || TERMINAL_STATES.has(entry.state))) syncMemory(entry);
     return view(entry);
   }
-  function list({ activeOnly = false, assistantSessionId = null, workflowId = null, status = null, limit = 100, includeRemoved = false } = {}) {
-    return [...entries.values()]
+  function list({ activeOnly = false, assistantSessionId = null, workflowId = null, status = null, limit = 100, includeRemoved = false, afterRunId = null } = {}) {
+    const rows = [...entries.values()]
       .filter((entry) => (includeRemoved || !entry.removedAt)
         && (!activeOnly || ACTIVE_STATES.has(entry.state))
         && (!assistantSessionId || entry.assistantSessionId === assistantSessionId)
         && (!workflowId || entry.workflowId === workflowId)
         && (!status || status === 'all' || (status === 'active' ? ACTIVE_STATES.has(entry.state) : status === 'terminal' ? TERMINAL_STATES.has(entry.state) : entry.state === status)))
-      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
-      .slice(0, Math.max(1, Math.min(500, Number(limit) || 100)))
-      .map((entry) => view(entry));
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    const start = afterRunId ? rows.findIndex(row => row.runId === afterRunId) + 1 : 0;
+    if (afterRunId && !start) throw Object.assign(new Error('The roster changed. Refresh the list.'), { status: 409, code: 'ROSTER_CHANGED' });
+    return rows.slice(start, start + Math.max(1, Math.min(500, Number(limit) || 100))).map(view);
   }
   // Check live entries directly: a long queue must not hide an older worker behind the roster's page limit.
   function hasRunAwaitingOwner() {

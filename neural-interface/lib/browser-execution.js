@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { engagementClassOf } from './browser-write-guard.js';
 
 const requests = new AsyncLocalStorage();
 export const browserV2Enabled = () => process.env.SYNABUN_BROWSER_V2 !== '0';
@@ -173,12 +174,17 @@ export function browserRequestMiddleware(req, res, next) {
   });
 }
 
-/** Session-wide write queue: cancelled waiters never execute or consume a write slot. */
+/**
+ * Session-wide write queue: cancelled waiters never execute or consume a write slot.
+ * `wrote(result, error)` (optional) says whether a run that went through took a write slot: false only when nothing was
+ * written for certain (Browser Bridge's guarded click: the extension refused, or the command never left). Without it, a
+ * run takes a slot when it marked its action started (markBrowserActionStarted), or when there is no request state.
+ */
 export function createEngagementScheduler({ now = Date.now, random = Math.random, delay = cancellableBrowserDelay } = {}) {
   const states = new Map();
   return {
     clear(key) { states.delete(key); },
-    async run(key, req, execute) {
+    async run(key, req, execute, { wrote } = {}) {
       const state = states.get(key) || { tail: Promise.resolve(), lastWriteAt: null };
       states.set(key, state);
       const predecessor = state.tail;
@@ -193,10 +199,17 @@ export function createEngagementScheduler({ now = Date.now, random = Math.random
         assertBrowserRequestActive(req);
         // Time from completion conservatively includes preparation and uncertain
         // attempts. A wedged probe must not permanently hold the session queue.
-        try { return await runBrowserRequest(req, execute, 120_000); }
+        let result, error, threw = false;
+        try { result = await runBrowserRequest(req, execute, 120_000); return result; }
+        catch (thrown) { threw = true; error = thrown; throw thrown; }
         finally {
           const request = req?.browserRequest || requests.getStore();
-          if (!request || request.actionStarted) state.lastWriteAt = now();
+          let counted;
+          if (typeof wrote === 'function') {
+            // A judge that fails counts the write: an uncertain write keeps its gap.
+            try { counted = wrote(threw ? undefined : result, threw ? error : undefined) !== false; } catch { counted = true; }
+          } else counted = !request || request.actionStarted;
+          if (counted) state.lastWriteAt = now();
         }
       } finally { release(); }
     },
@@ -215,9 +228,30 @@ export function isEngagementWriteSelector(selector) {
 }
 
 const X_HOST_RE = /^(?:[a-z0-9-]+\.)*(?:x|twitter)\.com$/i;
-function isXPage(url) {
+/** Whether `url` is a page of X: x.com or twitter.com, any subdomain. */
+export function isXPage(url) {
   try { return X_HOST_RE.test(new URL(String(url)).hostname); } catch { return false; }
 }
+
+/**
+ * Browser Bridge: a click, or a press of Enter (with or without modifiers), on a page of X. Before Browser Bridge 1.10.0
+ * the extension clicks with a bare el.click(), which passes none of xPublishGate, the engagement write queue or the
+ * money guard: server.js refuses a loop's click and Enter on X outright there (extensionEvaluateGate.writeRefusal,
+ * X_BRIDGE_WRITE_REFUSAL). From 1.10.0 a loop's click takes the guarded click instead (extensionEvaluateGate.click), and
+ * only the Enter press stays refused (X_BRIDGE_ENTER_REFUSAL): a synthetic Enter in the composer would publish with no
+ * click for the gate to check.
+ */
+export function isXBridgeWrite(op, key, url) {
+  if (op !== 'click' && !(op === 'press' && typeof key === 'string' && /(?:^|\+)(?:Enter|NumpadEnter|Return)$/i.test(key.trim()))) return false;
+  return isXPage(url);
+}
+export const X_BRIDGE_WRITE_REFUSAL = 'Blocked: on an automation tab in Browser Bridge (the owner\'s everyday browser), clicks and Enter presses on X are refused, '
+  + 'because the paired extension is older than 1.10.0 and its clicks do not pass SynaBun\'s X publish gate or its write queue. Browser Bridge 1.10.0 checks them '
+  + '(the owner updates it in SynaBun Settings → Browser); until then X write actions on automation tabs need SynaBun\'s own browser (MoreLogin). '
+  + 'Nothing was clicked. Reads (browser_extract_tweets, browser_x_compose_state, browser_snapshot), browser_navigate and browser_type still work here.';
+export const X_BRIDGE_ENTER_REFUSAL = 'Blocked: on an automation tab in Browser Bridge (the owner\'s everyday browser), Enter presses on X are refused: '
+  + 'a synthetic Enter in the composer would publish without a click SynaBun\'s X publish gate and write queue can check. Publish with browser_click on the '
+  + 'post button instead (browser_x_compose_state gives submitButton.selector); that click is checked. Nothing was pressed.';
 
 /**
  * Cmd/Ctrl+Enter in an X composer publishes without clicking tweetButton, which
@@ -230,7 +264,7 @@ export function isXShortcutPublish(key, url) {
     && isXPage(url);
 }
 
-const X_SCRIPT_TARGET_RE = /tweetButton|confirmationSheetConfirm|["'[=](?:like|unlike|retweet|unretweet)["'\]]|-follow\b/i;
+const X_SCRIPT_TARGET_RE = /tweetButton|aria-multiline|confirmationSheetConfirm|["'[=](?:like|unlike|retweet|unretweet)["'\]]|-follow\b/i;
 const X_SCRIPT_ACTION_RE = /\.click\s*\(|dispatchEvent\s*\(|requestSubmit\s*\(|\.submit\s*\(/;
 
 /**
@@ -245,18 +279,10 @@ export function isXScriptedWrite(script, url) {
     && isXPage(url);
 }
 
-/** Read semantics from the resolved element, including ref-based targets. */
+/**
+ * Read semantics from the resolved element, including ref-based targets: lib/browser-write-guard.js engagementClassOf,
+ * the function Browser Bridge's guarded click runs too (browser-extension/write-guard-generated.js).
+ */
 export async function engagementTargetSelector(target) {
-  return target.evaluate(el => {
-    for (let node = el; node; node = node.parentElement) {
-      const testid = node.getAttribute('data-testid') || '';
-      const label = (node.getAttribute('aria-label') || node.textContent || '').trim();
-      if (/^(tweetButton(?:Inline)?|like|unlike|retweet|unretweet)$/.test(testid) || /-follow$/.test(testid)) {
-        return '[data-testid="' + testid + '"]';
-      }
-      if ((node.tagName === 'BUTTON' || node.getAttribute('role') === 'button')
-        && /^(Follow|Seguir|Segui|Folgen|Suivre)$/.test(label)) return 'button:has-text("Follow")';
-    }
-    return '';
-  });
+  return target.evaluate(engagementClassOf);
 }

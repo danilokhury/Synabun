@@ -23,6 +23,7 @@
 // Errors are JSON `{ ok: false, error, code, … }`: 400 for what the request says, 403 for who sent it, 404, 409
 // for a conflict (with the current etag), 413 for a limit, 428 when an etag is missing.
 
+import { registerInbox } from './agents-inbox.js';
 import { sendGuardError } from './http-guards.js';
 import { registerTeamStudioRoutes } from './teams/api.js'; // agents-p4
 import { sharedTeamScheduler } from './teams/scheduler.js'; // agents-p4
@@ -42,6 +43,7 @@ export const AGENTS_STUDIO_VERSION = 1;
 /** What this server's routes can do: the page shows a feature only while it is listed (public/ reloads before lib/). */
 export const AGENTS_STUDIO_CAPABILITIES = Object.freeze([
   'agents', 'drafts', 'validate', 'lint', 'reviews', 'revisions', 'diff', 'copy', 'export', 'import', 'import-claude-agent', 'resolve', 'runs', 'test-run',
+  'inbox-state', 'team-comparison',
   'teams', // agents-p4: GET /teams, GET /teams/:id, POST /teams/:id/land, POST /teams/:id/discard
   'teams-cleanup', // POST /teams/:id/cleanup (the owner cleans up a landed team's worktrees and branches)
   'teams-remove', // DELETE /teams/:id, POST /teams/clear-finished, `removable` / `removal` in the answers
@@ -130,7 +132,7 @@ export function registerAgentsStudioRoutes(app, {
   registry, resolver, dispatcher = () => null, isGuestRequest = null, ownerGuard = null, pageSession = null,
   assistantOf = null, terminalRefusal = null, projects = () => [], lintContext = null,
   // agents-p4: the team scheduler (lib/teams/scheduler.js), or what returns it. Default: the one server.js shares.
-  teams = sharedTeamScheduler,
+  teams = sharedTeamScheduler, inboxChanged = null,
   forge = null, // agents-p6
 } = {}) {
   if (!registry || !resolver) throw new Error('registerAgentsStudioRoutes needs { registry, resolver }');
@@ -209,6 +211,8 @@ export function registerAgentsStudioRoutes(app, {
     return true;
   };
   const dispatcherOf = () => { try { return (typeof dispatcher === 'function' ? dispatcher() : dispatcher) || null; } catch { return null; } };
+
+  registerInbox({ route, json, owner, safe, registry, dispatcherOf, teams, changed: inboxChanged });
 
   // ── reading ──
   route('get', '/capabilities', reader, safe(async (req, res) => {

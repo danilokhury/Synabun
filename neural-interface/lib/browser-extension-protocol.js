@@ -185,6 +185,37 @@ export const FRONT_SINCE = '1.7.0';
 // it, front is exactly 1.7.0's. A 1.7.0 extension refuses a front with arguments (INVALID_MESSAGE), so the server
 // never sends it one: it answers EXTENSION_RELOAD_REQUIRED itself (requiredVersion), never a front that did not raise.
 export const RAISE_SINCE = '1.8.0';
+// ── The guarded click (1.10.0) ──
+// A click may carry `guard`: the page then checks it with write-guard-generated.js (SynaBun's own money guard,
+// engagement class and X publish gate, generated from neural-interface/lib/browser-write-guard.js) in the same
+// synchronous step as the click:
+//   'check'   clicks unless the target is a money control or a link to a money address (one step);
+//   'inspect' clicks nothing: it answers the target's engagement class and a ref to that element (`guardRef`), or the
+//             money refusal;
+//   'approve' clicks the element `ref` names only while its engagement class is still `approve` (what 'inspect'
+//             answered) and, with `xGate` and a `publish` that names an X publish control, while X's publish gate lets
+//             the composer go. It carries `ref`, `approve`, `publish` and `xGate`, and nothing else.
+// Between 'inspect' and 'approve' the server holds a loop's write to its own rules (the write queue and its pacing, the
+// money guard), so a target that changed meanwhile is refused, never clicked. A guarded answer is ok with
+// `guarded: true` and its outcome as the JSON text of `value` (guardOutcome): `{ clicked: true }`, or `clicked: false`
+// with `inspected` or `refused` (GUARD_REFUSALS). An older extension ends the connection on an argument it does not
+// know, so the server never sends it one (requiredVersion; it answers EXTENSION_RELOAD_REQUIRED itself).
+export const GUARDED_SINCE = '1.10.0';
+// Only the server can add moneyGuard:false to a guarded click. The popup's
+// signed request and the server's status are separate from commands and inventories.
+export const MONEY_GUARD_SINCE = '1.11.0';
+export const GUARD_MODES = Object.freeze(['check', 'inspect', 'approve']);
+export const GUARD_REFUSALS = Object.freeze(['money', 'money_url', 'changed', 'x_gate']);
+// The longest engagement class an 'approve' carries (the classes are short fixed markers, '' for any other element).
+export const GUARD_CLASS_MAX = 256;
+// The outcome of a guarded click, or null for any other answer (an error, an unguarded click, a malformed value).
+export function guardOutcome(result) {
+  if (result?.ok !== true || result.guarded !== true || typeof result.value !== 'string') return null;
+  let outcome; try { outcome = JSON.parse(result.value); } catch { return null; }
+  if (!outcome || typeof outcome !== 'object' || Array.isArray(outcome) || typeof outcome.clicked !== 'boolean') return null;
+  if (outcome.refused !== undefined && !GUARD_REFUSALS.includes(outcome.refused)) return null;
+  return outcome;
+}
 // ── Readers (1.5.0): fixed, read-only page functions shipped in the extension ──
 // `read` runs one of READER_IDS in the agent's tab through chrome.scripting.executeScript({ func }) in the isolated
 // world: no page JavaScript, no "Allow User Scripts", no debugger. A reader is named by its id and nothing else; its
@@ -202,7 +233,13 @@ export const READER_IDS = Object.freeze([
   // One-shot readers.
   'tiktok.profile', 'tiktok.account', 'ig.profile', 'ig.post', 'li.profile', 'li.post', 'li.messages', 'li.network', 'fb.composer_state',
   'youtube.channel_id', 'youtube.channel_ready', 'youtube.channel_name', 'youtube.videos',
+  // The server's own (1.9.0): browser_x_compose_state's probe (neural-interface/lib/x-compose-state.js).
+  'x.compose_state',
 ]);
+// A reader that came after READS_SINCE, with the first extension version that has it. An older extension refuses an id
+// it does not know (INVALID_MESSAGE) and ends the connection, so the server never sends it one: requiredVersion names
+// this version and the bridge answers EXTENSION_RELOAD_REQUIRED itself, before anything is sent.
+export const READER_SINCE = Object.freeze({ 'x.compose_state': '1.9.0' });
 // The readers that take a scroll step (their feed scrolls between reads); every other one only reads.
 export const PAGED_READERS = Object.freeze(['x.tweets', 'fb.posts', 'fb.groups', 'tiktok.feed', 'tiktok.search', 'tiktok.studio', 'wa.chats', 'wa.messages',
   'ig.feed', 'ig.reels', 'ig.search', 'li.feed', 'li.notifications', 'li.search_people', 'li.jobs']);
@@ -214,7 +251,10 @@ export const READ_TEXT_MAX = 1000000;
 // for an older peer, which would otherwise end the connection on the command or argument it does not know.
 export function requiredVersion(op, args = {}) {
   if (op === 'front') return args?.raise === true ? RAISE_SINCE : FRONT_SINCE;
-  if (op === 'read' || op === 'wait' && args?.loadState === 'domcontentloaded' || op === 'snapshot' && args?.offset !== undefined) return READS_SINCE;
+  if (op === 'moneyGuardRequest' || op === 'moneyGuardStatus' || (op === 'click' && args?.moneyGuard !== undefined)) return MONEY_GUARD_SINCE;
+  if (op === 'click' && args?.guard !== undefined) return GUARDED_SINCE;
+  if (op === 'read') return (typeof args?.reader === 'string' && Object.hasOwn(READER_SINCE, args.reader) ? READER_SINCE[args.reader] : null) ?? READS_SINCE;
+  if (op === 'wait' && args?.loadState === 'domcontentloaded' || op === 'snapshot' && args?.offset !== undefined) return READS_SINCE;
   if (longOp(op, args)) return LONG_OPS_SINCE;
   return null;
 }
@@ -278,10 +318,15 @@ export function command(value) {
     return value;
   }
   const a = value.args; object(a, ['url', 'ref', 'selector', 'nthMatch', 'value', 'text', 'key', 'direction', 'distance', 'maxChars', 'offset', 'timeout', 'state', 'files', 'site', 'fullControl', 'version',
-    'expression', 'body', 'params', 'world', 'frame', 'loadState', 'reader', 'step', 'raise']);
+    'expression', 'body', 'params', 'world', 'frame', 'loadState', 'reader', 'step', 'raise', 'guard', 'approve', 'publish', 'xGate', 'moneyGuard']);
   if (value.deadline > commandWait(value.op, a)) fail('INVALID_MESSAGE');
   for (const [k, v] of Object.entries(a)) {
     if (k === 'fullControl') { if (typeof v !== 'boolean') fail('INVALID_MESSAGE'); }
+    // The guarded click (1.10.0): `guard` is click's alone, one of GUARD_MODES; `xGate` a boolean; `approve` a class.
+    else if (k === 'guard') { if (!GUARD_MODES.includes(v) || value.op !== 'click') fail('INVALID_MESSAGE'); }
+    else if (k === 'moneyGuard') { if (v !== false || value.op !== 'click' || !GUARD_MODES.includes(a.guard)) fail('INVALID_MESSAGE'); }
+    else if (k === 'xGate') { if (typeof v !== 'boolean') fail('INVALID_MESSAGE'); }
+    else if (k === 'approve') string(v, GUARD_CLASS_MAX);
     // `raise` (1.8.0) is front's alone, and only ever true: a front without it is sent without the key.
     else if (k === 'raise') { if (v !== true || value.op !== 'front') fail('INVALID_MESSAGE'); }
     else if (k === 'version') { if (!Number.isSafeInteger(v) || v < 0) fail('INVALID_MESSAGE'); }
@@ -310,6 +355,13 @@ export function command(value) {
   if ((a.fullControl !== undefined || a.version !== undefined) && value.op !== 'mode') fail('INVALID_MESSAGE');
   if (['click', 'hover', 'fill', 'select', 'upload'].includes(value.op) && !a.ref && !a.selector) fail('INVALID_MESSAGE');
   if (value.op === 'upload' && !a.files) fail('INVALID_MESSAGE');
+  // 'approve' names the inspected element by its ref and carries its class, the publish marker and the gate switch,
+  // nothing else; those three travel with 'approve' only.
+  const approval = ['approve', 'publish', 'xGate'];
+  if (a.guard === 'approve') {
+    if (typeof a.ref !== 'string' || !a.ref || typeof a.approve !== 'string' || typeof a.publish !== 'string' || typeof a.xGate !== 'boolean'
+      || Object.keys(a).some(k => k !== 'guard' && k !== 'ref' && k !== 'moneyGuard' && !approval.includes(k))) fail('INVALID_MESSAGE');
+  } else if (approval.some(k => a[k] !== undefined)) fail('INVALID_MESSAGE');
   // History traversal names no destination: it carries a tab and nothing else.
   if (HISTORY.includes(value.op) && (value.tab === null || Object.keys(a).length)) fail('INVALID_MESSAGE');
   // front likewise: the agent's tab and nothing else (no address), at most with `raise: true` (1.8.0, checked above).
@@ -371,7 +423,14 @@ export function capabilityReport(value) {
   return value;
 }
 export function payload(value) {
-  if (value?.type === 'updateStatus') {
+  if (value?.type === 'moneyGuardRequest') {
+    object(value, ['type', 'id', 'moneyGuard']); handle(value.id);
+    if (value.moneyGuard !== undefined && typeof value.moneyGuard !== 'boolean') fail('INVALID_MESSAGE');
+  } else if (value?.type === 'moneyGuardStatus') {
+    object(value, ['type', 'id', 'moneyGuard', 'ok']);
+    if (typeof value.moneyGuard !== 'boolean' || typeof value.ok !== 'boolean') fail('INVALID_MESSAGE');
+    if (value.id !== undefined) handle(value.id);
+  } else if (value?.type === 'updateStatus') {
     object(value, ['type', 'version', 'runsActive']);
     if (typeof value.runsActive !== 'boolean' || (value.version !== null && !/^\d{1,5}(\.\d{1,5}){0,3}$/.test(string(value.version, 23)))) fail('INVALID_MESSAGE');
   } else if (value?.type === 'state') { object(value, ['type', 'inventory']); inventory(value.inventory); }
@@ -386,9 +445,10 @@ export function payload(value) {
     // `waitedMs`, and with TAB_NOT_VISIBLE `selected` (the tab is the selected one of its window) and `windowState`.
     // front with `raise` (1.8.0) adds `raised` (chrome.windows.update was called for it) and `windowFocused` (the
     // window reported itself focused afterwards).
+    // A guarded click (1.10.0) adds `guarded: true` with its outcome as the JSON text of `value` (guardOutcome).
     object(value.result, ['ok', 'code', 'error', 'url', 'title', 'snapshotText', 'mode', 'snapshotId', 'content', 'text', 'base64', 'mimeType', 'tab', 'downloadId', 'files',
       'value', 'truncated', 'valueLength', 'errorMessage', 'errorStack', 'loadState', 'loading', 'snapshotTotal', 'snapshotNext',
-      'before', 'visibilityState', 'waitedMs', 'selected', 'windowState', 'raised', 'windowFocused']);
+      'before', 'visibilityState', 'waitedMs', 'selected', 'windowState', 'raised', 'windowFocused', 'guarded']);
     if (typeof value.result.ok !== 'boolean') fail('INVALID_MESSAGE');
     for (const [k, v] of Object.entries(value.result)) {
       if (k === 'ok') continue;
@@ -404,7 +464,7 @@ export function payload(value) {
         if (total > MAX_FILE) fail('INVALID_MESSAGE');
       } else if (k === 'downloadId') { if (!Number.isSafeInteger(v)) fail('INVALID_MESSAGE'); }
       else if (['valueLength', 'snapshotTotal', 'snapshotNext', 'waitedMs'].includes(k)) { if (!Number.isSafeInteger(v) || v < 0) fail('INVALID_MESSAGE'); }
-      else if (['truncated', 'loading', 'selected', 'raised', 'windowFocused'].includes(k)) { if (typeof v !== 'boolean') fail('INVALID_MESSAGE'); }
+      else if (['truncated', 'loading', 'selected', 'raised', 'windowFocused', 'guarded'].includes(k)) { if (typeof v !== 'boolean') fail('INVALID_MESSAGE'); }
       else if (['before', 'visibilityState', 'windowState'].includes(k)) { if (!/^[a-z-]{1,24}$/.test(string(v, 24))) fail('INVALID_MESSAGE'); }
       else string(v, k === 'base64' ? MAX_MESSAGE - 4096 : ['content', 'text', 'snapshotText', 'value'].includes(k) ? EVALUATE_RESULT_MAX : 8192);
     }

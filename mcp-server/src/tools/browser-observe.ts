@@ -641,7 +641,56 @@ const SCROLLABLE_ANCESTOR = (innerSelector: string) =>
 // (neural-interface/tests/x-extractor.browser.mjs) that runs it against X-shaped pages.
 export const TWEET_EXTRACTOR_SCRIPT = `
 (() => {
-  const tweets = Array.from(document.querySelectorAll('[data-testid="tweet"]')).map(el => {
+  // X's newer layout shows only relative text ("58m", "Dec 12") and no <time>: the
+  // status id is a snowflake whose top bits are ms since 2010-11-04T01:42:54.657Z.
+  const postTime = (timeEl, url) => {
+    const datetime = timeEl?.getAttribute('datetime');
+    if (datetime) return datetime;
+    const id = /\\/status\\/(\\d{15,20})(?:[/?#]|$)/.exec(url || '')?.[1];
+    if (!id || typeof BigInt !== 'function') return null;
+    const ms = Number((BigInt(id) >> BigInt(22)) + BigInt(1288834974657));
+    return ms > 1288834974657 && ms < Date.now() + 86400000 ? new Date(ms).toISOString() : null;
+  };
+  // The newer timeline renders plain articles. Only trust the author's own
+  // status permalink, never a quote, a link in the body or an analytics URL.
+  const articlePost = el => {
+    if (!/^(?:www\\.|mobile\\.)?(?:x|twitter)\\.com$/i.test(location.hostname)) return null;
+    const own = selector => Array.from(el.querySelectorAll(selector)).filter(node =>
+      node.closest('article, div[role="link"]') === el);
+    const links = own('a[href]').filter(a => a.href.startsWith(location.origin + '/'));
+    const profile = links.find(a => /^\\/\\w{1,15}$/.test(a.pathname) &&
+      a.innerText.trim().toLowerCase() === '@' + a.pathname.slice(1).toLowerCase());
+    if (!profile) return null;
+    const path = profile.pathname.toLowerCase();
+    const status = links.find(a => a.closest('article, div[lang]') === el &&
+      /^\\/\\w{1,15}\\/status\\/\\d+$/.test(a.pathname) && a.pathname.toLowerCase().startsWith(path + '/status/'));
+    if (!status) return null;
+    const name = links.find(a => a.pathname.toLowerCase() === path && a.innerText.trim() && !a.innerText.trim().startsWith('@'));
+    // Counts never depend on the interface language. The action bar marks each control with
+    // data-engagement-action (reply, retweet, like, bookmark, share); without it, the bar's
+    // first three buttons whose label starts with a number are reply, repost, like, in that
+    // order in every locale. The number is the button's text ("2.7K") or the label's ("0 Replies").
+    const buttons = own('button[aria-label]');
+    const numbered = buttons.filter(b => /^\\s*\\d/.test(b.getAttribute('aria-label')));
+    const count = (action, index) => {
+      const button = buttons.find(b => b.closest('[data-engagement-action]')?.getAttribute('data-engagement-action') === action)
+        || (own('[data-engagement-action]').length ? null : numbered.length >= 3 ? numbered[index] : null);
+      if (!button) return null;
+      const shown = button.innerText.trim();
+      return /^\\d[\\d.,\\s]*[^\\s\\d.,]{0,3}$/.test(shown) ? shown : button.getAttribute('aria-label').match(/\\d[\\d.,]*/)?.[0] || null;
+    };
+    return {
+      author: name?.innerText.trim() || null, handle: profile.innerText.trim(),
+      text: (own('div[lang]').find(node => !node.closest('a')) || own('[id$="-text"]')[0])?.innerText || null,
+      time: postTime(status.querySelector('time') || own('time')[0], status.pathname),
+      url: location.origin + status.pathname,
+      replies: count('reply', 0), reposts: count('retweet', 1), likes: count('like', 2),
+      views: links.find(a => a.pathname === status.pathname + '/analytics')?.innerText.trim() || null,
+    };
+  };
+  const tweets = Array.from(document.querySelectorAll('[data-testid="tweet"], article')).map(el => {
+    if (el.parentElement?.closest('article, [data-testid="tweet"], aside, [role="complementary"]')) return null;
+    if (!el.matches('[data-testid="tweet"]')) return articlePost(el);
     const userNameEl = el.querySelector('[data-testid="User-Name"]');
     const lines = userNameEl ? userNameEl.innerText.split('\\n').filter(Boolean) : [];
     const statusLink = el.querySelector('a[href*="/status/"]');
@@ -649,36 +698,71 @@ export const TWEET_EXTRACTOR_SCRIPT = `
       author:  lines[0] || null,
       handle:  lines.find(l => l.startsWith('@')) || null,
       text:    el.querySelector('[data-testid="tweetText"]')?.innerText || null,
-      time:    el.querySelector('time')?.getAttribute('datetime') || null,
+      time:    postTime(el.querySelector('time'), statusLink?.href),
       url:     statusLink ? statusLink.href : null,
       replies: el.querySelector('[data-testid="reply"] span[data-testid="app-text-transition-container"]')?.innerText || null,
       reposts: el.querySelector('[data-testid="retweet"] span[data-testid="app-text-transition-container"]')?.innerText || null,
       likes:   el.querySelector('[data-testid="like"] span[data-testid="app-text-transition-container"]')?.innerText || null,
       views:   el.querySelector('a[href*="/analytics"] span')?.innerText || null,
     };
-  });
+  }).filter(Boolean);
   // Explore's tabs (trending, for-you, news, ...) list trends, not posts: say what is there.
   if (tweets.length || !/^\\/(explore|i\\/trends)(\\/|$)/.test(location.pathname)) return tweets;
   const rowText = row => (row?.innerText || '').split('\\n').map(s => s.trim()).filter(s => s && s !== '·');
-  // The page's own column only: the sidebar's "What's happening" trends are never the answer.
-  const column = document.querySelector('[data-testid="primaryColumn"]');
-  return Array.from(column ? column.querySelectorAll('[data-testid="trend"]') : []).map((el, i) => {
-    // A cell is rows: context (rank · category), name, an optional post count; the caret button is not one.
-    const rows = Array.from(el.firstElementChild?.children || []).filter(row => !row.querySelector('button'));
-    const context = rowText(rows[0]);
+  // The page's own column only: the sidebar's "What's happening" trends are never the answer. X's untagged layout
+  // (2026-12) has no primaryColumn and no trend testid: the column is <main>, the sidebar an <aside> outside it, and a
+  // trend is a link-like cell to its own search (data-href with src=trend_click), the sidebar's too.
+  const column = document.querySelector('[data-testid="primaryColumn"]') || document.querySelector('main');
+  const inColumn = sel => Array.from(column ? column.querySelectorAll(sel) : [])
+    .filter(el => !el.closest('aside, [role="complementary"], [data-testid="sidebarColumn"]'));
+  const tagged = inColumn('[data-testid="trend"]');
+  const cells = tagged.length ? tagged : inColumn('div[role="link"][data-href*="src=trend_click"]');
+  // A post count in any language: one number (its separators and decimal marks included) with a short word or two
+  // around it, "66,1K posts", "12.300 Posts", "1.2万件のポスト". Never a label (a colon) and never two numbers.
+  const postCount = /^[^\\p{Nd}:]{0,12}\\p{Nd}[\\p{Nd}.,\\s\\u00a0\\u202f\\u066b\\u066c]*[^\\p{Nd}:]{1,24}$/u;
+  return cells.map((el, i) => {
+    // A cell is rows: context (rank · category), name, an optional row linking another trend ("Assunto do momento:
+    // Renata", "Trending with …"), an optional post count; the caret button is not one. Untagged, the rows are the
+    // first block of two or more plain blocks with no button in it (the caret sits beside it).
+    const box = el.matches('[data-testid="trend"]') ? el.firstElementChild : Array.from(el.querySelectorAll('div')).find(d =>
+      d.children.length >= 2 && !d.querySelector('button') && Array.from(d.children).every(c => c.tagName === 'DIV'));
+    const rows = Array.from(box?.children || []).filter(row => !row.querySelector('button'));
+    // The context row's pieces (rank, category) are its children: read one by one, they never run together.
+    const context = rows[0]?.children.length > 1 ? Array.from(rows[0].children).flatMap(rowText) : rowText(rows[0]);
     const rank = /^\\d+$/.test(context[0] || '') ? Number(context[0]) : null;
     const name = rowText(rows[1]).join(' ') || null;
+    // The count is the last row after the name, and only when it reads as one: the row linking another trend sits
+    // before it, and X leaves the count out of some cells, so a cell without one has none (null), never a neighbour's.
+    const last = rows.length > 2 ? rows[rows.length - 1] : null;
+    const count = last && !last.querySelector('a') ? rowText(last).join(' ') : '';
     return {
       type: 'trend',
       rank: rank ?? i + 1,
       category: (rank === null ? context : context.slice(1)).join(' ') || null,
       text: name,
-      posts: rowText(rows[2]).join(' ') || null,
+      posts: postCount.test(count) ? count : null,
       url: name ? 'https://x.com/search?q=' + encodeURIComponent(name) + '&src=typed_query&f=live' : null,
     };
   });
 })()
 `.trim();
+
+// Run only when the extractor returned nothing: counts the posts the page does show (top-level
+// articles, tagged or not, holding a status permalink), whatever markup they use. A promoted
+// post without a permalink is not counted. One expression, DOM queries only.
+export const TWEET_PAGE_PROBE_SCRIPT = `
+(() => ({
+  posts: Array.from(document.querySelectorAll('article, [data-testid="tweet"]')).filter(el =>
+    !el.parentElement?.closest('article, [data-testid="tweet"], aside, [role="complementary"]') &&
+    Array.from(el.querySelectorAll('a[href]')).some(a => /^\\/\\w{1,15}\\/status\\/\\d+$/.test(a.pathname))).length,
+}))()
+`.trim();
+
+export function unparsedTweetsMessage(posts: number): string {
+  return `No tweets parsed: ${posts} post(s) are on the page, but the extractor could not read any of them. ` +
+    'Scrolling or retrying will not help: X\'s markup has changed, or (in the Browser Bridge) the extension is older than this SynaBun and needs a reload. ' +
+    'Report this as an extractor bug. Until it is fixed, read the posts with browser_evaluate: each article holds a permalink a[href] ending in /status/<id>.';
+}
 
 export const browserExtractTweetsSchema = {
   ...pagedExtractorFields,
@@ -698,15 +782,24 @@ export async function handleBrowserExtractTweets(args: PagedArgs & { sessionId?:
     ...args, dedupeKeys: ['url'],
   });
   if ('error' in res) return text(`Extract failed: ${res.error}`);
-  if (res.items.length === 0) return emptyExtraction(resolved, 'browser_extract_tweets', 'an X/Twitter timeline, profile or search results page', 'No tweets found. Try browser_scroll (or pass scrolls:2) then retry.');
+  if (res.items.length === 0) {
+    // "Nothing on the page" and "posts the extractor could not read" need different next steps:
+    // scrolling helps the first and never the second.
+    let posts: unknown;
+    try { posts = ((await ni.evaluate(resolved.sessionId, TWEET_PAGE_PROBE_SCRIPT, resolved.tabId))?.result as { posts?: unknown } | undefined)?.posts; } catch { /* no probe: the generic answer */ }
+    if (typeof posts === 'number' && posts > 0) return text(unparsedTweetsMessage(posts));
+    return emptyExtraction(resolved, 'browser_extract_tweets', 'an X/Twitter timeline, profile or search results page', 'No tweets found. Try browser_scroll (or pass scrolls:2) then retry.');
+  }
 
   return text(formatExtraction(extractedTypesAre(res, 'trend') ? 'trend' : 'tweet', res));
 }
 
 // ── browser_x_compose_state ──
 // Read-only structured read of the X composer so a loop branches on fields instead of
-// eyeballing a screenshot. The detection script + the loop publish gate that shares it
-// live server-side (neural-interface/server.js); this tool just forwards to that endpoint.
+// eyeballing a screenshot. The detection script lives in neural-interface/lib/x-compose-state.js
+// (Browser Bridge 1.9.0 runs the same text as its reader `x.compose_state`); the loop publish gate
+// that shares it is server-side (neural-interface/server.js, SynaBun's own browser only). This tool
+// just forwards to the /x-compose-state endpoint.
 
 export const browserXComposeStateSchema = {
   sessionId: z.string().optional().describe('Browser session ID. If omitted, auto-selects the only open session.'),
@@ -714,15 +807,15 @@ export const browserXComposeStateSchema = {
 };
 
 export const browserXComposeStateDescription =
-  'Inspect the X/Twitter compose surface in ONE call (read-only). Returns: composerOpen, composerText (read back from [data-testid="tweetTextarea_0"]), charCount, overLimit; ' +
-  'quoteCard {present, type:"quote"|"link"|"none", author, handle, text, url} — type "quote" means a real embedded quoted-tweet card rendered (safe to post a quote), "link" means only a plain link-preview card (posting would publish a bare reply — do NOT post; fix the status URL or skip the target), "none" means nothing embedded; ' +
-  'submitButton {testid:"tweetButtonInline"|"tweetButton", present, enabled, selector} (tweetButtonInline for inline replies, tweetButton for the compose dialog); ' +
+  'Inspect the X/Twitter compose surface in ONE call (read-only). Returns composerOpen, editorSelector (the active editor for browser_type), composerText, charCount, overLimit. ' +
+  'quoteCard {present, type:"quote"|"link"|"none", author, handle, text, url} — type "quote" means a real embedded quoted-tweet card rendered (safe to post a quote), "link" means only a plain link-preview card (posting would publish a bare reply — do NOT post; fix the status URL or skip the target), "none" means nothing embedded; a status URL in the body without a quote card is always recommendedAction "fix-quote-url"; ' +
+  'submitButton {testid:"tweetButtonInline"|"tweetButton"|null, present, enabled, selector}. Use only the returned selector. New X forms have no testid and are recognised in any interface language. ' +
   'isModal (the glitchy centered reply dialog is open — close it and retry inline), composerCount (>1 ⇒ pass nthMatch to disambiguate the two reply textareas), hasStaleDraft (duplicated/garbled leftover text — discard and reopen), warnings[]; and ' +
   'recommendedAction {submit|type|open-composer|fix-quote-url|trim-text|unknown} — the deterministic next step. ' +
-  'QUOTE flow: navigate x.com/compose/tweet, browser_type the full status URL, call this probe, post via submitButton.selector ONLY if quoteCard.type==="quote". ' +
+  'QUOTE flow: navigate x.com/compose/post, browser_type the full status URL into editorSelector, call this probe, post via submitButton.selector ONLY if quoteCard.type==="quote". ' +
   'REPLY flow: click the reply icon, call this probe, if isModal close it and retry inline, type, post via submitButton.selector. ' +
   'After submitting, re-call this probe (composer should have cleared) and confirm with browser_extract_tweets on the author profile /with_replies (a NEW, higher status id = published). ' +
-  'On loop tabs a server-side gate ALSO blocks a tweetButton click when a status URL is in the body but quoteCard.type!=="quote" (response carries quoteGuard) — so a quote can never silently misfire into a bare reply. Read-only — never types or clicks. ' +
+  'In SynaBun\'s own browser (MoreLogin/Playwright) a server-side gate ALSO blocks a loop tab\'s submit click when a status URL is in the body but quoteCard.type!=="quote" (response carries quoteGuard), so a quote cannot misfire into a bare reply. In Browser Bridge (the owner\'s everyday browser) the same gate checks a loop tab\'s submit click from Bridge 1.10.0 on (with an older Bridge that click is refused outright, quoteGuard); a loop tab\'s Enter press on X is refused with every version, so post via submitButton.selector. This probe needs Bridge 1.9.0 or later there. Read-only — never types or clicks. ' +
   'When recommendedAction is "unknown" or warnings[] is non-empty, an additive `judgment` {advisory:true, state, confidence, suggestedControl?, note} may appear: a Jev reading of the ambiguous probe built from booleans and counts only (never the composer text or the quoted post). It never changes the fields above; re-probe after acting on it.';
 
 export async function handleBrowserXComposeState(args: { sessionId?: string; tabId?: string }) {

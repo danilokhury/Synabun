@@ -15,7 +15,15 @@ export function createExternalScanners({ settings, adapters = {}, timeoutMs = 30
     if (record?.signature === signature()) return record.results;
     return list().filter((e) => e.enabled).map((e) => ({ engine: e.id, digest, required: true, status: 'incomplete', reason: 'scan_required' }));
   }
-  function list() { return EXTERNAL_SCANNERS.map((e) => ({ ...e, enabled: settings().scanners.includes(e.id), available: !!(adapters[e.id]?.version && adapters[e.id]?.isolated && !adapters[e.id]?.outbound && typeof adapters[e.id]?.scan === 'function'), status: !settings().scanners.includes(e.id) ? 'skipped' : adapters[e.id]?.version && adapters[e.id]?.isolated && !adapters[e.id]?.outbound && typeof adapters[e.id]?.scan === 'function' ? 'ready' : 'unavailable' })); }
+  function list() {
+    const scanners = settings().scanners;
+    return EXTERNAL_SCANNERS.map((e) => {
+      const enabled = scanners.includes(e.id);
+      const adapter = adapters[e.id];
+      const available = !!(adapter?.version && adapter.isolated && !adapter.outbound && typeof adapter.scan === 'function');
+      return { ...e, enabled, available, status: !enabled ? 'skipped' : available ? 'ready' : 'unavailable' };
+    });
+  }
   async function scan(revision, folder) {
     let results = [];
     const startedSignature = signature();

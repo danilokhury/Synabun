@@ -81,7 +81,7 @@ export function renderReview(main, ctx) {
   life = new AbortController();
   const { signal } = life;
   const { t } = ctx;
-  const queue = reviewQueue(ctx.agents);
+  const queue = reviewQueue(ctx.agents).filter(a => !ctx.view.agent || agentKeyText(a) === agentKeyText(ctx.view.agent));
   const body = ctx.loading ? loadingHTML(t)
     : ctx.loadError && !ctx.agents.length ? errorHTML(t, ctx.loadError)
     : !queue.length ? emptyHTML({ icon: ICONS.review, title: t('agentsStudio.review.emptyTitle'), lines: [t('agentsStudio.review.emptyHelp'), t('agentsStudio.review.emptyHow')], actions: ctx.canDraft ? html`<button type="button" class="sx-btn" data-act="go-create">${ICONS.plus}${t('agentsStudio.library.newAgent')}</button>` : '' })
@@ -91,7 +91,7 @@ export function renderReview(main, ctx) {
       <h3 class="sx-place-title" id="ax-review-title" tabindex="-1" data-autofocus>${t('agentsStudio.rail.agents')}</h3>
       <p class="sx-place-sub">${queue.length ? ctx.tp('agentsStudio.review.waiting', queue.length) : t('agentsStudio.review.sub')}</p>
     </header>
-    ${agentSections(ctx)}
+    ${ctx.view.agent ? html`<button type="button" class="sx-link" data-act="back">${ICONS.back}${t(`agentsStudio.rail.${ctx.view.from}`)}</button>` : agentSections(ctx)}
     ${ctx.awaitingDraft ? html`<div class="sx-place-notices"><div class="sx-notice sx-notice--info">${AX_ICONS.send}<span class="sx-notice-text">${t('agentsStudio.review.awaiting')}</span></div></div>` : ''}
     <div class="sx-place-scroll" id="ax-review-list">${body}</div>
   </section>`);
@@ -108,6 +108,7 @@ export function renderReview(main, ctx) {
         ctx.caps.has('diff') ? ctx.api.diff(key, { to: 'draft' }).then((res) => res.diff) : Promise.resolve(null),
         ctx.api.get(key),
       ]);
+      if (got.agent?.draftDefinition?.etag !== agent.draft.etag) throw new Error(t('agentsStudio.review.reading'));
       state = { diff, validation: got.validation || null, warnings: got.warnings || [], agent: got.agent };
     } catch (error) { state = { error }; }
     loaded.set(id, state);
@@ -129,7 +130,7 @@ export function renderReview(main, ctx) {
     const card = el.closest('.ax-review-card');
     const buttons = card ? [...card.querySelectorAll('button')] : [el];
     for (const b of buttons) b.disabled = true;
-    try { await work(); ctx.changed(); await ctx.reload(); } catch (error) {
+    try { await work(); ctx.changed(); await ctx.reload(); if (ctx.view.place === 'review' && ctx.view.agent) ctx.go({ type: 'back' }); } catch (error) {
       ctx.toast(t(name, { error: errorText(t, error) }), 'error');
       // What was read may be out of date (a draft changed meanwhile): the queue is read again.
       if (error.conflict) { forgetReview(); await ctx.reload(); return; }
@@ -141,6 +142,7 @@ export function renderReview(main, ctx) {
     const el = e.target.closest?.('[data-act]');
     if (!el || !main.contains(el) || el.disabled) return;
     const act = el.dataset.act;
+    if (act === 'back') { ctx.go({ type: 'back' }); return; }
     if (act === 'retry') { ctx.reload(); return; }
     if (act === 'go-create') { ctx.go({ type: 'place', place: 'create' }); return; }
     const agent = agentOf(el.dataset.agent);

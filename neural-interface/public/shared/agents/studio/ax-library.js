@@ -14,7 +14,7 @@ export const STATUS_FILTERS = Object.freeze(['all', ...STATUSES]);
 export const SCOPE_FILTERS = Object.freeze(['all', 'global', 'project']);
 export const SORTS = Object.freeze(['updated', 'name', 'status']);
 export const LAYOUTS = Object.freeze(['cards', 'list']);
-export const DEFAULT_FILTERS = Object.freeze({ q: '', scope: 'all', status: 'all', provider: 'all', sort: 'updated', layout: 'cards' });
+export const DEFAULT_FILTERS = Object.freeze({ q: '', scope: 'all', status: 'all', provider: 'all', sort: 'updated', layout: 'list' });
 
 const STATUS_ORDER = { in_review: 0, draft: 1, approved: 2, withdrawn: 3 };
 const lower = (value) => String(value ?? '').toLowerCase();
@@ -28,7 +28,7 @@ export function cleanFilters(saved) {
     status: STATUS_FILTERS.includes(s.status) ? s.status : 'all',
     provider: typeof s.provider === 'string' && s.provider ? s.provider : 'all',
     sort: SORTS.includes(s.sort) ? s.sort : 'updated',
-    layout: LAYOUTS.includes(s.layout) ? s.layout : 'cards',
+    layout: LAYOUTS.includes(s.layout) ? s.layout : DEFAULT_FILTERS.layout,
   };
 }
 

@@ -894,7 +894,8 @@ export function createAgentRegistry({ dir, builtins = [], platform = desktopPlat
   function stats() {
     const all = everyAgent();
     let bytes = 0;
-    const walk = (folder) => { let names = []; try { names = readdirSync(folder); } catch { return; } for (const name of names) { const path = join(folder, name); let st; try { st = statSync(path); } catch { continue; } if (st.isDirectory()) walk(path); else bytes += st.size; } };
+    // The Studio inbox state (lib/agents-inbox.js) lives in this folder but is not agent storage.
+    const walk = (folder) => { let names = []; try { names = readdirSync(folder); } catch { return; } for (const name of names) { if (folder === dir && name.startsWith('.inbox-state.json')) continue; const path = join(folder, name); let st; try { st = statSync(path); } catch { continue; } if (st.isDirectory()) walk(path); else bytes += st.size; } };
     walk(dir);
     return { agents: all.length, approved: all.filter((found) => found.approved).length, drafts: all.filter((found) => found.draft).length, bytes };
   }

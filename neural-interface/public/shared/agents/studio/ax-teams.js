@@ -307,15 +307,16 @@ export function landingPreviewOf(raw) {
   if (!isObject(raw)) return null;
   const whole = (value, max) => (typeof value === 'string' && value && value.length <= max ? value : null);
   const targetBranch = whole(raw.targetBranch, 300);
-  const targetHead = whole(raw.targetHead, 80);
-  const integrationHead = whole(raw.integrationHead, 80);
+  const head = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value) ? value : null;
+  const targetHead = head(raw.targetHead);
+  const integrationHead = head(raw.integrationHead);
   return {
     targetBranch: targetBranch || '',
     targetHead,
     integrationHead,
     testCommand: (Array.isArray(raw.testCommand) ? raw.testCommand.filter((part) => typeof part === 'string').join(' ').slice(0, 600) : text(raw.testCommand, 600)) || null,
     testsPassedOnHead: raw.testsPassedOnHead === true,
-    canLand: raw.canLand === true && !!targetBranch && !!targetHead && !!integrationHead,
+    canLand: raw.canLand === true && raw.testsPassedOnHead === true && !!raw.testCommand && !!targetBranch && !!targetHead && !!integrationHead,
     code: text(raw.code, 80) || null,
     reason: text(raw.reason, 600),
   };
@@ -349,7 +350,7 @@ export function landWhyOf(preview) {
 export function landOfferOf(preview, { untested = false } = {}) {
   if (!preview) return null;
   if (preview.canLand) return 'land';
-  if (untested && preview.code === 'TESTS_NOT_PASSED' && preview.targetBranch && preview.targetHead && preview.integrationHead) return 'untested';
+  if (untested && !preview.commandChanged && preview.code === 'TESTS_NOT_PASSED' && preview.targetBranch && preview.targetHead && preview.integrationHead) return 'untested';
   return null;
 }
 
@@ -428,12 +429,11 @@ export async function landWithPreview({ preview = null, untested = false, ask, s
   let shown = preview;
   let stale = false;
   for (;;) {
-    // A server without the preview: Land as it was (never the untested question, which needs values to bind).
-    const offer = shown ? landOfferOf(shown, { untested }) : (untested ? null : 'land');
+    const offer = landOfferOf(shown, { untested });
     const answer = await ask({ preview: shown, offer, stale });
     if (!offer) return { outcome: 'blocked', preview: shown, stale };
     if (answer !== 'go') return { outcome: 'cancelled', preview: shown, stale };
-    const body = shown ? landRequest(shown, { untested }) : {};
+    const body = landRequest(shown, { untested });
     try {
       return { outcome: 'landed', preview: shown, stale, body, out: await send(body) };
     } catch (error) {
@@ -508,6 +508,14 @@ export function teamView(team) {
   const leftWith = (next) => !!removal && !removal.removable && removal.next === next && removal.left.length > 0;
   const landing = landingOf(team);
   const preview = landing.preview;
+  const checked = team?.integration?.tests;
+  if (preview?.canLand && checked && (checked.ok === false || checked.commit && checked.commit !== preview.integrationHead ||
+      checked.command !== undefined && JSON.stringify(checked.command) !== JSON.stringify(team.landing.preview.testCommand))) {
+    preview.canLand = false;
+    preview.testsPassedOnHead = false;
+    preview.code = 'TESTS_NOT_PASSED';
+    preview.commandChanged = true;
+  }
   // A team that can still be landed from here: not read-only, not over, not on its base branch already.
   const landable = !readOnly && !row.finished && !SETTLED_TEAM.has(row.status) && !row.onTarget;
   return {
@@ -517,7 +525,7 @@ export function teamView(team) {
     removal,
     kept: keptWork(team),
     // Landed, its worktrees and branches still there: the owner cleans them up (merged and clean, or nothing goes).
-    canCleanup: !readOnly && (row.status === 'landed' || row.status === 'merged') && leftWith('cleanup'),
+    canCleanup: !readOnly && team?.removal?.safeToClean !== false && (row.status === 'landed' || row.status === 'merged') && leftWith('cleanup'),
     // Discarded (or failed) with work kept: the owner deletes it with a forced discard.
     canForceDiscard: !readOnly && ['discarded', 'cancelled', 'failed'].includes(row.status) && leftWith('force_discard'),
     // Nothing of it is left and no worker lives: its record can go.
@@ -527,10 +535,8 @@ export function teamView(team) {
     integration, landing, claims: claimRows(team), feed: feedItems(team),
     // What the scheduler waits on the owner for (status `needs_attention`): its sentence, shown as text.
     attention: text(isObject(team?.attention) ? first(team.attention.message, team.attention.code) : team?.attention, 600),
-    // Land follows the server's preview: offered exactly while a landing sent now would be accepted. Without a
-    // preview (an older server) it is offered once the team is ready, as before, and the server says why not. Never
-    // for a team whose work is on its base branch already: there is nothing left to land.
-    canLand: preview ? landable && preview.canLand : !readOnly && row.status === 'ready' && !row.onTarget,
+    // No branch movement without the reviewed heads and current test evidence.
+    canLand: !!preview && landable && preview.canLand,
     // The preview of a team that can still be landed from here (null: none, or the team is over or on its branch).
     landPreview: preview && landable ? preview : null,
     // Why Land is not offered, in the page's words (null: it is offered, there is no preview, or the team is over).

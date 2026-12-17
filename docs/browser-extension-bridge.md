@@ -55,13 +55,25 @@ Choose **Only sites and tabs I share** in **Settings → Browser → Agent acces
 
 **Disconnect** pauses access across restarts. **Revoke pairing** ends the pairing. After an update, follow the prompt in **Settings → Browser**.
 
+## Money protection
+
+**Money protection** starts on. The owner can change it in **Settings → Browser** with any browser selected, or in the paired Browser Bridge popup from 1.11.0. The setting applies to open sessions and new ones in both browsers. **Turning it off lets agents start paid actions. It stays off across restarts until you turn it back on.** The popup and Settings show a warning. A connected extension shows `!` on its toolbar icon unless the update arrow takes priority. If SynaBun cannot confirm the setting, the popup disables the control.
+
+With protection on, SynaBun blocks navigation to known ads or billing addresses and clicks on paid controls such as Boost and Add payment. SynaBun's own browser also checks fields and blocks matching network requests. Switching off removes this network rule from live contexts and skips the money checks. The existing per-session exemption in SynaBun's own browser lasts until the owner removes it or the session ends. Turning protection back on respects any such exemption. The X publish gate, write queue, human pacing and refusal of Enter on X keep their own rules.
+
+**Browser Bridge 1.10.0 still refuses paid clicks in the page when protection is off.** Server-side navigation follows the switch with every extension version. Update and reload the extension to 1.11.0 or later to apply the switch to guarded clicks too. Versions before 1.10.0 lack the guarded click entirely.
+
+The server keeps `moneyGuard` in `DATA_HOME/browser-extension/money-guard.json`. Only an explicit `false` turns it off. The owner page reads `GET /api/browser/money-guard` and sends a boolean in `POST /api/browser/money-guard` with the UI header. Guest, worker, agent, loop and terminal requests are refused. The general browser config save ignores the key. Each change logs the source (`Settings` or `extension`) and new value.
+
+The 1.11.0 protocol adds `moneyGuardStatus` on the authenticated channel. Its first unsolicited status tells the worker that the server supports the control. Only the extension's popup can ask the worker to send a signed `moneyGuardRequest` with a request ID and an optional boolean for a write. The server returns the confirmed status with that ID and pushes changes from Settings. The extension stores no preference. For a guarded click only, the adapter may add `moneyGuard: false` to `check`, `inspect` or `approve`, checking again after the queue. The argument is absent by default. The new messages and argument require 1.11.0 and add no browser permission.
+
 ## Read pages without page scripts
 
 SynaBun Browser Bridge 1.5.0 reads pages with fixed readers that ship inside the extension. They need no **Allow User Scripts** and no debugger, and they add no permission: reload the extension once after the update and they are on.
 
 - `browser_content` returns a page's text, or its main content as Markdown, with the same `maxChars` and `offset` paging as SynaBun's own browser. A long article is read page by page: each cut page ends with the offset to continue from.
 - `browser_snapshot` keeps whole paragraphs and headings, and pages a long page with `offset` (the snapshot says where to continue).
-- The site extractors (`browser_extract_*`), `browser_fb_composer_state`, `youtube_channel` and the channel lookup of the other YouTube Studio tools use readers built from the same scripts SynaBun's own browser runs. `browser_extract_tiktok_profile` with `signedIn` reads which TikTok account is signed in.
+- The site extractors (`browser_extract_*`), `browser_fb_composer_state`, `browser_x_compose_state` (1.9.0), `youtube_channel` and the channel lookup of the other YouTube Studio tools use readers built from the same scripts SynaBun's own browser runs. `browser_extract_tiktok_profile` with `signedIn` reads which TikTok account is signed in.
 - `browser_wait` waits for the `load`, `domcontentloaded` and `networkidle` states.
 
 A reader is chosen by its name only, from a fixed list in the extension. It reads what the page shows and changes nothing on it; a feed extractor also scrolls its feed. Agents cannot send code to it. Readers follow the same access rules as every other tool: only an agent's own tab, only pages the access mode allows, never SynaBun's own pages or the browser's pages.
@@ -76,7 +88,24 @@ A reader is chosen by its name only, from a fixed list in the extension. It read
 
 Page scripts stay off until you turn on **Allow User Scripts**. Every other tool works without it, and you can turn it off again at any time. A script runs only in a tab the agent controls, on a page the access mode allows, and never on SynaBun's own pages or the browser's pages. It can read what the page's own JavaScript can read, including form values and the site's storage, so leave the switch off if agents should not have that.
 
-Automations that publish on X or pace their social posts are held to the same publish gate and spacing here as in SynaBun's other browsers.
+An automation's page scripts are held to the same rules here as in SynaBun's own browser: a script that clicks an X publish, like, repost or follow control is refused, and social writes that name `pace` keep their spacing. A paced write that waited for its gap is sent with no more time than the agent's request has left. When no time is left it is not sent at all (408 `BROWSER_DEADLINE_EXCEEDED`, `actionStarted: false`), and it does not count as a write.
+
+From Browser Bridge 1.10.0 the extension also checks its clicks against those rules (the guarded click). The checks are those of SynaBun's own browser (Playwright or MoreLogin). They run in the page, in the same step as the click itself:
+
+- **Money guard.** With [money protection](#money-protection) on, a click on a Boost, Ads or payment control, or on a link to a Facebook ads, boost or billing address, is refused (400 with `moneyGuard`). Nothing is clicked.
+- **Clicks on X.** An automation's click on x.com or twitter.com takes two steps:
+  1. The extension reports what the target is (a publish, like, repost or follow control, or something else) with a reference to that element.
+  2. SynaBun holds the click to its own browser's rules: the write queue and its spacing, the pause before a write, and the X publish gate. The gate reads the composer with the `x.compose_state` probe.
+  3. The extension clicks that same element, but only while it is still the same kind of control and the gate lets the post go.
+- **What is refused on X.** A target that changed or was replaced in the meantime (400, with `staleRef` or `staleTarget`), and a broken post (409 `quoteGuard`, with `composeState`). A refused click takes no slot in the write queue.
+
+With an extension older than 1.10.0, an automation's click on X is refused outright (409 `quoteGuard`, `actionStarted: false`), because the old extension's click cannot be checked.
+
+An automation's Enter press (`browser_press`) on X is refused with every version, because a key press in the composer publishes with no click to check. To publish, call `browser_click` on the `submitButton.selector` that `browser_x_compose_state` returns.
+
+These rules hold for a loop's tab whether or not human pacing is on: `SYNABUN_HUMAN_PACING=0` removes the pauses, not the gate. `SYNABUN_X_GATE=0` turns the X gate off. Reads, `browser_navigate`, `browser_type` and interactive tabs are not affected on X.
+
+With money protection on, `browser_navigate` to a Facebook ads, boost or billing address is refused before the extension is asked (400 `moneyGuard`), whatever extension version is paired. This includes the bare hosts `business.facebook.com` and `adsmanager.facebook.com`, because this browser has no network guard behind it.
 
 ## Troubleshooting
 
@@ -118,7 +147,7 @@ The site extractors and `browser_fb_composer_state` use the extension's fixed re
 | --- | --- | --- |
 | browser_batch | Partial | Runs supported steps in sequence. |
 | browser_cheatsheet | Supported | Shows tool help. |
-| browser_click | Partial | Works with standard controls in the top document. |
+| browser_click | Partial | Works with standard controls in the top document. With 1.10.0 and later, [money protection](#money-protection) checks paid controls and links by default, and an automation's click on x.com or twitter.com goes through the write queue and the X publish gate in two steps. With an older extension, an automation's click on X is refused (409 `quoteGuard`). See [Let agents run page scripts](#let-agents-run-page-scripts). |
 | browser_console | Unsupported | Unavailable in extension mode: reading the console needs the debugger. |
 | browser_content | Supported | Text and Markdown of the top document, paged with `maxChars` and `offset`. Needs 1.5.0 for Markdown. |
 | browser_evaluate | Partial | Runs one JavaScript expression in the controlled tab once **Allow User Scripts** is on. A script can run for up to 30 seconds and return up to 1,000,000 characters of JSON. |
@@ -149,8 +178,8 @@ The site extractors and `browser_fb_composer_state` use the extension's fixed re
 | browser_go_back | Supported | Moves back through the controlled tab’s history. |
 | browser_go_forward | Supported | Moves forward through the controlled tab’s history. |
 | browser_hover | Partial | Works with standard controls in the top document. |
-| browser_navigate | Supported | Opens an address permitted by the current access mode. |
-| browser_press | Partial | Works with standard controls in the top document. |
+| browser_navigate | Supported | Opens an address permitted by the current access mode. With money protection on, a Facebook ads, boost or billing address is refused (400 `moneyGuard`). |
+| browser_press | Partial | Works with standard controls in the top document. An automation's Enter press on x.com or twitter.com is refused with every extension version. Publish with `browser_click` instead. |
 | browser_reload | Supported | Reloads the controlled tab. |
 | browser_screenshot | Partial | Captures the visible viewport of the tab a window shows. Full control brings the agent's tab to the front of its window; restricted mode needs the tab to be active. No full-page, element or resized capture, and no capture of a background tab (that needs the debugger). |
 | browser_scroll | Partial | Works with standard controls in the top document. |
@@ -160,14 +189,17 @@ The site extractors and `browser_fb_composer_state` use the extension's fixed re
 | browser_type | Partial | Works with standard controls in the top document. |
 | browser_upload | Partial | Attaches up to four staged files, up to 50 MiB total. The input’s `accept` filter applies to every file. The result lists each selected file’s name, MIME type and byte size. Check the page for upload progress. |
 | browser_wait | Supported | Waits for an element in the top document, a fixed time, or the `load`, `networkidle` and (1.5.0) `domcontentloaded` page states. None needs **Allow User Scripts**. |
-| browser_x_compose_state | Unsupported | Unavailable in extension mode. |
+| browser_x_compose_state | Supported | Fixed reader `x.compose_state`, 1.9.0 and later: the same script SynaBun's own browser runs (`neural-interface/lib/x-compose-state.js`). An older extension answers `EXTENSION_RELOAD_REQUIRED` and reads nothing. Read-only. From 1.10.0 the X publish gate reads the composer with this same probe when an automation clicks a publish control (see [Let agents run page scripts](#let-agents-run-page-scripts)). |
 
-What still needs SynaBun's own browser (or Allow User Scripts): `browser_evaluate` with arbitrary code (Allow User Scripts), the console, snapshot modes other than "ai", full-page, element, resized and background-tab screenshots, network interception, native file choosers and dialogs, frames other than the top document for page tools, `browser_x_compose_state`, and the GSC and Bluesky tools, whose page scripts have no fixed reader yet.
+What still needs SynaBun's own browser (or Allow User Scripts): `browser_evaluate` with arbitrary code (Allow User Scripts), the console, snapshot modes other than "ai", full-page, element, resized and background-tab screenshots, network interception, native file choosers and dialogs, frames other than the top document for page tools, an automation's Enter presses on X (refused here: publish with a click), an automation's clicks on X with an extension older than 1.10.0, and the GSC and Bluesky tools, whose page scripts have no fixed reader yet.
 
 ## Extension versions
 
 | Version | What changed | What the owner does |
 | --- | --- | --- |
+| 1.11.0 | One persistent owner switch for [money protection](#money-protection) in Settings and the popup. Guarded clicks follow the server choice. No new permission. | Update SynaBun and reload the extension. Version 1.10.0 keeps blocking paid clicks even when the server allows navigation. |
+| 1.10.0 | The guarded click. Every click is checked in the page by the money guard of SynaBun's own browser. An automation's click on X takes two steps: the extension inspects the target, SynaBun applies its write queue, pause and X publish gate, and the extension then clicks that same element only while it is still the same control and the gate lets the post go. The checks are in `write-guard-generated.js`, which `scripts/extension/build-write-guard.mjs` generates from `neural-interface/lib/browser-write-guard.js` and which is injected with `content.js`. No new permission. | Update and reload the extension (Settings → Browser). Until then, an automation's click on X is still refused (409 `quoteGuard`), and other clicks are not checked in the page for paid controls. With protection on, SynaBun refuses navigation to an ads or billing address with any version. |
+| 1.9.0 | The fixed reader `x.compose_state`: `browser_x_compose_state` works in this browser, with the same script SynaBun's own browser runs (`neural-interface/lib/x-compose-state.js`, merged into the readers by `scripts/extension/build-browser-readers.mjs`). It also carries 1.8.1's readers of X's new layout (1.8.1 was never published) and the corrected post count of untagged Explore trends. In the same SynaBun release the server refuses an automation's click and Enter press on X in this browser, with any extension version, because those clicks never passed the X publish gate. No new permission. | Update and reload the extension (Settings → Browser). Until then `browser_x_compose_state` answers `EXTENSION_RELOAD_REQUIRED` and reads nothing. Automations that post on X run in SynaBun's own browser. |
 | 1.8.0 | `browser_session` `front` with `raise`: when the agent's tab, once selected, still reads hidden (its window minimized or covered), the extension restores and focuses that window (`chrome.windows.update`) and waits for the page. Without `raise`, `front` is 1.7.0's. SynaBun uses it by itself for an agent's own WhatsApp Web tab before its actions, because WhatsApp draws only one message row in a hidden page: Edge or Chrome may come forward for WhatsApp, and for no other site. Full control only. No new permission. | Update and reload the extension (Settings → Browser). Until then `front` with `raise` answers `EXTENSION_RELOAD_REQUIRED`, and the WhatsApp rule only selects the tab and says when the page stayed hidden. |
 | 1.7.0 | `browser_session` `front`: an agent can make its own tab the selected tab of its window, so a page that draws nothing in the background (WhatsApp Web) is shown. Only `chrome.tabs.update(tab, { active: true })`: the window is never focused, raised, restored or moved to another Space, and a page in a minimized or covered window answers `TAB_NOT_VISIBLE`. Full control only. No new permission. | Update and reload the extension (Settings → Browser). Until then `front` answers `EXTENSION_RELOAD_REQUIRED` and changes nothing. |
 | 1.6.0 | Reports whether the browser lets it use user scripts (it asks `chrome.userScripts`, never runs a script in a tab) and which Chromium browser it runs in, so Settings can say **Allow user scripts**, **Browser update needed** or **Ready in <Browser>** from evidence. Pairs from a SynaBun setup tab that was already open when the extension was loaded (one tab: the one in view, else the one used last). No new permission. | Reload the extension. Settings shows the next step, if any. Until SynaBun itself is restarted after its update, Settings says **Connected** and cannot check user scripts yet. |

@@ -13,7 +13,7 @@ import { wireDropdowns } from '../../cc-dropdown.js';
 import { filterAgents, sortAgents, providersOf, projectsOf, SORTS, STATUS_FILTERS, DEFAULT_FILTERS } from './ax-library.js';
 import { keyOf, agentKeyText } from './ax-views.js';
 import { AX_ICONS } from './ax-icons.js';
-import { agentMark, standingLabels, scopeTag, timeTag, dropdown, loadingHTML, errorHTML, emptyHTML, wordOr, downloadText, errorText, agentSections } from './ax-ui.js';
+import { agentMark, standingLabels, scopeTag, timeTag, dropdown, loadingHTML, errorHTML, emptyHTML, wordOr, downloadText, errorText, shellText } from './ax-ui.js';
 
 let life = null;
 let searchTimer = 0;
@@ -40,16 +40,21 @@ function cardHTML(ctx, agent) {
   </li>`;
 }
 
+const say = (ctx, key) => shellText(ctx.t, 'agentsStudio.work.' + key);
 function rowHTML(ctx, agent) {
   const { t } = ctx;
   const key = agentKeyText(keyOf(agent));
+  const last = ctx.work.runs?.find(run => run.agentPin && agentKeyText(run.agentPin) === key);
   return html`<tr data-agent="${key}">
-    <td class="sx-col-name"><span class="ax-row-name">${agentMark(agent, 16)}<span><button type="button" class="sx-name-btn" data-act="open-agent" data-agent="${key}">${agent.name || agent.id}</button><span class="sx-desc">${agent.description || agent.id}</span></span></span></td>
-    <td class="ax-col-model">${modelText(t, agent)}</td>
-    <td class="ax-col-classes">${(agent.taskClasses || []).map((cls) => wordOr(t, 'agentsStudio.taskClass', cls)).join(', ')}</td>
-    <td class="ax-col-scope">${scopeTag(t, agent.scope, ctx.info?.projects)}</td>
-    <td class="ax-col-state">${standingLabels(t, agent)}</td>
-    <td class="sx-col-updated">${timeTag(agent.updatedAt, ctx.locale)}</td>
+    <td class="sx-col-name"><span class="ax-row-name">${agentMark(agent, 16)}<span>
+      <button id="ax-agent-${encodeURIComponent(key)}" type="button" class="sx-name-btn ax-card-name" data-act="open-agent" data-agent="${key}">${agent.name || agent.id}</button>
+      <span class="sx-desc" title="${agent.description || agent.id}">${agent.description || agent.id}</span>
+      ${agent.scope?.kind === 'project' ? scopeTag(t, agent.scope, ctx.info?.projects) : ''}
+    </span></span></td>
+    <td class="ax-col-model" data-label="${say(ctx, 'model')}">${modelText(t, agent)}</td>
+    <td class="ax-col-state" data-label="${t('agentsStudio.library.col.status')}">${standingLabels(t, agent)}</td>
+    <td data-label="${say(ctx, 'latest')}">${last ? html`<button class="sx-link" type="button" data-act="last-run" data-run="${last.runId}" title="${last.title || last.runId}">${wordOr(t,'agentsStudio.runs.state',last.state)}</button>
+      ${timeTag(last.finishedAt || last.createdAt,ctx.locale)}` : !ctx.work.runs || ctx.work.model?.coverage.runsCapped ? '—' : say(ctx,'noRuns')}</td>
   </tr>`;
 }
 
@@ -74,11 +79,15 @@ function listHTML(ctx) {
   const { t, filters: f } = ctx;
   if (ctx.loading) return loadingHTML(t);
   if (ctx.loadError && !ctx.agents.length) return errorHTML(t, ctx.loadError);
+  if (f.status === 'in_review' && !ctx.counts.review && !f.q) {
+    return emptyHTML({ icon: ICONS.review, title: t('agentsStudio.review.emptyTitle'), lines: [t('agentsStudio.review.emptyHelp')],
+      actions: html`<button type="button" class="sx-btn" data-act="clear-filters">${say(ctx,'allAgents')}</button>` });
+  }
   if (!ctx.agents.length) {
     return emptyHTML({
-      icon: AX_ICONS.mark, title: t('agentsStudio.library.emptyTitle'),
-      lines: [t('agentsStudio.library.emptyHelp'), t('agentsStudio.library.emptyApproval')],
-      actions: ctx.canDraft ? html`<button type="button" class="sx-btn sx-btn--primary" data-act="new-agent">${ICONS.plus}${t('agentsStudio.library.newAgent')}</button><button type="button" class="sx-btn" data-act="new-template">${t('agentsStudio.library.fromTemplate')}</button><button type="button" class="sx-btn" data-act="new-import">${ICONS.upload}${t('agentsStudio.library.import')}</button>` : '',
+      icon: AX_ICONS.mark, title: say(ctx,'firstAgent'),
+      lines: [say(ctx,'firstHelp')],
+      actions: ctx.canDraft ? html`<button type="button" class="sx-btn sx-btn--primary" data-act="new-agent">${ICONS.plus}${say(ctx,'create')}</button><button type="button" class="sx-btn" data-act="new-template">${t('agentsStudio.library.fromTemplate')}</button><button type="button" class="sx-btn" data-act="new-import">${ICONS.upload}${t('agentsStudio.library.import')}</button>` : '',
     });
   }
   const rows = sortAgents(filterAgents(ctx.agents, f), f.sort);
@@ -87,7 +96,7 @@ function listHTML(ctx) {
   }
   const summary = html`<p class="sx-summary" role="status">${ctx.tp('agentsStudio.library.shown', rows.length, { total: ctx.agents.length })}</p>`;
   if (f.layout === 'list') {
-    return html`${summary}<table class="sx-lib ax-lib"><thead><tr><th class="sx-col-name">${t('agentsStudio.library.col.agent')}</th><th class="ax-col-model">${t('agentsStudio.library.col.runsOn')}</th><th class="ax-col-classes">${t('agentsStudio.library.col.classes')}</th><th class="ax-col-scope">${t('agentsStudio.library.col.scope')}</th><th class="ax-col-state">${t('agentsStudio.library.col.status')}</th><th class="sx-col-updated">${t('agentsStudio.library.col.updated')}</th></tr></thead><tbody>${rows.map((agent) => rowHTML(ctx, agent))}</tbody></table>`;
+    return html`<table class="sx-lib ax-lib"><thead><tr><th class="sx-col-name">${say(ctx,'agentName')}</th><th class="ax-col-model">${say(ctx,'model')}</th><th class="ax-col-state">${t('agentsStudio.library.col.status')}</th><th>${say(ctx,'latest')}</th></tr></thead><tbody>${rows.map(agent => rowHTML(ctx, agent))}</tbody></table>`;
   }
   return html`${summary}<ul class="ax-cards" aria-label="${t('agentsStudio.rail.library')}">${rows.map((agent) => cardHTML(ctx, agent))}</ul>`;
 }
@@ -101,21 +110,33 @@ export function renderLibrary(main, ctx) {
   setHTML(main, html`<section class="sx-place ax-place" aria-labelledby="ax-lib-title">
     <header class="sx-place-head">
       <h3 class="sx-place-title" id="ax-lib-title" tabindex="-1">${t('agentsStudio.rail.agents')}</h3>
-      <span class="sx-search">${ICONS.search}<input type="search" id="ax-lib-search" value="${f.q}" placeholder="${t('agentsStudio.library.search')}" aria-label="${t('agentsStudio.library.search')}" autocomplete="off" spellcheck="false" data-autofocus></span>
       <span class="sx-spacer"></span>
+      ${ctx.canDraft && ctx.agents.length ? html`<button type="button" class="sx-btn sx-btn--primary" data-act="new-agent">${ICONS.plus}${say(ctx,'create')}</button>` : ''}
+    </header>
+    <div class="sx-place-head ax-filters"${ctx.agents.length ? '' : html` hidden`}>
+      <span class="sx-search">${ICONS.search}<input type="search" id="ax-lib-search" value="${f.q}" placeholder="${say(ctx,'agentSearch')}" aria-label="${say(ctx,'agentSearch')}" autocomplete="off" spellcheck="false" data-autofocus></span>
+      <span class="sx-seg" role="group" aria-label="${t('agentsStudio.library.statusAll')}">
+        ${['all', ...(ctx.caps.has('reviews') ? ['in_review'] : []), 'draft'].map(status => html`<button type="button"
+          id="ax-section-${status === 'all' ? 'library' : status === 'draft' ? 'draft' : 'review'}" data-act="status" data-status="${status}" aria-pressed="${String(f.status === status)}">${status === 'all' ? say(ctx,'allAgents') : status === 'draft' ? say(ctx,'drafts') : t('agentsStudio.status.in_review') + ' · ' + ctx.counts.review}</button>`)}
+      </span>
+      <button type="button" id="ax-toggle-filters" class="sx-btn sx-btn--ghost" data-act="filters" aria-expanded="${String(!!ctx.work.advanced)}">${say(ctx,'filters')}${ICONS.chevron}</button>
+    </div>
+    <div class="sx-place-head ax-filters" id="ax-lib-filters"${ctx.work.advanced ? '' : html` hidden`}>${filtersHTML(ctx)}
       <span class="sx-seg" role="group" aria-label="${t('agentsStudio.library.layout')}">
         <button type="button" data-act="layout" data-layout="cards" aria-pressed="${f.layout === 'cards' ? 'true' : 'false'}" aria-label="${t('agentsStudio.library.layoutCards')}" title="${t('agentsStudio.library.layoutCards')}">${AX_ICONS.cards}</button>
         <button type="button" data-act="layout" data-layout="list" aria-pressed="${f.layout === 'list' ? 'true' : 'false'}" aria-label="${t('agentsStudio.library.layoutList')}" title="${t('agentsStudio.library.layoutList')}">${AX_ICONS.list}</button>
       </span>
       ${ctx.caps.has('export') && ctx.agents.length ? html`<button type="button" class="sx-btn" data-act="export-all" title="${t('agentsStudio.library.exportAllHelp')}">${ICONS.download}${t('agentsStudio.library.exportAll')}</button>` : ''}
-      ${ctx.canDraft ? html`<button type="button" class="sx-btn sx-btn--primary" data-act="new-agent">${ICONS.plus}${t('agentsStudio.library.newAgent')}</button>` : ''}
-    </header>
-    ${agentSections(ctx)}
-    <div class="sx-place-head ax-filters" id="ax-lib-filters">${filtersHTML(ctx)}</div>
+    </div>
     <div class="sx-place-scroll" id="ax-lib-list">${listHTML(ctx)}</div>
   </section>`);
 
   const list = main.querySelector('#ax-lib-list');
+  if (ctx.work.libraryReturn) {
+    list.scrollTop = ctx.work.libraryReturn.top;
+    document.getElementById(ctx.work.libraryReturn.id)?.focus({ preventScroll: true });
+    ctx.work.libraryReturn = null;
+  }
   const redrawList = () => setHTML(list, listHTML(ctx));
   // The arrows move between the agents' names (the items are read at each key, so a redrawn list needs nothing more).
   rovingFocus(list, '.sx-name-btn', { signal });
@@ -131,6 +152,7 @@ export function renderLibrary(main, ctx) {
     const name = map[e.target.id];
     if (!name) return;
     f[name] = e.target.value;
+    if (name === 'status') { ctx.saveFilters(); ctx.render({ keepFocus:true }); return; }
     ctx.saveFilters();
     redrawList();
   }, { signal });
@@ -138,9 +160,15 @@ export function renderLibrary(main, ctx) {
     const el = e.target.closest?.('[data-act]');
     if (!el || !main.contains(el) || el.disabled) return;
     const act = el.dataset.act;
-    if (act === 'open-agent') {
+    if (act === 'status') { f.status = el.dataset.status; ctx.saveFilters(); ctx.render({ keepFocus:true }); }
+    else if (act === 'last-run') ctx.focusRun(el.dataset.run);
+    else if (act === 'filters') { ctx.work.advanced = !ctx.work.advanced; ctx.render({ keepFocus:true }); }
+    else if (act === 'open-agent') {
       const agent = ctx.agents.find((a) => agentKeyText(keyOf(a)) === el.dataset.agent);
-      if (agent) ctx.go({ type: 'agent', key: keyOf(agent) });
+      if (agent) {
+        ctx.work.libraryReturn = { id: el.id, top: list.scrollTop };
+        ctx.go({ type: agent.draft?.status === 'in_review' && ctx.caps.has('reviews') ? 'review-agent' : 'agent', key: keyOf(agent) });
+      }
     } else if (act === 'new-agent') ctx.go({ type: 'place', place: 'create' });
     else if (act === 'new-template') ctx.go({ type: 'place', place: 'create', create: 'template' });
     else if (act === 'new-import') ctx.go({ type: 'place', place: 'create', create: 'import' });
