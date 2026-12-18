@@ -9071,8 +9071,12 @@ async function openSettingsModalNow(options = {}) {
         if (card.querySelector('.stg-model-list')) card.style.cursor = 'pointer';
       });
 
+      // The Maritaca card sits in this list but wires its own switches and buttons (renderMaritacaOcpCard): wiring
+      // them here too saved every click twice, and the late second save could switch a model off again.
+      const genericControls = (selector) => [...ocpProvidersEl.querySelectorAll(selector)].filter(el => !el.closest('.stg-maritaca-card'));
+
       // Wire individual model toggles
-      ocpProvidersEl.querySelectorAll('.stg-model-toggle input[type="checkbox"]').forEach(cb => {
+      genericControls('.stg-model-toggle input[type="checkbox"]').forEach(cb => {
         cb.addEventListener('change', () => {
           const fullId = cb.dataset.modelFullId;
           if (!fullId) return;
@@ -9092,7 +9096,7 @@ async function openSettingsModalNow(options = {}) {
       });
 
       // Wire enable all / disable all buttons
-      ocpProvidersEl.querySelectorAll('.stg-model-all-btn').forEach(btn => {
+      genericControls('.stg-model-all-btn').forEach(btn => {
         btn.addEventListener('click', () => {
           const provId = btn.dataset.provider;
           const list = btn.closest('.stg-model-list');
@@ -9114,7 +9118,7 @@ async function openSettingsModalNow(options = {}) {
           document.dispatchEvent(new CustomEvent('ocp-hidden-models-changed'));
         });
       });
-      ocpProvidersEl.querySelectorAll('.stg-model-none-btn').forEach(btn => {
+      genericControls('.stg-model-none-btn').forEach(btn => {
         btn.addEventListener('click', () => {
           const provId = btn.dataset.provider;
           const list = btn.closest('.stg-model-list');

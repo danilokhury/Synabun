@@ -78,6 +78,15 @@ function visibleRuns(st, runs) {
   return runs.map(run => ({ ...run, pending: run.pending?.filter(p => !st.consumed.has(p.requestId)) }));
 }
 
+// Keep both team and off-roster worker reads bounded. Stop taking work when the window closes.
+async function readLimited(queue, isCurrent, read) {
+  let i = 0;
+  async function lane() {
+    while (i < queue.length && isCurrent()) await read(queue[i++]);
+  }
+  await Promise.all(Array.from({ length: Math.min(3, queue.length) }, lane));
+}
+
 // Status/detail reads inspect Git. Skip settled records that need no lookup;
 // a burst of worker changes reuses other teams' details.
 async function readDetails(ctx, rows, cached, changed, isCurrent) {
@@ -85,23 +94,22 @@ async function readDetails(ctx, rows, cached, changed, isCurrent) {
   const queue = [];
   for (const row of rows) {
     if (['landed', 'merged', 'discarded', 'cancelled'].includes(row.status) && row.removable) continue;
+    if (row.slices > 0 && Array.isArray(row.reportSlices) && row.reportSlices.length === row.slices) {
+      details.set(row.id, { status: row.status, plan: { readOnly: true }, slices: row.reportSlices });
+      continue;
+    }
     const saved = cached.get(row.id);
     if (changed && !changed.has(row.id) && saved?.status === row.status) details.set(row.id, saved);
     else queue.push(row);
   }
-  let i = 0;
   let missing = false;
-  async function lane() {
-    while (i < queue.length && isCurrent()) {
-      const row = queue[i++];
-      try {
-        const { team } = await ctx.api.team(row.id);
-        if (team) details.set(row.id, team);
-        else missing = true;
-      } catch { missing = true; }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(3, queue.length) }, lane));
+  await readLimited(queue, isCurrent, async row => {
+    try {
+      const { team } = await ctx.api.team(row.id);
+      if (team) details.set(row.id, team);
+      else missing = true;
+    } catch { missing = true; }
+  });
   return { details, missing };
 }
 
@@ -121,9 +129,9 @@ export async function loadWork(ctx, st, { changedTeams = null } = {}) {
       // A worker event has no new team projection. If the worker read failed,
       // probe the other source to distinguish partial coverage from disconnection.
       if (runRead.status === 'fulfilled') teamRead = { value: { available: true, teams: st.teams } };
-      else [teamRead] = await Promise.allSettled([ctx.api.teams()]);
+      else [teamRead] = await Promise.allSettled([ctx.api.teams({ work: true })]);
     } else {
-      [teamRead, runRead] = await Promise.allSettled([ctx.api.teams(), ctx.api.workRuns(supported)]);
+      [teamRead, runRead] = await Promise.allSettled([ctx.api.teams({ work: true }), ctx.api.workRuns(supported)]);
     }
     if (!current()) return;
     const teams = teamRead.value?.available && Array.isArray(teamRead.value.teams) ? teamRead.value.teams : null;
@@ -138,15 +146,17 @@ export async function loadWork(ctx, st, { changedTeams = null } = {}) {
     const ids = new Set(runs?.map(r => r.runId));
     const unseen = [...details.values()].filter(d => d.status === 'completed' || d.plan?.readOnly || ['running','needs_attention','ready'].includes(d.status)).flatMap(d => Array.isArray(d.slices) ? d.slices : [])
       .map(p => p.runId).filter(id => id && !ids.has(id));
-    let missingWorkers = false;
-    for (const id of new Set(unseen)) {
-      if (!current()) return;
+    const workerIds = [...new Set(unseen)];
+    const workers = new Map();
+    await readLimited(workerIds, current, async id => {
       try {
         const { run } = await ctx.api.worker(id);
-        if (run?.runId === id && !run.removed) runs?.push(run);
-        else missingWorkers = true;
-      } catch { missingWorkers = true; }
-    }
+        if (run?.runId === id && !run.removed) workers.set(id, run);
+      } catch { /* missing below */ }
+    });
+    if (!current()) return;
+    for (const id of workerIds) if (workers.has(id)) runs?.push(workers.get(id));
+    const missingWorkers = workers.size !== workerIds.length;
     if (missingWorkers) {
       // A scheduler brief lacks the final structured result, turn and files.
       // Never infer a clean or failed review when its direct read failed.
@@ -157,7 +167,6 @@ export async function loadWork(ctx, st, { changedTeams = null } = {}) {
           ? { ...p, run:null } : p) });
       }
     }
-    if (!current()) return;
     if (runs) reconcileAnswers(ctx, st, runs);
     if (teams) { st.teams = teams; st.details = details; }
     if (runs) { st.runs = runs; st.capped = runRead.value.capped; }

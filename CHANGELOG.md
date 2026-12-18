@@ -1,3 +1,20 @@
+# SynaBun v.2.5.3
+
+Codex workers that cannot start now say why, instead of failing with a bare "write EPIPE". Agents Studio's Inbox and Skills Studio's Library open faster, and a few settings and menu glitches are fixed.
+
+## 🛠 Fixed
+
+- **Codex workers explain a failed start.** When Codex could not start a worker, for example because of a setting in a project's own configuration, the run failed with a bare "write EPIPE" and SynaBun treated it as a temporary error. SynaBun now shows Codex's own exit code and its last error lines, with passwords and keys hidden. A setup problem is no longer retried or sent to a stronger model. A real network, rate-limit or server error is still retried. Codex also starts in the same project folder that the worker's tools and conversation use.
+- **Model switches in the Maritaca card save once.** In Settings, each click on a Maritaca model's switch or on "all" / "none" was saved twice, and the late second save could switch a model off again. Each click now saves once.
+- **Keyboard shortcuts work on menus.** With focus on a closed dropdown, ⌘/Ctrl+Enter and ⌘/Ctrl+S reach the page again instead of opening the menu.
+
+## ⚙️ Changed
+
+- **A faster Agents Studio Inbox.** The Inbox gets finished research and review teams, with their reports, in one request. It no longer opens each team separately. It reads git branches once per project and looks up workers a few at a time.
+- **A faster Skills Studio Library.** The Library reads your installed skills once, not once per skill. To tell whether a skill that ships with SynaBun has an update, it uses the version SynaBun has already checked, without fetching it again.
+
+---
+
 # SynaBun v.2.5.2
 
 SynaBun no longer freezes for half a minute when a Claude Code session starts, and Agents Studio is reorganised around what you need to do next. Money protection is now one switch you control in Settings and in Browser Bridge, which also checks every click it makes, and SynaBun reads X again after X changed its layout.

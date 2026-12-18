@@ -201,9 +201,9 @@ export function createAgentsApi({ fetch: fetchFn = (...args) => globalThis.fetch
      * → { available, teams, notRunning? }. A server without the route (404, or an answer with no list) and a scheduler
      * that is not running yet (503 TEAMS_UNAVAILABLE, then `notRunning: true`) are `available: false`.
      */
-    async teams() {
+    async teams({ work = false } = {}) {
       try {
-        const data = await send('GET', `${base}/teams`);
+        const data = await send('GET', `${base}/teams${work ? '?view=work' : ''}`);
         return Array.isArray(data.teams) ? { available: true, teams: data.teams } : { available: false, teams: [] };
       } catch (error) {
         if (teamsUnavailable(error)) return error.status === 503 ? { available: false, teams: [], notRunning: true } : { available: false, teams: [] };

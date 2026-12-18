@@ -24,7 +24,7 @@ import { createUnloadGuard } from '../../editor/editor-safety.js';
 import { askInPanel, dialogOpen, closeDialog } from '../ss-dialog.js';
 import { closeDropdowns } from '../../cc-dropdown.js';
 import * as api from '../../api.js';
-import { readWholeCatalog, buildRows, countRows, projectsOf, keepSelection } from './sx-library.js';
+import { readWholeCatalog, readUpstream, buildRows, countRows, projectsOf, keepSelection } from './sx-library.js';
 import { applyFixState, readDismissed, addDismissed, removeDismissed, DISMISSED_KEY } from './sx-fixes.js';
 import { initialRect, openRect, parseOpen } from './sx-geometry.js';
 import { frameRect } from '../../app-frame.js';
@@ -87,37 +87,23 @@ async function readCatalog() {
   return readWholeCatalog(api.fetchSkillsCatalog);
 }
 
-/** What this app version ships of each bundled skill: its upstream revision and the digest of its SKILL.md. */
-async function readUpstream(skills) {
-  const out = {};
-  for (const s of skills.filter((x) => x.origin?.kind === 'bundled' && x.pointers?.upstream)) {
-    try {
-      const rev = (await api.fetchSkillsRevision(s.pointers.upstream)).revision;
-      const head = (rev?.manifest?.files || []).find((f) => f.path === 'SKILL.md');
-      out[String(s.origin.name || s.name).toLowerCase()] = { revisionId: rev.revisionId, headDigest: head?.digest || null };
-    } catch { /* an update cannot be told for it: no card */ }
-  }
-  return out;
-}
-
 /** Read everything the Library shows (the catalog, the library, the status, the queue). */
 export function loadData() {
   if (S.loading) return S.loading;
   const run = (async () => {
     await capabilities();
-    const [catalog, skills, status, reviews, config, notice, archived] = await Promise.all([
+    const [catalog, skills, status, reviews, notice, archived] = await Promise.all([
       readCatalog(),
       api.fetchSkillsList().then((r) => r.skills || []),
       api.fetchSkillsStatus().catch(() => null),
       api.fetchSkillsReviews({}).then((r) => r.reviews || []).catch(() => []),
-      // The skills settings (the shared folder on or off): what a review's install goes to is decided with them.
-      api.fetchSkillsConfig().then((r) => r.config || {}).catch(() => ({ sharedAgentsRoot: false })),
       // The start-up move of the old bridges, said once (a server from before it has no notice: nothing is shown).
       S.caps?.has('auto-migration') ? api.fetchSkillsMigrationNotice().then((r) => r.notice || null).catch(() => null) : Promise.resolve(null),
       // The skills deleted from the library (a server from before Restore lists none).
       S.caps?.has('library-restore') ? api.fetchSkillsArchived().then((r) => (Array.isArray(r.archived) ? r.archived : [])).catch(() => []) : Promise.resolve([]),
     ]);
-    const upstream = await readUpstream(skills);
+    const config = status?.config ?? await api.fetchSkillsConfig().then((r) => r.config || {}).catch(() => ({ sharedAgentsRoot: false }));
+    const upstream = await readUpstream(skills, api.fetchSkillsRevision);
     _cache = { catalog, skills, status, reviews, upstream, config, notice, archived, at: Date.now() };
     return _cache;
   })();
@@ -487,7 +473,8 @@ async function navigateTo(want, { first = false } = {}) {
     else focusPlace();
     return;
   }
-  if (!first || S.place === 'library') { S.place = 'library'; render(); }
+  // openStudio already rendered the refreshed rows on first open.
+  if (!first) { S.place = 'library'; render(); }
 }
 
 function focusPlace() {

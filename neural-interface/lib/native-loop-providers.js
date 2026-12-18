@@ -14,7 +14,7 @@ import { BACKGROUND_HOLD_DEFAULTS, createBackgroundTasks, createTurnHold, result
 import { extractOpenCodeText } from './session-title-generator.js';
 import { withServeEnv } from './opencode-protocol.js';
 import { patchCodexLineSplitting } from './jsonl-lines.js';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { codexReasoningEffort } from './effort-levels.js';
 import { spawn as spawnProcess } from 'node:child_process';
 import { codexStreamMedia, collectCodexMedia, openCodeMediaPart, ownCodexImages } from './assistant-media.js';
@@ -412,6 +412,9 @@ export async function createCodexNativeLoopAdapter(options = {}) {
   // Either confinement's options (the thread's sandbox and the config's MCP switches): one shape.
   const boxed = drafted || evaluated;
   const guard = boxed ? null : workerGuardFor({ capability, cwd, guardMode, scratchDir, confinement: null, serverPort, localPortRange });
+  // Discover, launch and open the thread in the same project. Without a project
+  // a guarded worker uses its scratch folder, including during initialization.
+  const workingDirectory = resolve(cwd || guard?.cwd || process.cwd());
   // "<id>[extended]" (the Assistant's extended-context row) runs <id> with the
   // larger window the dispatcher read from the catalog; never silently at 272k.
   const legacyExtended = /\[extended\]$/i.test(String(model || ''));
@@ -433,7 +436,7 @@ export async function createCodexNativeLoopAdapter(options = {}) {
   const pins = stringEnv({
     SYNABUN_TERMINAL_SESSION: runId,
     SYNABUN_RUN_MODE: options.runMode === 'task' ? 'task' : undefined,
-    SYNABUN_PROJECT: cwd ? memoryProject(cwd) : 'global',
+    SYNABUN_PROJECT: cwd ? memoryProject(workingDirectory) : 'global',
     SYNABUN_BROWSER_SESSION: browserSessionId,
     SYNABUN_BROWSER_TAB: browserTabId,
     SYNABUN_TOOLS: runtimeToolsValue((() => { const list = nativeToolSelection(options, 'codex'); return list.items.includes('all') ? list.items : [...list.groups, ...list.servers]; })()),
@@ -452,7 +455,7 @@ export async function createCodexNativeLoopAdapter(options = {}) {
   // config: server.js buildCodexMcpEnv). A worker that boots a temp server or runs the suite stays off the live DB.
   for (const key of LIVE_DATA_ENV) delete inherited[key];
   // The hook reads the run's project and the other projects its test runners may run in (a JSON list) from its env.
-  const policyEnv = browserPolicy ? { SYNABUN_BROWSER_POLICY_CWD: cwd || process.cwd(), SYNABUN_BROWSER_POLICY_ROOTS: JSON.stringify(Array.isArray(policyRoots) ? policyRoots : []) } : {};
+  const policyEnv = browserPolicy ? { SYNABUN_BROWSER_POLICY_CWD: workingDirectory, SYNABUN_BROWSER_POLICY_ROOTS: JSON.stringify(Array.isArray(policyRoots) ? policyRoots : []) } : {};
   // The run's terminal token (lib/terminal-tokens.js): in the Codex process's environment only, which its SynaBun MCP
   // server takes by name (env_vars). The pins above travel as `-c` values on a command line every account of the
   // computer can read; the token never does. Codex's default shell policy keeps a *TOKEN* variable out of the shell
@@ -462,7 +465,7 @@ export async function createCodexNativeLoopAdapter(options = {}) {
   const config = { ...codexWindowsSandboxConfig(adminSandbox) };
   if (Object.keys(pins).length) config.mcp_servers = { SynaBun: { env: pins, ...(terminalToken ? { env_vars: [TERMINAL_TOKEN_ENV] } : {}), ...(task ? { tool_timeout_sec: Math.ceil((options.questionTimeoutMs || 30 * 60_000) / 1000) + 30 } : {}) } };
   if (!boxed) {
-    const inventory = externalServerInventory({ provider: 'codex', cwd, codexHome, env, home: env.HOME, dataHome: memoryConfig.dataHome, ...options.externalMcpContext });
+    const inventory = externalServerInventory({ provider: 'codex', cwd: workingDirectory, codexHome, env, home: env.HOME, dataHome: memoryConfig.dataHome, ...options.externalMcpContext });
     const list = nativeToolSelection(options, 'codex');
     const scope = selectExternalServers(list.servers, inventory);
     // Leaf overrides preserve native transports/env. Codex treats quotes in a
@@ -486,6 +489,7 @@ export async function createCodexNativeLoopAdapter(options = {}) {
   }
   const WorkerCodex = task && !boxed && CodexClass === Codex ? CodexWorkerAppServer : CodexClass;
   const codex = new WorkerCodex({
+    ...(task && !boxed ? { cwd: workingDirectory } : {}),
     permissionPolicy,
     onRequest: permissionBroker && !boxed ? async (packet, signal) => {
       const question = CODEX_QUESTIONS.has(packet.method);
@@ -501,11 +505,11 @@ export async function createCodexNativeLoopAdapter(options = {}) {
   // The SDK reads `codex exec --json` with readline, which also breaks lines at
   // U+2028 / U+2029: a command printing one ended the run with "Failed to parse item".
   patchCodexLineSplitting(codex);
-  const parent = dirname(cwd || process.cwd());
+  const parent = dirname(workingDirectory);
   // The sandbox: a drafting run's (the workspace, no network); an enforced guard's (lib/worker-confinement.js
   // codexSandboxFor: read-only, or workspace-write with the working directory and the scratch folder, never the
   // parent folder); else today's (the capability's mode, the parent folder writable too).
-  const sandboxed = guard?.enforced ? codexSandboxFor(guard, { parentDir: parent && parent !== cwd ? parent : null, scratchDir }) : null;
+  const sandboxed = guard?.enforced ? codexSandboxFor(guard, { parentDir: parent && parent !== workingDirectory ? parent : null, scratchDir }) : null;
   // A guarded Codex worker (Protect workers = Enforce) runs with network OFF in Codex's own sandbox. Codex's
   // sandbox network is all-or-nothing (no per-host/loopback denial on this CLI), so SynaBun cannot wrap it in an
   // outer Seatbelt (nested sandbox-exec is refused): turning the network off is the only way its shell commands
@@ -514,7 +518,7 @@ export async function createCodexNativeLoopAdapter(options = {}) {
   // worker's SynaBun MCP child runs outside this command sandbox, so remember / recall / browser tools still work.
   const codexNetworkOff = !!(boxed || guard?.enforced);
   const threadOptions = {
-    workingDirectory: cwd || process.cwd(),
+    workingDirectory,
     model: runModel || undefined,
     modelReasoningEffort: normalizeCodexEffort(effort),
     approvalPolicy: 'never',
@@ -522,7 +526,7 @@ export async function createCodexNativeLoopAdapter(options = {}) {
     skipGitRepoCheck: true,
     networkAccessEnabled: !codexNetworkOff,
     ...(task || boxed ? { webSearchMode: 'disabled' } : {}),
-    additionalDirectories: boxed ? undefined : sandboxed ? sandboxed.additionalDirectories : parent && parent !== cwd ? [parent] : undefined,
+    additionalDirectories: boxed ? undefined : sandboxed ? sandboxed.additionalDirectories : parent && parent !== workingDirectory ? [parent] : undefined,
   };
   const thread = options.resumeThreadId ? codex.resumeThread(options.resumeThreadId, threadOptions) : codex.startThread(threadOptions);
   try { await thread.ready?.(); } catch (error) { await codex.dispose?.(); throw error; }

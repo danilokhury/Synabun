@@ -259,11 +259,11 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
       return isEditableText(bytes) ? asText(frontmatterData(bytes.toString('utf-8')).data.description).slice(0, 1024) : '';
     } catch { return ''; }
   }
-  function revisionDescription(revision) {
-    if (!revision) return '';
+  function revisionDescription(revision, files) {
+    if (!files) return descriptions.get(revision.revisionId) || '';
     if (!descriptions.has(revision.revisionId)) {
       if (descriptions.size > 2000) descriptions.clear();
-      descriptions.set(revision.revisionId, headDescription(() => library.readRevisionFile(revision.revisionId, revision.entrypoint || 'SKILL.md')));
+      descriptions.set(revision.revisionId, headDescription(() => files.find((file) => file.path === (revision.entrypoint || 'SKILL.md'))));
     }
     return descriptions.get(revision.revisionId);
   }
@@ -276,27 +276,33 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
     });
   }
 
-  function skillSummary(skill) {
+  function skillSummary(skill, installs = deployer.listInstallations({ skillId: skill.skillId, active: true })) {
     let latest = null;
+    let files = null;
     if (skill.pointers.latest) {
-      try { latest = library.checkedRevisionFolder(skill.pointers.latest).revision; }
+      try { ({ revision: latest, files } = library.checkedRevisionFolder(skill.pointers.latest)); }
       catch (err) {
         if (!['blob_missing', 'blob_corrupt', 'blob_invalid', 'revision_corrupt', 'revision_not_found'].includes(err.code)) throw err;
         latest = err.code === 'revision_not_found' ? null : library.damagedRevision(skill.skillId, skill.pointers.latest, err.code);
       }
     }
-    const installs = deployer.listInstallations({ skillId: skill.skillId, active: true });
     const upstream = skill.pointers.upstream;
+    // The Library compares installed SKILL.md files to the shipped one. Only advertise a checked head.
+    const headDigest = files && latest.revisionId === upstream ? latest.manifest.files.find((f) => f.path === 'SKILL.md')?.digest : null;
     return {
       skillId: skill.skillId, name: skill.name, origin: skill.origin, createdAt: skill.createdAt, updatedAt: skill.updatedAt, etag: skill.etag,
-      description: latest ? revisionDescription(latest) : draftDescription(skill.pointers.draft),
+      description: latest ? revisionDescription(latest, files) : draftDescription(skill.pointers.draft),
       pointers: skill.pointers, revisions: skill.revisions.length,
-      latest: latest ? { integrity: latest.integrity, error: latest.error || null, revisionId: latest.revisionId, contentDigest: latest.contentDigest, createdAt: latest.createdAt, author: latest.author } : null,
+      latest: latest ? { integrity: latest.integrity, error: latest.error || null, revisionId: latest.revisionId, contentDigest: latest.contentDigest, createdAt: latest.createdAt, author: latest.author, ...(headDigest ? { headDigest } : {}) } : null,
       installations: installs.map((i) => ({ installationId: i.installationId, runtime: i.target.runtime, scope: i.target.scope, accountId: i.target.accountId, projectPath: i.target.projectPath, destination: i.destination.path, sourceRevisionId: i.sourceRevisionId, updateAvailable: !!upstream && i.sourceRevisionId !== upstream && skill.origin?.kind === 'bundled', affectedRuntimes: i.destination.affectedRuntimes || [], state: i.state || null })),
     };
   }
 
-  async function listSkills() { await syncBundled(); return library.listSkills().map(skillSummary); }
+  async function listSkills() {
+    await syncBundled();
+    const bySkill = Map.groupBy(deployer.listInstallations({ active: true }), (i) => i.skillId);
+    return library.listSkills().map((skill) => skillSummary(skill, bySkill.get(skill.skillId) || []));
+  }
   function getSkill(skillId) { const skill = library.getSkill(skillId); return { ...skillSummary(skill), log: skill.log.slice(-50) }; }
 
   async function revisionView(revisionId) {

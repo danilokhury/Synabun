@@ -344,16 +344,20 @@ export function registerTeamStudioRoutes({ route, reader, owner, json, scheduler
 
   route('get', '/teams', reader, teamReader, run(async (req, res, teams) => {
     const q = req.query || {};
-    const rows = teams.list({ sessionId: sessionOf(req), projectPath: typeof q.project === 'string' && q.project ? q.project : null, open: q.open === '1' || q.open === 'true' });
+    const work = req.principal.kind === 'owner' && q.view === 'work';
+    const rows = teams.list({ sessionId: sessionOf(req), projectPath: typeof q.project === 'string' && q.project ? q.project : null, open: q.open === '1' || q.open === 'true', work });
+    const refsByProject = new Map();
     // A closed team, and one that waits on the owner, are asked of git and the disk, a few at a time (the page offers
     // Remove, Clear finished and the cards' quick actions from it); a running team is not asked.
     const out = await eachLimited(rows, TEAM_LIST_CONCURRENCY, async (row) => {
       let facts = {};
       try {
-        if (typeof teams.overview === 'function') facts = (await teams.overview(row.id)) || {};
+        if (typeof teams.overview === 'function') facts = (await teams.overview(row.id, refsByProject)) || {};
         else if (CLOSED_TEAM_STATUSES.includes(row.status) && typeof teams.removability === 'function') facts = { removable: (await teams.removability(row.id)).removable === true };
       } catch { facts = {}; }
-      return teamListRow({ ...row, ...facts });
+      const item = teamListRow({ ...row, ...facts });
+      if (work && row.reportSlices) item.reportSlices = row.reportSlices;
+      return item;
     });
     res.json({ ok: true, teams: out });
   }));

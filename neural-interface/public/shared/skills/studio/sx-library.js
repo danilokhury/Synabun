@@ -452,6 +452,24 @@ export function searchLibrary(lib, query) {
   return lib;
 }
 
+/** The shipped head is in the checked summary unless the server is older or latest differs from upstream. */
+export async function readUpstream(skills, fetchRevision) {
+  const out = {};
+  for (const s of skills.filter((x) => x.origin?.kind === 'bundled' && x.pointers?.upstream)) {
+    const name = String(s.origin.name || s.name).toLowerCase();
+    if (s.latest?.revisionId === s.pointers.upstream && s.latest.headDigest) {
+      out[name] = { revisionId: s.latest.revisionId, headDigest: s.latest.headDigest };
+      continue;
+    }
+    try {
+      const rev = (await fetchRevision(s.pointers.upstream)).revision;
+      const head = (rev?.manifest?.files || []).find((f) => f.path === 'SKILL.md');
+      out[name] = { revisionId: rev.revisionId, headDigest: head?.digest || null };
+    } catch { /* an update cannot be told for it: no card */ }
+  }
+  return out;
+}
+
 /** Load every catalog page before exposing searchable rows. A catalog reset restarts once, never blends generations. */
 export async function readWholeCatalog(fetchPage) {
   let reset = false;

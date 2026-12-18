@@ -213,6 +213,22 @@ function clip(value, max = 160) {
 }
 function isDirectory(path) { try { return statSync(path).isDirectory(); } catch { return false; } }
 
+// A broken local pipe alone says nothing about connectivity. Only the provider's
+// diagnostic counts here, never the prompt, run notes or a model's guess.
+const STARTUP_NETWORK_ERROR = /\b(?:ECONNRESET|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ETIMEDOUT|network (?:error|failure|timeout|(?:is )?unreachable)|connection (?:refused|reset|timed out)|DNS (?:error|lookup failed)|error sending request for url)\b/i;
+const STARTUP_HTTP_ERROR = /\b(?:HTTP(?:\/[\d.]+)?\s+(?:429|5\d\d)|too many requests|rate[- ]limited|rate[- _]limit[ _-](?:exceeded|reached|error)|hit (?:your |the )?(?:rate|usage) limit)\b/i;
+// A setup error may quote a server name like "rate-limited" or follow a network warning.
+const STARTUP_SETUP_ERROR = /\b(?:ENOENT|EACCES|invalid (?:transport|value|TOML|config(?:uration)?)|unknown variant|failed to parse|(?:error (?:loading|parsing|reading)|failed to (?:load|read)) (?:TOML|config(?:uration)?)|(?:TOML|config(?:uration)?)(?: (?:parse|syntax|validation))? error)\b/i;
+
+export function providerStartupFailure({ completionReason, providerThreadId, turnCount, tokens, error }) {
+  if (completionReason !== 'provider_error' || providerThreadId || turnCount || tokens?.total || tokens?.pending?.total) return null;
+  // Leave room for the exit status and the full bounded stderr tail.
+  const needs = String(error || 'The provider failed before its first turn. Check its installation and configuration.').slice(0, 8500);
+  const transient = !STARTUP_SETUP_ERROR.test(needs) && (STARTUP_NETWORK_ERROR.test(needs) || STARTUP_HTTP_ERROR.test(needs));
+  const cause = transient ? 'transient' : 'access';
+  return { cause, confidence: 1, needs, source: 'runtime' };
+}
+
 /** Internal Skills workers own their runtime selection and confinement. */
 function isSkillsRun(entry) { return ['skill-eval', 'skill-draft'].includes(entry?.confinement?.kind); }
 
@@ -464,7 +480,7 @@ export function createAssistantDispatcher({
   // sessionAllows(sessionId), mintGrant(meta), revokeFor({runId}), releaseOwner({runId}) }.
   desktop = null,
   // Jev (assistant-jev.js): { workerOutcome(input, ask, ctx), annotate(logId, outcome) }.
-  // null keeps the pre-Jev behaviour: a result-retry turn, and every failure offers escalation.
+  // Startup failures are classified from runtime evidence even without Jev.
   judge = null,
   // Clarification (assistant-clarify.js): { forDispatch(sessionId, { briefId, independent }) }.
   // A brain's dispatch waits while its questions are open and carries the user's brief.
@@ -2038,6 +2054,10 @@ export function createAssistantDispatcher({
    * when SynaBun reads one (account-usage.js), else the time the worker's message names (asst-limit.js).
    */
   function noteLimit(entry) {
+    if (entry.failure?.source === 'runtime' && entry.failure.cause === 'access') {
+      entry.limit = null;
+      return null;
+    }
     const prev = entry.limit && typeof entry.limit === 'object' ? entry.limit : null;
     const text = [entry.error, entry.lastResult?.summary, entry.lastResult?.question, lastParagraph(entry.lastText), ...(entry.notes || []).slice(-3)]
       .filter(Boolean).map((line) => String(line)).join('\n');
@@ -4312,7 +4332,19 @@ export function createAssistantDispatcher({
       if (!entry.error) entry.error = pendingRetryNote;
       if (!entry.notes.includes(pendingRetryNote)) entry.notes.push(pendingRetryNote);
     }
+    // Final settlement can both clear pending tokens and book previously unseen usage.
+    const beforeSettlement = entry.state === 'failed' && tokensView(entry);
     try { finishUsage(entry, liveState || null); } catch (error) { log(entry.runId, 'assistant:meter-error', error?.message || String(error)); }
+    // A failed first turn may not have a saved result yet. Count a turn that
+    // actually started as well as completed ones before applying the setup rule.
+    const startupFailure = entry.state === 'failed' && providerStartupFailure({
+      completionReason: entry.completionReason, providerThreadId: entry.providerThreadId || runtimeRun?.providerThreadId,
+      turnCount: liveState?.turnCounter || entry.turns?.length,
+      tokens: beforeSettlement?.total || beforeSettlement?.pending?.total ? beforeSettlement
+        : tokensView(entry) || { total: (Number(entry.usage?.input_tokens) || 0) + (Number(entry.usage?.output_tokens) || 0) },
+      error: entry.error,
+    });
+    if (startupFailure) entry.failure = startupFailure;
     if (liveState) {
       liveState.dead = true;
       if (liveState.idleTimer) clearTimeout(liveState.idleTimer);
@@ -4332,7 +4364,7 @@ export function createAssistantDispatcher({
     const abandonedNote = abandoned.length ? describeAbandoned(abandoned.map((command) => ({ command }))) : null;
     if (abandonedNote) { entry.abandonedCommands = abandoned; entry.notes.push(abandonedNote); }
     const endText = [abandonedNote, pendingRetryNote, undelivered].filter(Boolean).join('\n');
-    if (entry.state === 'failed' && !budgetStopReason(entry.completionReason) && judge?.workerOutcome && !isEvalRun(entry)) {
+    if (entry.state === 'failed' && !startupFailure && !budgetStopReason(entry.completionReason) && judge?.workerOutcome && !isEvalRun(entry)) {
       // State, queue and desktop move on now; the 'failed' event waits for its cause.
       const failed = emitFailed(entry, liveState?.evidence || null);
       processQueue().catch(() => {});

@@ -531,11 +531,27 @@ export function createTeamScheduler({
     };
   }
 
-  function list({ sessionId = null, projectPath = null, open = false } = {}) {
+  // For a finished read-only team the inbox needs the final workers in plan order. It never uses checkout
+  // state, claims or the timeline to classify their reports. Leave incomplete teams to the full detail read.
+  function reportSlices(record) {
+    if (!record.plan?.readOnly || !Array.isArray(record.plan.slices) || !['completed', 'needs_attention'].includes(record.status)) return null;
+    const slices = [];
+    for (const { id, title } of record.plan.slices) {
+      const part = record.slices[id];
+      if (!['completed', 'failed', 'cancelled'].includes(part?.phase)) return null;
+      slices.push({ id, title: title || null, phase: part.phase, runId: part.runId || null });
+    }
+    return slices.length ? slices : null;
+  }
+
+  function list({ sessionId = null, projectPath = null, open = false, work = false } = {}) {
     return [...records.values()]
       .filter((record) => (!sessionId || record.sessionId === String(sessionId)) && (!projectPath || record.projectPath === projectPath) && (!open || OPEN_STATUSES.has(record.status)))
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
-      .map(summary);
+      .map(record => {
+        const slices = work && reportSlices(record);
+        return slices ? { ...summary(record), reportSlices: slices } : summary(record);
+      });
   }
   const get = (teamId) => { const record = records.get(String(teamId || '')); return record ? { ...summary(record), attention: record.attention || null } : null; };
   /** Does this session run that team? (An Assistant brain reads and steers only its own.) */
@@ -2027,15 +2043,26 @@ export function createTeamScheduler({
    * worktree's folder, each branch under the team's prefix, anything else in the team's folder of `.worktrees/`.
    * → { checked: true, left: [{ sliceId, path, branch, worktree, branchExists }] } or { checked: false, code, message }
    */
-  async function leftoversOf(record, journal) {
+  async function leftoversOf(record, journal, refsByProject = null) {
     const cwd = record.projectPath;
     if (!cwd || !isFolder(cwd)) return { checked: false, code: 'PROJECT_NOT_FOUND', message: `The project folder ${cwd || '(none)'} is not there, so SynaBun cannot check that nothing of the team is left. Put the folder back (or mount its disk) and try again.` };
     if (typeof git !== 'function') return { checked: false, code: 'GIT_UNAVAILABLE', message: 'SynaBun cannot ask git about this team here.' };
-    const prefix = `refs/heads/${BRANCH_PREFIX}/${record.teamId}/`;
-    let refs;
-    try { refs = await git(['for-each-ref', '--format=%(refname)', prefix], { cwd }); } catch { refs = null; }
-    if (!refs?.ok) return { checked: false, code: 'NOT_A_REPOSITORY', message: `${cwd} could not be read as a git repository, so SynaBun cannot check that the team's branches are gone.` };
-    const branches = new Set(String(refs.stdout || '').split('\n').map((line) => line.trim()).filter(Boolean).map((ref) => ref.slice('refs/heads/'.length)));
+    // Only the Studio list shares a read, including the promise while other rows are in flight. A removal
+    // or individual status always asks git again for that team's own prefix.
+    const prefix = `refs/heads/${BRANCH_PREFIX}/`;
+    const read = async () => {
+      const scope = refsByProject ? prefix : `${prefix}${record.teamId}/`;
+      const refs = await git(['for-each-ref', '--format=%(refname)', scope], { cwd });
+      if (!refs?.ok) return null;
+      // Match the trailing slash of a team's query. A branch named synabun/<id> is outside synabun/<id>/.
+      const names = String(refs.stdout || '').split('\n').map(line => line.trim())
+        .filter(ref => ref.startsWith(prefix) && ref.includes('/', prefix.length));
+      return Map.groupBy(names, ref => ref.slice(prefix.length, ref.indexOf('/', prefix.length)));
+    };
+    if (refsByProject && !refsByProject.has(cwd)) refsByProject.set(cwd, read());
+    const grouped = await (refsByProject ? refsByProject.get(cwd) : read()).catch(() => null);
+    if (!grouped) return { checked: false, code: 'NOT_A_REPOSITORY', message: `${cwd} could not be read as a git repository, so SynaBun cannot check that the team's branches are gone.` };
+    const branches = new Set((grouped.get(record.teamId) || []).map(ref => ref.slice('refs/heads/'.length)));
     const plan = journal?.plan || record.plan || { slices: [] };
     const pieces = [...(plan.slices || []).map((slice) => slice.id), ...(plan.readOnly ? [] : [INTEGRATION_SLICE_ID])];
     const left = [];
@@ -2069,7 +2096,7 @@ export function createTeamScheduler({
    * left on disk or in git: a landed team that was not cleaned up, a discarded one whose work was kept, are refused,
    * so work is never left behind without a record that points at it.
    */
-  async function removalOf(record, journal = undefined) {
+  async function removalOf(record, journal = undefined, refsByProject = null) {
     const known = journal === undefined ? await journalOf(record.teamId) : journal;
     if (!CLOSED_STATUSES.has(record.status)) return refuse('TEAM_OPEN', `Team "${record.teamId}" is ${record.status}: only a closed team (landed, completed, discarded or failed) can be removed. Land or discard it first.`, { status: 409 });
     // The journal must be over too: the library's recovery acts on a team that is not (it could make a worktree
@@ -2078,7 +2105,7 @@ export function createTeamScheduler({
     const live = liveRunsOf(record);
     if (live === null) return refuse('DISPATCH_UNAVAILABLE', 'The Assistant\'s dispatcher is not running, so SynaBun cannot check that no worker of the team is still alive.', { status: 503 });
     if (live.length) return refuse('TEAM_RUNS_ACTIVE', `A worker of team "${record.teamId}" is still alive (${live.join(', ')}): stop it before the team is removed.`, { status: 409, runs: live });
-    const disk = await leftoversOf(record, known);
+    const disk = await leftoversOf(record, known, refsByProject);
     if (!disk.checked) return refuse(disk.code, disk.message, { status: 409 });
     if (disk.left.length) {
       const readOnly = (known?.plan || record.plan)?.readOnly === true;
@@ -2171,13 +2198,13 @@ export function createTeamScheduler({
    * how much of it is on disk (`left`: worktrees and branches) and, ready, whether its work is on its base branch
    * already (`alreadyOnTarget`). A running team: nothing (the page offers it nothing from the list).
    */
-  async function overview(teamId) {
+  async function overview(teamId, refsByProject = null) {
     const record = records.get(String(teamId || ''));
     if (!record) return null;
-    if (CLOSED_STATUSES.has(record.status)) return { removable: (await removability(record.teamId)).removable === true };
+    if (CLOSED_STATUSES.has(record.status)) return { removable: (await removalOf(record, undefined, refsByProject)).ok === true };
     if (record.status !== 'needs_attention' && record.status !== 'ready') return {};
     const live = liveRunsOf(record);
-    const disk = await leftoversOf(record, await journalOf(record.teamId));
+    const disk = await leftoversOf(record, await journalOf(record.teamId), refsByProject);
     return {
       liveRuns: live === null ? null : live.length,
       left: disk.checked ? disk.left.length : null,

@@ -2,6 +2,10 @@
 // worker's event/usage contract while thread/resume reopens its durable thread.
 import { spawn, execFileSync } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
+import { stripVTControlCharacters } from 'node:util';
+import { isSecretName, redactSecrets } from '../../lib/log-redact.js';
+import { redactSecrets as redactWorkerSecrets } from '../public/shared/assistant/asst-redact.js';
+import { scrubTokenText } from './terminal-token-redaction.js';
 import { createLineBuffer } from './line-buffer.js';
 import { sizedLabel, timeBlockingWork } from './loop-stall.js';
 
@@ -31,6 +35,57 @@ export function codexWorkerConfigOverrides(config) {
 // How long the next turn waits for a turn this client interrupted to end at the app-server (turn/completed).
 export const CODEX_INTERRUPT_SETTLE_MS = 10_000;
 
+// A pipe can fail before the child exits, or an inherited descriptor can stay
+// open after exit. Prefer close (all stderr drained), with a bounded fallback.
+const EXIT_GRACE_MS = 1000;
+const STDERR_LINES = 50;
+const STDERR_BYTES = 8192;
+
+// A quoted argv element may include escaped quotes and spaces. Mask the whole
+// value before the shared command-line redactor sees individual words.
+const CREDENTIAL_ARG = /((?:--(?:token|api[-_]?key|password|secret|auth|header)|-H)(?:["']\s*,\s*|[ \t]+|=))(?:"(?:\\.|[^"\\\r\n])*(?:"|$)|'(?:\\.|[^'\\\r\n])*(?:'|$))/gim;
+
+function diagnosticRedactor(env, apiKey) {
+  const secrets = Object.entries(env)
+    .filter(([key, value]) => (isSecretName(key) || key === 'SYNABUN_DESKTOP_GRANT') && typeof value === 'string' && value.length >= 8)
+    .map(([, value]) => value);
+  if (apiKey) secrets.push(apiKey);
+  secrets.sort((a, b) => b.length - a.length);
+  return (text) => {
+    let safe = stripVTControlCharacters(String(text));
+    safe = safe.replace(/\b([a-z][a-z0-9+.-]{0,30}:\/\/)[^\s/?#"<>]*@/gi, '$1')
+      .replace(CREDENTIAL_ARG, '$1[redacted]');
+    for (const secret of secrets) safe = safe.replaceAll(secret, '[redacted]');
+    // Codex can quote a command line, a TOML/JSON fragment or a signed URL.
+    return redactSecrets(redactWorkerSecrets(scrubTokenText(safe)))
+      .replace(/(https?:\/\/[^\s?#]+)[?#][^\s]+/gi, '$1?[redacted]');
+  };
+}
+
+function captureStderr(stream, clean) {
+  if (!stream) return () => '';
+  // Keep only complete lines and one bounded partial line. Never cut a secret
+  // across chunks or expose the suffix of an overlong config line.
+  const lines = createLineBuffer({ stripCr: true, maxLineChars: STDERR_BYTES });
+  const tail = [];
+  stream.setEncoding('utf8');
+  stream.on('data', chunk => {
+    const complete = lines.push(chunk);
+    tail.push(...complete.slice(-STDERR_LINES));
+    if (tail.length > STDERR_LINES) tail.splice(0, tail.length - STDERR_LINES);
+  });
+  stream.on('error', () => {}); // the process exit still settles the RPCs
+  return () => {
+    // The grace timer may fire mid-secret while an inherited pipe is still open.
+    const last = stream.readableEnded ? lines.end() : '';
+    if (last) tail.push(last);
+    const bytes = Buffer.from(clean(tail.slice(-STDERR_LINES).join('\n')).trim());
+    let start = Math.max(0, bytes.length - STDERR_BYTES);
+    while ((bytes[start] & 0xc0) === 0x80) start++; // skip UTF-8 continuation bytes
+    return bytes.toString('utf8', start);
+  };
+}
+
 /** The turn a notification belongs to (item/*, turn/*), or null. */
 function notificationTurnId(params) {
   const id = params?.turnId || params?.turn?.id || params?.item?.turnId || null;
@@ -38,7 +93,10 @@ function notificationTurnId(params) {
 }
 
 export class CodexWorkerAppServer {
-  constructor({ codexPathOverride, env, config = {}, configArgs = [], apiKey, signal, onProcess = () => {}, onRequest = null, permissionPolicy = 'auto', interruptSettleMs = CODEX_INTERRUPT_SETTLE_MS }) {
+  constructor({ codexPathOverride, cwd, env, config = {}, configArgs = [], apiKey, signal, onProcess = () => {}, onRequest = null, permissionPolicy = 'auto', interruptSettleMs = CODEX_INTERRUPT_SETTLE_MS,
+    spawnImpl = spawn, platform = process.platform, execFileSyncImpl = execFileSync }) {
+    this.platform = platform;
+    this.execFileSync = execFileSyncImpl;
     this.onRequest = onRequest;
     this.approvalPolicy = permissionPolicy === 'ask' ? 'untrusted' : 'never';
     this.requestAbort = new AbortController();
@@ -59,9 +117,42 @@ export class CodexWorkerAppServer {
     for (const override of codexWorkerConfigOverrides(config)) args.push('-c', override);
     // Run identity in the command line permits conservative orphan identification.
     args.push('-c', `synabun_worker_run=${JSON.stringify(env.SYNABUN_TERMINAL_SESSION || '')}`, 'app-server');
-    this.proc = spawn(codexPathOverride, args, { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-    this.exited = new Promise((r) => this.proc.once('close', r));
-    onProcess({ pid: this.proc.pid, startedAt: new Date().toISOString() });
+    // Codex validates -c before thread/start. A project-only MCP switch needs the
+    // trusted project's transport already in scope when the process starts.
+    const clean = diagnosticRedactor(env, apiKey);
+    const processError = error => {
+      const action = this.proc?.pid ? 'failed' : 'could not start';
+      return Object.assign(new Error(`Codex app-server ${action}: ${clean(error.message)}`), { code: error.code });
+    };
+    try {
+      this.proc = spawnImpl(codexPathOverride, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
+    } catch (error) { throw processError(error); }
+    // EMFILE/ENFILE can leave every pipe absent and report the error next tick.
+    this.proc.on('error', error => this.fail(processError(error)));
+    const stderr = captureStderr(this.proc.stderr, clean);
+    const finish = (code, signal, inputError) => {
+      if (this.failure) return;
+      const phase = this.turnStarted ? '' : ' before its first turn';
+      const pending = inputError && code == null && signal == null;
+      const reason = pending
+        ? `pipe closed${phase} (${inputError.code || 'I/O error'}, exit pending)`
+        : `exited${phase} (exit code ${code}, signal ${signal})`;
+      const tail = stderr();
+      this.fail(new Error(`Codex app-server ${reason}${tail ? ': ' + tail : ''}`));
+    };
+    this.waitForClose = (error) => {
+      if (this.failure || this.closeTimer) return;
+      this.closeTimer = setTimeout(() => finish(this.proc.exitCode, this.proc.signalCode, error), EXIT_GRACE_MS);
+      this.closeTimer.unref?.();
+    };
+    this.proc.stdin?.on('error', this.waitForClose);
+    this.proc.stdout?.on('error', this.waitForClose);
+    this.proc.once('exit', () => this.waitForClose());
+    this.exited = new Promise(resolve => this.proc.once('close', (code, signal) => {
+      finish(code, signal);
+      resolve(code);
+    }));
+    if (this.proc.pid) onProcess({ pid: this.proc.pid, startedAt: new Date().toISOString() });
     // stdout cut into lines in time linear in what arrives (lib/line-buffer.js: a chunk is searched once, a long line
     // joined once), and each line's parse and dispatch timed by name, so a stall of the server's thread names it.
     const lines = createLineBuffer();
@@ -71,7 +162,7 @@ export class CodexWorkerAppServer {
       if (msg.id != null && !msg.method) {
         const p = this.pending.get(msg.id); if (!p) return;
         this.pending.delete(msg.id); clearTimeout(p.timer);
-        msg.error ? p.reject(new Error(msg.error.message || 'Codex RPC failed')) : p.resolve(msg.result);
+        msg.error ? p.reject(new Error(clean(msg.error.message || 'Codex RPC failed'))) : p.resolve(msg.result);
       } else if (msg.id != null) {
         const controller = new AbortController();
         this.incoming.set(msg.id, controller);
@@ -96,16 +187,11 @@ export class CodexWorkerAppServer {
         this.listener?.(msg);
       }
     };
-    this.proc.stdout.on('data', (chunk) => {
+    this.proc.stdout?.on('data', (chunk) => {
       for (const line of lines.push(decoder.write(chunk))) {
         timeBlockingWork(sizedLabel('codex-worker:stdout-line', line.length), () => handleLine(line));
       }
     });
-    // Drain stderr without exposing credentials/config to the worker transcript.
-    this.proc.stderr.resume();
-    this.proc.on('error', (error) => this.fail(error));
-    this.proc.stdin.on('error', (error) => this.fail(error));
-    this.proc.on('close', (code, signal) => this.fail(new Error(`Codex app-server exited (${signal || code})`)));
     this.ready = (async () => {
       await this.rpc('initialize', { clientInfo: { name: 'synabun-worker', version: '1.0.0' }, capabilities: { experimentalApi: true } });
       this.write({ method: 'initialized', params: {} });
@@ -117,8 +203,17 @@ export class CodexWorkerAppServer {
     signal?.addEventListener('abort', this.cancelStartup, { once: true });
     if (signal?.aborted) this.cancelStartup();
   }
-  write(value) { if (!this.proc.stdin.destroyed) this.proc.stdin.write(JSON.stringify(value) + '\n'); }
+  write(value) {
+    if (this.failure || this.closeTimer) return;
+    const { stdin } = this.proc;
+    if (!stdin?.writable || stdin.destroyed) { this.waitForClose(new Error('stdin closed')); return; }
+    try {
+      stdin.write(JSON.stringify(value) + '\n', error => { if (error) this.waitForClose(error); });
+    } catch (error) { this.waitForClose(error); }
+  }
   fail(error) {
+    if (this.failure) return;
+    clearTimeout(this.closeTimer);
     this.failure = error;
     this.requestAbort.abort();
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(error); }
@@ -214,6 +309,7 @@ export class CodexWorkerAppServer {
         try {
           if (signal?.aborted) throw Object.assign(new Error('Codex turn aborted'), { name: 'AbortError' });
           const reply = await owner.rpc('turn/start', { threadId: id, input: [{ type: 'text', text: String(prompt), text_elements: [] }], approvalPolicy: owner.approvalPolicy, sandboxPolicy, effort: options.modelReasoningEffort || null, ...(outputSchema ? { outputSchema } : {}) });
+          owner.turnStarted = true;
           turnId = reply?.turn?.id;
           if (signal?.aborted) abort();
         } catch (error) { owner.listener = null; signal?.removeEventListener('abort', abort); throw error; }
@@ -233,9 +329,9 @@ export class CodexWorkerAppServer {
   async dispose() {
     this.requestAbort.abort();
     this.startupSignal?.removeEventListener('abort', this.cancelStartup);
-    if (this.proc.exitCode !== null || this.proc.signalCode) return;
-    if (process.platform === 'win32') {
-      try { execFileSync('taskkill', ['/pid', String(this.proc.pid), '/T', '/F'], { timeout: 5000, stdio: 'ignore', windowsHide: true }); } catch {}
+    if (!this.proc.pid || this.proc.exitCode !== null || this.proc.signalCode) return;
+    if (this.platform === 'win32') {
+      try { this.execFileSync('taskkill', ['/pid', String(this.proc.pid), '/T', '/F'], { timeout: 5000, stdio: 'ignore', windowsHide: true }); } catch {}
     } else this.proc.kill('SIGTERM');
     let timer;
     await Promise.race([this.exited, new Promise((r) => { timer = setTimeout(r, 1500); })]);

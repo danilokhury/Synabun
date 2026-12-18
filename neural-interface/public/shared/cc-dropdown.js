@@ -479,6 +479,8 @@ export function wireDropdowns(root, { signal } = {}) {
     const options = optionsOf(items);
     const current = highlightedOf(items);
     if (!isOpen(dd)) {
+      // ⌘/Ctrl with a key is the page's shortcut (⌘/Ctrl+Enter runs, ⌘/Ctrl+S saves): a closed menu leaves it alone.
+      if (e.metaKey || e.ctrlKey) return;
       if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(e.key)) {
         e.preventDefault();
         if (e.key === ' ') swallowSpaceUp = true;
