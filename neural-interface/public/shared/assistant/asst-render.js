@@ -82,6 +82,8 @@ const uiModule = createLazyModule(() => import('./asst-ui.js'), { name: 'Assista
 const fenceStart = /^[ \t]*(?:`{3,}|~{3,})/m;
 const mayHaveUi = (text, streaming) => fenceStart.test(text) &&
   (streaming || /synabun-ui|createSurface/i.test(text));
+// "Continued from a summary" and its reader: few chats have one.
+const summaryModule = createLazyModule(() => import('./asst-summary.js'), { name: 'Assistant chat summary' });
 
 // ── Markdown (lazy marked, the vendored build the sidepanels use too) ───────────────
 let _marked = null;
@@ -4175,6 +4177,34 @@ export function createRenderer(transcriptEl, hooks = {}) {
     return row.el;
   }
 
+  // ── "Continued from a summary" (`synabun.continued`, asst-summary.js) ──
+  const summaryDraft = { text: null };
+
+  /** A summary is longer than the panel: while it is open the transcript stays where the owner reads. */
+  function readingSummary(open) {
+    if (open) scrollFollow.setFollowing(false);
+    else scrollFollow.refresh();
+  }
+
+  function appendContinued(ev, { live }) {
+    if ([...$msgs.querySelectorAll(':scope > .asst-continued')].some((row) => row.dataset.at === ev.at)) return;
+    const { read, save } = hooks.summary || {};
+    // Its place is taken at once; the row arrives with its module.
+    const row = document.createElement('div');
+    row.className = 'asst-continued';
+    row.dataset.at = ev.at;
+    summaryModule.load().then(({ createContinuedLine }) => {
+      const line = createContinuedLine(ev, { t: hooks.t, locale: hooks.locale, read, save, draft: summaryDraft, onToggle: readingSummary });
+      line.dataset.at = ev.at;
+      row.replaceWith(line);
+    }, () => row.remove());
+    // The bubble of the message that starts the new session is on screen since it was sent: the line goes above it.
+    const prompt = live ? [...$msgs.children].findLast((node) => !node.matches('.asst-working, .asst-status, .asst-ask-tail')) : null;
+    if (prompt?.classList.contains('msg-user') && !prompt.dataset.origin) prompt.before(row);
+    else append(row);
+    scrollEnd();
+  }
+
   // ── Empty state ──
   function showEmpty() {
     if (emptyEl || $msgs.querySelector(':scope > :not(.asst-working)')) return;
@@ -4602,6 +4632,9 @@ export function createRenderer(transcriptEl, hooks = {}) {
         return true;
       case 'synabun.automation':
         upsertAutomation(ev);
+        return true;
+      case 'synabun.continued':
+        appendContinued(ev, { live: !silent });
         return true;
       default:
         return false;

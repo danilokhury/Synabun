@@ -27,6 +27,7 @@ import { detectProject as memoryProject } from '../../mcp-server/dist/config.js'
 // WebSocket merely binds/unbinds to it — an "orphan" is just a session with no
 // WS bound, so page-refresh reattach is the same object.
 
+import { applyClaudeInventory, selectedSlashSkill } from './assistant-inventory.js';
 import { query, startup } from '@anthropic-ai/claude-agent-sdk';
 import { CLAUDE_EFFORT_LEVELS, CLAUDE_EFFORT_OFF, isThinkingOff } from './claude-model-catalog.js';
 import { CLAUDE_NOT_INSTALLED, resolveClaudeSdkExecutable } from './claude-executable.js';
@@ -816,6 +817,9 @@ export class ClaudeSession {
     // plugins, instructions, sandbox, thinking, fast mode, output style, agent).
     // The host's own MCP entries, before a tab adds its servers: setMcpServers
     // replaces the whole dynamic set, so these go back in with every change.
+    if (!this.panel && sessionOpts.assistantInventory) {
+      applyClaudeInventory(options, sessionOpts.assistantInventory, sessionOpts.discoverAssistantServers);
+    }
     this._hostMcpServers = { ...(options.mcpServers || {}) };
     if (this.panel && this.panelSession) {
       // (A temporary chat writes no debug log: the log holds what the session said.)
@@ -3025,7 +3029,7 @@ export class ClaudeSession {
     // SynaBun skill injection runs FIRST; unrecognized /commands pass through to the CLI. A skill Claude Code
     // loads by itself in this session (the account's or the project's) is left to it (server.js
     // resolveSkillPrompt), so its own settings apply; only a SynaBun skill it cannot see is handed over as text.
-    if (prompt && prompt.startsWith('/')) {
+    if (prompt && prompt.startsWith('/') && selectedSlashSkill(prompt, this.opts?.assistantInventory)) {
       try {
         const injected = deps.maybeInjectSkillPrompt(prompt, { cwd: cwd || this.cwd || null, runtime: 'claude', accountId: (queryAccount?.account ?? this.accountId) || 'default' });
         if (injected.command === 'clear' && !injected.skill) return; // client-only

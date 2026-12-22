@@ -1,6 +1,6 @@
 import { callerStopReason, mayEndSuspendedRun, pageStopProvenance, stampStopProvenance } from './lib/worker-stop.js';
 import { readStoredToolListRecord, toolListRecordForUpdate } from './lib/tool-lists.js';
-import { externalServerInventory, selectExternalServers, externalCatalogReport, mergeExternalAvailability, EXTERNAL_SERVER_LIMITATIONS, scopeOpenCodeServers, retainExternalRefs, writePrivateMcpConfig, redactMcpValues, mcpSecretValues } from './lib/mcp-external-servers.js';
+import { managedRegistry, externalServerInventory, selectExternalServers, externalCatalogReport, mergeExternalAvailability, EXTERNAL_SERVER_LIMITATIONS, scopeOpenCodeServers, retainExternalRefs, writePrivateMcpConfig, redactMcpValues, mcpSecretValues } from './lib/mcp-external-servers.js';
 import { openCodeWorkerData } from './lib/opencode-worker-data.js';
 import { resumeSandboxPlan } from './lib/worker-resume.js';
 import { parseCronField, cronMatchesDate, getNowInTimezone, getNextCronRun, nextRunAfterFire, checkStoredNextRun, reconcileStoredNextRuns } from './lib/schedule-cron.js';
@@ -24,7 +24,7 @@ import { codexWindowsSandbox, codexWindowsSandboxArgs } from './lib/agent-sandbo
 import { createAdminSandboxSetting } from './lib/agent-sandbox-setting.js';
 import { createWorkerGuardSetting } from './lib/worker-guard-setting.js';
 import { createAutomationBrowserOwnerAccess } from './lib/automation-browser-owner-access.js';
-import { resolveWorkerConfinement } from './lib/worker-confinement.js';
+import { confinementSandboxed, resolveWorkerConfinement, workerRunGuardMode } from './lib/worker-confinement.js';
 import { SANDBOX_EXEC, buildWorkerSandboxProfile, canonicalPath, sandboxExecArgv, sandboxExecAvailable, sandboxSupported, workerSandboxPlan, writeWorkerSandbox } from './lib/worker-sandbox.js';
 import { createWorkerMcpChannel } from './lib/worker-mcp-channel.js';
 import { createPageSession, fromAutomationBrowser, PAGE_SECRET_PATHS, PAGE_SECRET_REFRESH_PATH, SERVICE_WORKER_PATH } from './lib/page-session.js';
@@ -187,11 +187,15 @@ import {
   resolveBrewToken,
   resolveLatest,
   upstreamVersionSource,
+  detectInstallSourceOf,
 } from './lib/cli-update-planner.js';
 import { createCliResolver, spawnArgsFor } from './lib/cli-resolver.js';
+import { createCliCompatMonitor } from './lib/cli-compat/monitor.js';
+import { createCompatStore } from './lib/cli-compat/store.js';
+import { CLI_PROBES, killProbeChildrenNow } from './lib/cli-compat/probes.js';
 import { osPath } from './lib/os-path.js';
 import { createCliInstaller, CLI_INSTALL_GUIDES } from './lib/cli-install.js';
-import { createCliInstallApi, createCliPathApi, createGitBashApi } from './lib/cli-install-api.js';
+import { createCliCompatApi, createCliInstallApi, createCliPathApi, createGitBashApi } from './lib/cli-install-api.js';
 import { createAppControlsApi, createAppSettingsStore } from './lib/app-controls-api.js';
 import { createCrashNoticeApi } from './lib/crash-notice-api.js';
 import { createLoginStart } from './lib/login-start.js';
@@ -250,6 +254,7 @@ import { scheduleScratchRetention } from './lib/scratch-retention.js';
 import { migrateAutomationContextFiles, normalizeAutomationRecord } from './lib/automation-storage-migration.js';
 import { createLoopGoalJudge } from './lib/native-loop-goal.js';
 import { McpToolsRefreshCoordinator } from './lib/mcp-tools-refresh-coordinator.js';
+import { managedBrainInventory, codexAssistantFlags, codexAssistantConfig, selectedSlashSkill } from './lib/assistant-inventory.js';
 import { buildManagedOpenCodeSynabunEntry, buildSharedOpenCodeConfigOverlay, withOpenCodeBrowserPolicy } from './lib/opencode-runtime-config.js';
 import { codexReasoningEffort } from './lib/effort-levels.js';
 import {
@@ -383,6 +388,9 @@ import { createSkillsCatalog } from './lib/skills/catalog.js';
 import { createDeployer } from './lib/skills/deploy.js';
 import { createReviewQueue } from './lib/skills/reviews.js';
 import { createBridgeMigration, bridgeSignature, autoMigrationAllowed } from './lib/skills/migration.js';
+import { createExternalBroker } from './lib/broker-client.js';
+import { brokerInventory, brokerWorker, nativeOpenCodeDenials } from './lib/broker-policy.js';
+import { brokerRoute } from './lib/assistant-broker.js';
 import { createSkillsService } from './lib/skills/service.js';
 import { createSkillsRuntimeChecks } from './lib/skills/runtime-checks.js';
 import { createCodexPluginSource } from './lib/skills/discover-codex.js';
@@ -412,7 +420,7 @@ import {
   shellCommand,
 } from './lib/claude-model-catalog.js';
 import { createLaunchCache, createLimiter, createSnapshotStore, launchCacheDir } from './lib/launch-cache.js';
-import { compactProviderCatalog, isProviderCatalog, providerCatalogSignature } from './lib/opencode-provider-view.js';
+import { compactCatalogLoaded, compactProviderCatalog, isProviderCatalog, isProviderCatalogEvent, providerCatalogLoaded, providerCatalogSignature } from './lib/opencode-provider-view.js';
 import { resolveClaudeSdkExecutable } from './lib/claude-executable.js';
 import { collectInstallDetails } from './lib/install-details.js';
 import { withPathEnv, pathEnvValue, getAugmentedPath, rememberedOsPath, rememberPackagedPath, rememberedPackagedPath, withPackagedPathLast } from './lib/augmented-path.js';
@@ -752,7 +760,7 @@ const _peerIdentity = createPeerIdentity({ log: (line) => console.warn(line), di
 // netstat and ps once, now: a server that cannot identify its callers says so before the first owner's request does.
 _peerIdentity.probe();
 // The one decision for the owner's routes and sockets (lib/owner-authority.js): every write to /api but the hooks'
-// and the agents' feature data, the two reads that hand out a secret, and the owner's sockets are refused to the
+// and the agents' feature data, reads that hand out secrets, and the owner's sockets are refused to the
 // automation browser (its marker or its process), relays, other SynaBun servers, remote logins and an agent's tree
 // that does not say it is an agent's call. Requests from outside keep the guest rules.
 // The owner's setting "Let the automation browser act as owner" (lib/automation-browser-owner-access.js, made further
@@ -2690,6 +2698,9 @@ async function runGracefulShutdown(reason) {
   // every other run is stopped. Either way each worker's CLI is ended now.
   // Stop team work on every exit path before the workers and the shared store close.
   try { await _assistantTeamScheduler?.shutdown(); } catch (err) { console.warn('  team scheduler stop err:', err?.message); }
+  // Stop the Assistant runtime before workers suspend/stop and before the coordination store closes:
+  // shutdown's own worker events stay open for the next start, and nothing reads the store once it closes.
+  try { await Promise.race([_assistantRuntime?.shutdown?.(), new Promise((r) => setTimeout(r, 3000).unref?.())]); } catch (err) { console.warn('  assistant runtime stop err:', err?.message); }
   let keepRuns = [];
   try { keepRuns = _assistantDispatcher?.suspendForShutdown?.(reason) || []; } catch (err) { console.warn('  assistant suspend err:', err?.message); }
   try { await _nativeLoopRuntime?.shutdown(reason, { keep: keepRuns }); } catch (err) { console.warn('  native loop stop err:', err?.message); }
@@ -2713,6 +2724,8 @@ async function runGracefulShutdown(reason) {
   try { cliInstaller.stopAll(); } catch (err) { console.warn('  cli install stop err:', err?.message); }
   // A Git for Windows download under way (lib/git-bash/): stopped; its work folder goes with the next attempt.
   try { gitBash.cancel(); } catch (err) { console.warn('  git bash stop err:', err?.message); }
+  // cli-compat: no new look or check from here on, and a check that is running loses its processes now.
+  try { cliCompat.stop(); killProbeChildrenNow(); } catch (err) { console.warn('  cli-compat stop err:', err?.message); }
 
   // 1. opencode sidecar — has its own teardown that handles managed PID + ollama.
   try { stopOpencodeServer(); } catch (err) { console.warn('  opencode stop err:', err?.message); }
@@ -3916,6 +3929,166 @@ const cliResolver = createCliResolver({
 // The first read of the OS PATH starts now, so the first lookups already have it.
 osPath.refresh().catch(() => {});
 
+// ── cli-compat: a CLI updated while SynaBun runs (lib/cli-compat/, docs/cli-update-resilience.md) ──
+// The owner updates Codex or OpenCode whenever they like and SynaBun keeps running. The file each CLI is started
+// from is looked at before every start, once a minute and when its folder changes; a changed file is checked in a
+// throwaway home (the CLI started the way SynaBun starts it), and the result decides: a version that passes has its
+// own processes replaced (idle ones now, busy ones when their turn ends) and every list read again, with no restart
+// of SynaBun; one that fails changes nothing that works, gets no new start, and the owner is told the version, what
+// the CLI said and the command that goes back. The record is machine state (which file was checked on this
+// computer): outside data/, in no backup. SYNABUN_CLI_COMPAT=off: nothing is watched, checked or held back.
+const cliCompatStore = createCompatStore({ file: resolve(DATA_HOME, 'runtime', 'cli-compat.json'), log: (line) => console.warn(`[cli-compat] ${line}`) });
+/** The file SynaBun would start for `tool` now, for the monitor: null for none, or a command line from Settings. */
+function cliCompatLocate(tool) {
+  if (configuredCommandLine(tool)) return null;
+  const found = cliResolver.launcher(tool);
+  if (!found?.path || !found.spec || found.spec.kind === 'unsupported') return null;
+  let installSource = 'unknown';
+  try {
+    let realPath = found.path;
+    try { realPath = realpathSync(found.path); } catch { /* as found */ }
+    installSource = detectInstallSourceOf({ path: found.path, realPath });
+  } catch { /* unknown */ }
+  return { path: found.path, launchPath: found.launchPath || found.path, spec: found.spec, version: found.version || null, installSource };
+}
+const cliCompatProbeEnv = () => withPathEnv(process.env, getAugmentedPath());
+const cliCompat = createCliCompatMonitor({
+  // Never under a test run: a test that wants the monitor makes its own (tests/cli-compat-*.test.mjs).
+  enabled: process.env.SYNABUN_CLI_COMPAT !== 'off' && !process.env.NODE_TEST_CONTEXT,
+  store: cliCompatStore,
+  tools: {
+    codex: {
+      label: 'Codex',
+      locate: () => cliCompatLocate('codex'),
+      probe: (found) => CLI_PROBES.codex({ spec: found.spec, env: cliCompatProbeEnv(), spawnImpl: spawn }),
+      heal: (info) => healCodexAfterUpdate(info),
+    },
+    opencode: {
+      label: 'OpenCode',
+      locate: () => cliCompatLocate('opencode'),
+      probe: (found) => CLI_PROBES.opencode({ spec: found.spec, env: cliCompatProbeEnv(), spawnImpl: spawn }),
+      heal: (info) => healOpencodeAfterUpdate(info),
+    },
+  },
+  onVerdict: (event) => noteCliCompatVerdict(event),
+  log: (line) => console.log(`[cli-compat] ${line}`),
+});
+
+/** What a new start of `tool` throws when its CLI failed the check: an Error with the whole sentence, or null. */
+function cliCompatRefusal(tool) {
+  let gate = null;
+  try { gate = cliCompat.beforeSpawn(tool); } catch { gate = null; }
+  if (!gate) return null;
+  return Object.assign(new Error(gate.message), { code: gate.code, status: 409, tool, cliVersion: gate.version || null, rollback: gate.rollback || null });
+}
+
+/**
+ * Whether the file of `tool` on disk must not replace what runs yet: it failed the check, or it changed and its
+ * check has not finished. (One stat; a changed file's check starts here when the minute's look has not seen it yet.)
+ */
+function cliCompatHolds(tool) {
+  try {
+    cliCompat.look(tool, 'before a replacement');
+    const state = cliCompat.status(tool).state;
+    return state === 'fail' || state === 'checking';
+  } catch { return false; }
+}
+
+// The file of the Codex SynaBun would start now, as a key (lib/opencode-turn-release.js binaryFileKey); null for a
+// command line in Settings, or when none is found.
+function currentCodexFileKey() {
+  if (configuredCommandLine('codex')) return null;
+  const found = cliResolver.launcher('codex');
+  const file = found.launchPath || found.path || null;
+  return file ? opencodeBinaryFileKey(opencodeBinaryIdentity(file)) : null;
+}
+
+// A check finished: every owner's window is told (the notice, Settings → Executable paths, the Assistant's banner).
+// `assistant:` is an owner-only prefix of the sync socket: an invite guest never learns which CLIs are installed.
+function noteCliCompatVerdict({ tool, result, changed, status }) {
+  if (!changed) return;
+  try { broadcastSync({ type: 'assistant:cli-compat-changed', tool, result, version: status?.version || null }); } catch { /* before the sync socket exists */ }
+  if (result !== 'fail') return;
+  console.warn(`[cli-compat] ${status?.message || `${tool} failed its check`}`);
+  // The lists stay as they were; the Assistant's catalog is built again so that it reads them as its last ones.
+  try { _assistantCatalog?.refresh?.().catch(() => {}); } catch {}
+}
+
+// Codex passed its check after an update: everything SynaBun remembered of the earlier program is asked again, and
+// its own Codex processes move to the new one. A worker's app-server lives for its run and the next run starts the
+// file on disk; a side panel's or the Assistant brain's is retired when idle (now, or at the next look once its
+// turn ended: sweepStaleCodexAppServers), never under a turn.
+async function healCodexAfterUpdate({ record, previous }) {
+  if (!previous || (previous.key === record.key && previous.result === 'pass')) return; // the first check of a file already in use
+  console.log(`[cli-compat] Codex ${record.version || ''} passed its check: its lists are read again and idle app-servers restart on it`);
+  try { await cliResolver.resolve('codex'); } catch { /* the launcher asks by itself */ }
+  try { codexModelListsChanged(null); } catch {}
+  try { scheduleLaunchRefresh('codex-settings', 1500); } catch {}
+  try { sweepStaleCodexAppServers(); } catch {}
+  try { refreshToolVersions({ force: true, fresh: true }); } catch {}
+  try { _assistantCatalog?.refresh?.().catch(() => {}); } catch {}
+}
+/** Idle Codex app-servers of the side panel and the Assistant that still run an earlier Codex are retired. */
+function sweepStaleCodexAppServers() {
+  for (const connection of [..._codexLiveConnections]) {
+    if (!connection.busy()) { try { connection.credentialsChanged(); } catch {} }
+  }
+}
+setInterval(() => { try { if (cliCompat.enabled && _codexLiveConnections.size) sweepStaleCodexAppServers(); } catch {} }, 60 * 1000).unref?.();
+
+// OpenCode passed its check after an update: the serves SynaBun started from the earlier file are replaced the
+// ordinary way (retireStaleOpencodeServes: the shared one once it runs no turn, a session's once idle), a shared
+// serve that is down is started, and the provider list is read again and announced.
+async function healOpencodeAfterUpdate({ record, previous }) {
+  if (!previous || (previous.key === record.key && previous.result === 'pass')) return;
+  console.log(`[cli-compat] OpenCode ${record.version || ''} passed its check: SynaBun's serves move to it and its lists are read again`);
+  try { await cliResolver.resolve('opencode'); } catch { /* the launcher asks by itself */ }
+  _ocpRestartAttempt = 0;
+  try { await retireStaleOpencodeServes('cli-compat'); } catch {}
+  try { reviveSharedOpencodeServe('OpenCode was updated'); } catch {}
+  try { noteOpencodeProvidersChanged({ announce: true }); } catch {}
+  try { refreshToolVersions({ force: true, fresh: true }); } catch {}
+  try { _assistantCatalog?.refresh?.().catch(() => {}); } catch {}
+}
+
+// ── The shared OpenCode serve is kept running ──
+// Once SynaBun has had its shared serve ready, it stays wanted until the owner stops it (the panel's Stop) or SynaBun
+// shuts down. A serve that ended by itself, or a restart after an update that did not come up, is started again:
+// after 2 s, 10 s, 30 s, 2 min, 5 min, 5 min, then not again until OpenCode's file changes or something asks for it.
+// Before this, a serve that went away stayed away until SynaBun was restarted (nothing but the start of SynaBun and
+// an action in the OpenCode panel ever started it), and every OpenCode model was gone from the pickers with it.
+let _ocpSharedWanted = false;
+let _ocpRestartAttempt = 0;
+let _ocpRestartAt = 0;
+let _ocpRestartRunning = false;
+const OCP_RESTART_DELAYS_MS = [2000, 10_000, 30_000, 120_000, 300_000, 300_000];
+function reviveSharedOpencodeServe(reason = 'watch') {
+  if (!_ocpSharedWanted || _ocpRestartRunning || _shutdownInProgress || _ocpHistoryClearInProgress) return;
+  if (_ocpReady || _ocpStarting || _ocpSharedEnd) {
+    _ocpRestartAt = 0;
+    // A serve that stayed up counts as a start that worked; one that ends again at once keeps the growing wait.
+    if (_ocpReady && Date.now() - _ocpLastBootAt > 60_000) _ocpRestartAttempt = 0;
+    return;
+  }
+  // An OpenCode that failed its check is not started again and again: the version that passes starts it (the heal above).
+  if (cliCompat.gate('opencode')) return;
+  if (_ocpRestartAttempt >= OCP_RESTART_DELAYS_MS.length) return;
+  const now = Date.now();
+  if (!_ocpRestartAt) { _ocpRestartAt = now + OCP_RESTART_DELAYS_MS[_ocpRestartAttempt]; return; }
+  if (now < _ocpRestartAt) return;
+  _ocpRestartAttempt += 1;
+  _ocpRestartAt = 0;
+  _ocpRestartRunning = true;
+  console.log(`[opencode] SynaBun's shared serve is not running (${reason}): starting it again (attempt ${_ocpRestartAttempt} of ${OCP_RESTART_DELAYS_MS.length})`);
+  ensureOpencodeServer()
+    .then((ready) => { if (!ready && _ocpRestartAttempt >= OCP_RESTART_DELAYS_MS.length) console.warn('[opencode] the shared serve did not come up; SynaBun tries again when OpenCode is updated or its panel is opened'); })
+    .catch(() => {})
+    .finally(() => { _ocpRestartRunning = false; });
+}
+setInterval(() => { try { reviveSharedOpencodeServe('it ended by itself'); } catch {} }, 2000).unref?.();
+// A check under way when SynaBun ends: what it started ends with it (a probe's processes last a second or two).
+process.once('exit', () => { try { cliCompat.stop(); killProbeChildrenNow(); } catch {} });
+
 // ── Git Bash for Claude Code on Windows (lib/git-bash/) ──
 // Claude Code on Windows runs its Bash tool and every hook through Git Bash and
 // falls back to PowerShell without one, where SynaBun's own hooks of an
@@ -4118,7 +4291,14 @@ async function detectOpencode({ force = false } = {}) {
     } catch { /* the launch below says what is wrong */ }
   }
   if (!found.path) return { major: null, version: null, supported: false, reason: 'OpenCode is not installed.', path: null };
-  return { ...opencodeSupportFor(version, { path: found.path }), path: found.path };
+  const support = { ...opencodeSupportFor(version, { path: found.path }), path: found.path };
+  // cli-compat: a version SynaBun drives by its number that failed SynaBun's check of it after an update is not
+  // started either; the sentence says the version, what OpenCode answered and the command that goes back.
+  if (support.supported) {
+    const refusal = cliCompatRefusal('opencode');
+    if (refusal) return { ...support, supported: false, reason: refusal.message, incompatible: true, rollback: refusal.rollback };
+  }
+  return support;
 }
 
 // What a start of OpenCode is told before it writes or spawns anything: null for an OpenCode SynaBun drives (or one
@@ -4587,7 +4767,7 @@ function workerOsIsolation(state, { realExecutable = null, name = null } = {}) {
       scratchDir: state.scratchDir || null, serverPort: Number(state.serverPort) || Number(PORT) || null,
     });
   } catch { confinement = null; }
-  if (!confinement || !confinement.enforced) return null; // full / warn / off: no OS sandbox, no note
+  if (!confinementSandboxed(confinement)) return null; // full / warn / off: no OS sandbox, no note
   // From here on an enforced guard on macOS WANTED the OS sandbox: any failure is a visible fall-back, not silence.
   // The macOS sandbox tool itself missing or broken is the first such failure (was a silent null before item 5).
   if (!sandboxExecAvailable()) return { failed: true, reason: 'the macOS sandbox tool (sandbox-exec) is unavailable' };
@@ -4822,7 +5002,16 @@ function codexAccountInUse(accountId, { except = null } = {}) {
 // images' inline data is left out of each item as its page arrives, and fetched when the item is opened.
 const CODEX_HISTORY_FOR_PAGE = Object.freeze({ transformItem: deferCodexInlineImage });
 
-function handleCodexSkinWebSocket(ws, { assistantPersona = null } = {}) {
+function handleCodexSkinWebSocket(ws, { assistantPersona = null, inventory = null, assistantCwd = PACKAGE_ROOT } = {}) {
+  // Only the virtual socket constructor can supply inventory. Never accept it from a bootstrap packet.
+  let inventoryConfig = null;
+  async function scopedRuntime(cwd, runtime) {
+    if (!inventory) return runtime;
+    if (!inventoryConfig || inventoryConfig.cwd !== cwd) {
+      inventoryConfig = { cwd, config: await codexAssistantConfig(request, cwd, inventory) };
+    }
+    return { ...runtime, config: { ...runtime.config, ...inventoryConfig.config } };
+  }
   // In API-key mode with a key SynaBun holds, the app-server starts with an ephemeral
   // credential store and this key is its first request over stdin (lib/codex-accounts.js).
   // Spawn-only: never logged, sent or kept after that request.
@@ -4832,6 +5021,9 @@ function handleCodexSkinWebSocket(ws, { assistantPersona = null } = {}) {
   let childCredential = null;
   // Which Windows sandbox it started with (launchFor().windowsSandbox, the Admin sandbox setting).
   let childWindowsSandbox = null;
+  // Which Codex file it was started from (currentCodexFileKey): an update of Codex replaces the file on disk and
+  // leaves this app-server on the earlier program until it is idle (retireForCredentialChange; cli-compat).
+  let childBinaryKey = null;
   const CODEX_GREETING_MARKER_START = '[SYNABUN_CODEX_GREETING_START]';
   const CODEX_GREETING_MARKER_END = '[SYNABUN_CODEX_GREETING_END]';
   const CODEX_PLAN_MODE_PREFIXES = [
@@ -5069,7 +5261,15 @@ CRITICAL — When you need clarification during planning:
   // the new launch plan; the conversation resumes from its thread then. The transcript stays.
   function retireForCredentialChange() {
     const next = _codexAccounts().launchFor(activeAccountId);
-    if (child && !activeTurnId && !pendingServerRequests.size && (!next.ok || next.credential !== childCredential || next.windowsSandbox !== childWindowsSandbox)) {
+    // Codex was updated while this app-server runs: it is the earlier program. Only a file that is known on both
+    // sides and differs counts (a command line in Settings has none).
+    let fileNow = null;
+    try { fileNow = currentCodexFileKey(); } catch { fileNow = null; }
+    // A Codex that failed SynaBun's check, or is still being checked, replaces nothing (cli-compat).
+    const updated = !!childBinaryKey && !!fileNow && fileNow !== childBinaryKey && !cliCompatHolds('codex');
+    if (child && !activeTurnId && !pendingServerRequests.size && (!next.ok || next.credential !== childCredential || next.windowsSandbox !== childWindowsSandbox || updated)) {
+      const why = updated && next.ok && next.credential === childCredential && next.windowsSandbox === childWindowsSandbox ? 'Codex was updated' : 'Codex account sign-in changed';
+      if (why === 'Codex was updated') console.log(`[codex-skin] Codex on disk changed: the idle app-server of runtime ${codexMcpRuntimeId} is retired; the next request starts the new program`);
       const old = child;
       const oldHome = activeCodexHome;
       const oldThreadIds = ownedWriterThreadIds();
@@ -5083,7 +5283,7 @@ CRITICAL — When you need clarification during planning:
       threadOwnerRoots.clear();
       activeTurnAutoAccept = false;
       for (const [, entry] of pending) {
-        try { clearTimeout(entry.timer); entry.reject(new Error('Codex account sign-in changed')); } catch {}
+        try { clearTimeout(entry.timer); entry.reject(new Error(why)); } catch {}
       }
       pending.clear();
       childStdoutLines.clear();
@@ -5091,7 +5291,8 @@ CRITICAL — When you need clarification during planning:
       child = null;
       childCredential = null;
       childWindowsSandbox = null;
-      retireCodexProcess(old, { codexHome: oldHome, threadIds: oldThreadIds, reason: 'Codex account sign-in changed' });
+      childBinaryKey = null;
+      retireCodexProcess(old, { codexHome: oldHome, threadIds: oldThreadIds, reason: why });
     }
     sendAccountState();
   }
@@ -5694,10 +5895,10 @@ CRITICAL — When you need clarification during planning:
     };
   }
 
-  function requestCodexThreadResumeOnce(threadId, cwd = PACKAGE_ROOT, runtime = {}) {
+  async function requestCodexThreadResumeOnce(threadId, cwd = PACKAGE_ROOT, runtime = {}) {
     return request(
       'thread/resume',
-      getDefaultResumeParams(threadId, cwd, runtime),
+      getDefaultResumeParams(threadId, cwd, await scopedRuntime(cwd, runtime)),
       CODEX_RESUME_TIMEOUT_MS,
     );
   }
@@ -6154,7 +6355,12 @@ CRITICAL — When you need clarification during planning:
     // holds, given over stdin after initialize to an app-server with an ephemeral store.
     const launch = _codexAccounts().launchFor(activeAccountId);
     if (!launch.ok) throw new Error(launch.message);
+    // cli-compat: a Codex that failed SynaBun's check after an update is not started; the panel shows the sentence
+    // (the version, what Codex said, the command that goes back).
+    const incompatible = cliCompatRefusal('codex');
+    if (incompatible) throw incompatible;
     activeCodexHome = launch.home;
+    inventoryConfig = null;
     let codexBin = getCodexBin();
     const runtimeToolsPath = writeCodexRuntimeTools(codexMcpRuntimeId, ['all']);
     // The MCP child's proof of codexMcpRuntimeId (lib/terminal-tokens.js): an Assistant brain's launch credential, bound
@@ -6175,6 +6381,8 @@ CRITICAL — When you need clarification during planning:
       'mcp_servers.SynaBun.env.SYNABUN_TOOL_CATALOG_MODE="deferred"',
       'app-server',
     ];
+    // The exclusions table must precede all SynaBun.* flags. Codex replaces earlier CLI overrides at that key.
+    if (inventory) args.unshift(...codexAssistantFlags(inventory, assistantCwd, activeCodexHome));
     if (codexRole) args.splice(args.length - 1, 0, '-c', `mcp_servers.SynaBun.env.SYNABUN_ROLE=${JSON.stringify(codexRole)}`);
     // agent_route may wait on the user's route card; Codex gives MCP tools 60 s by default.
     if (codexRole === 'assistant') args.splice(args.length - 1, 0, '-c', 'mcp_servers.SynaBun.tool_timeout_sec=180');
@@ -6233,6 +6441,7 @@ CRITICAL — When you need clarification during planning:
     childUsesHeldKey = !!launch.apiKey;
     childCredential = launch.credential;
     childWindowsSandbox = launch.windowsSandbox;
+    try { childBinaryKey = currentCodexFileKey(); } catch { childBinaryKey = null; }
     childRetirementPromise = null;
     writerLifecycleState.releaseRequested = false;
     codexToolsState.value = ['all'];
@@ -6711,7 +6920,7 @@ CRITICAL — When you need clarification during planning:
     if (activeTurnId) throw new Error('Codex is already processing a turn');
     const runtime = opts.runtimeOptions || await resolveCodexThreadRuntimeOptions(opts);
     displayedThreadId = null;
-    const started = await request('thread/start', getDefaultThreadParams(cwd, runtime));
+    const started = await request('thread/start', getDefaultThreadParams(cwd, await scopedRuntime(cwd, runtime)));
     await activatePrimaryThread(started.thread?.id || null);
     rememberActiveThreadRuntime(runtime);
     activeTurnId = null;
@@ -7004,7 +7213,7 @@ CRITICAL — When you need clarification during planning:
     activeTurnAutoAccept = !!opts.autoAccept;
     const originalPrompt = prompt;
     // A native skill input carries the skill itself: its /name is not expanded into a pointer as well.
-    if (!(Array.isArray(opts.skills) && opts.skills.length)) {
+    if (!(Array.isArray(opts.skills) && opts.skills.length) && (!inventory?.skills || inventory.skills.includes('synabun'))) {
       prompt = expandSynabunCodexSlashPrompt(
         prompt,
         join(SKILLS_SOURCE_DIR, 'synabun', 'SKILL.md'),
@@ -7501,8 +7710,8 @@ CRITICAL — When you need clarification during planning:
         // Skills Codex loads itself go as its own skill input (name + SKILL.md), so Codex applies them as native
         // skills: one picked from the hint list (`msg.skills`), or a typed /name of one; any other /name of a
         // SynaBun or Claude Code skill is handed to the model as before.
-        const nativeSkills = codexSkillInputs(msg.skills);
-        if (prompt.startsWith('/')) {
+        const nativeSkills = codexSkillInputs(msg.skills).filter(skill => !inventory?.skills || inventory.skills.includes(skill.name));
+        if (prompt.startsWith('/') && selectedSlashSkill(prompt, inventory)) {
           const injected = maybeInjectSkillPrompt(prompt, { cwd: msg.cwd || PACKAGE_ROOT, runtime: 'codex', accountId: activeAccountId || 'default' });
           if (injected.skill) {
             console.log('[codex-skin] Skill injection: /' + injected.command, 'dir:', injected.skill.dir);
@@ -8502,12 +8711,41 @@ app.get('/api/codex/models', async (req, res) => {
     // The kept list at once (read again in the background when old); a first read, another sign-in or
     // binary, or ?refresh=1 waits for the account's app-server.
     const force = req.query?.refresh === '1';
-    const { value: models, cached } = await _codexModelListCache.read(codexModelListKey(account.id), { refresh: force });
-    res.json({ ok: true, source: cached ? 'cache' : 'codex-app-server', models: Array.isArray(models) ? models : [] });
+    const key = codexModelListKey(account.id);
+    let models = null;
+    let cached = false;
+    let failure = null;
+    try { ({ value: models, cached } = await _codexModelListCache.read(key, { refresh: force })); } catch (err) { failure = err; }
+    if (Array.isArray(models) && models.length) return res.json({ ok: true, source: cached ? 'cache' : 'codex-app-server', models });
+    // Codex did not list its models now (it does not start, it was just updated and is being checked, it is signed
+    // out for a moment): the last list it gave this account stands, said as stale, never an empty list in its place.
+    const kept = lastKeptCodexModels(key);
+    if (kept) return res.json({ ok: false, source: 'stale', stale: true, error: failure?.message || 'Codex did not list its models; this is the last list it gave.', models: kept });
+    if (failure) throw failure;
+    res.json({ ok: true, source: cached ? 'cache' : 'codex-app-server', models: [] });
   } catch (err) {
     res.json({ ok: false, source: 'fallback', error: err.message, models: [] });
   }
 });
+
+/**
+ * The last model list kept for the account, home and sign-in of `key`, whatever Codex binary it was read with
+ * (an update of Codex is another key: codexModelListKey), or null.
+ */
+function lastKeptCodexModels(key) {
+  let want;
+  try { want = JSON.parse(key); } catch { return null; }
+  let best = null;
+  for (const other of _codexModelListCache.keys()) {
+    let parts;
+    try { parts = JSON.parse(other); } catch { continue; }
+    if (parts[0] !== want[0] || parts[1] !== want[1] || parts[3] !== want[3]) continue;
+    const models = _codexModelListCache.peek(other);
+    const at = _codexModelListCache.info(other)?.at || 0;
+    if (Array.isArray(models) && models.length && (!best || at >= best.at)) best = { models, at };
+  }
+  return best ? best.models : null;
+}
 
 // GET /api/codex/accounts — every Codex account with its state (mode, signed in,
 // identity: an email or a masked key, never a key) for the Codex panel's account
@@ -8801,8 +9039,12 @@ function broadcastToOpencodeV2Clients(data, { nativeRunId = null } = {}) {
   // The kept provider list follows what the panels are told: a credential change, the serve becoming
   // ready, a catalog event (the same ones the panel re-reads on, ocp-v2-status-logic.js).
   if (data?.type === 'providers:changed' && !_announcingOpencodeProviders) noteOpencodeProvidersChanged({ announce: true });
-  else if (data?.type === 'server:status' && data.status === 'ready') noteOpencodeProvidersChanged();
-  else if (data?.type === 'event' && /^(?:catalog\.updated|models-dev\.refreshed|integration\.)/.test(String(data.eventType || ''))) noteOpencodeProvidersChanged();
+  else if (data?.type === 'server:status' && data.status === 'ready') {
+    // SynaBun's shared serve is up: from here on it is kept up (reviveSharedOpencodeServe) until the owner stops it.
+    _ocpSharedWanted = true;
+    noteOpencodeProvidersChanged();
+  }
+  else if (data?.type === 'event' && isProviderCatalogEvent(data.eventType)) noteOpencodeProvidersChanged();
   const event = data?.type === 'event' ? data.event || {} : null;
   const sessionId = event?.sessionID || event?.sessionId || event?.info?.id || event?.session?.id || null;
   const explicitRun = nativeRunId ? _nativeLoopRuntime?.get(nativeRunId) : null;
@@ -9546,6 +9788,9 @@ function currentOpencodeFileKey() {
   if (configuredCommandLine('opencode')) return null;
   const found = cliResolver.launcher('opencode');
   if (found.state !== 'installed' || !opencodeSupportFor(found.version, { path: found.path }).supported) return null;
+  // A file that failed SynaBun's check, or whose check has not finished, replaces nothing (cli-compat): the serves
+  // of the earlier program keep working until the new one passed.
+  if (cliCompatHolds('opencode')) return null;
   return opencodeBinaryFileKey(opencodeBinaryIdentity(found.launchPath || found.path || null));
 }
 
@@ -10725,6 +10970,9 @@ app.post('/api/sidepanel/session-title', async (req, res) => {
       getCodexBin,
       getCodexAccountHome,
       codexConfigArgs: codexSandboxArgs,
+      // What SynaBun's check of the installed Codex recorded (cli-compat): an optional flag or -c key it found
+      // refused is left out; null (no check yet, or of another file) keeps every one.
+      codexCapability: (name) => cliCompat.capability('codex', name),
       getAugmentedPath,
       ensureOpenCode: ensureOpencodeServer,
       openCodeClient: opencodeV2Client,
@@ -11000,20 +11248,68 @@ function opencodeProvidersKey() {
   ].join('|');
 }
 
+// A serve answers its health check before it has loaded its provider list, and until then answers the list's routes
+// with 200 and nothing in them (lib/opencode-provider-view.js providerCatalogLoaded; measured on OpenCode 2.6.4: the
+// first read after every start is empty, the lists are there some hundred milliseconds later). That answer is "not
+// loaded yet", never "this OpenCode has no models": the read is repeated for a few seconds, and an answer that is
+// still empty is given to its caller as it is and never kept, announced or written to disk. Kept as an empty list it
+// was what made every OpenCode model vanish from the pickers after an update of OpenCode (the serve restarts, the
+// list is read in that first moment) until SynaBun was restarted.
+const OPENCODE_PROVIDERS_LOAD_WAIT_MS = 8000;
+const OPENCODE_PROVIDERS_LOAD_STEP_MS = 300;
+// The list last read under another key than the one being read (the binary or the configuration changed): what
+// says whether the first list under a new key is news for the open windows (the cache's own onChange compares
+// answers of one key only).
+let _opencodeProvidersSeen = null;
+// The connected providers of the last loaded list this run read, whatever its key: what the pickers and the
+// Assistant's catalog get while a serve that just started has not loaded its own yet.
+let _opencodeProvidersLastLoaded = null;
+async function loadOpencodeProviders(key) {
+  if (!_ocpReady) throw new Error('OpenCode server not running');
+  const read = async () => {
+    const r = await ocpProxy('GET', '/provider');
+    if (r.status !== 200 || !isProviderCatalog(r.data)) {
+      throw Object.assign(new Error(r.status === 200 ? 'OpenCode did not answer with a provider list' : `OpenCode answered ${r.status}`), { status: r.status === 200 ? 502 : r.status, data: r.data });
+    }
+    return r.data;
+  };
+  let data = await read();
+  const started = Date.now();
+  while (!providerCatalogLoaded(data) && _ocpReady && Date.now() - started < OPENCODE_PROVIDERS_LOAD_WAIT_MS) {
+    await new Promise((done) => setTimeout(done, OPENCODE_PROVIDERS_LOAD_STEP_MS));
+    if (!_ocpReady) break;
+    try { data = await read(); } catch { break; }
+  }
+  const value = { full: data, compact: compactProviderCatalog(data), signature: providerCatalogSignature(data) };
+  if (!providerCatalogLoaded(data)) {
+    console.warn(`[opencode] the serve listed no provider and no integration ${Math.round((Date.now() - started) / 1000)} s after it was asked: taken as not loaded yet (nothing is kept; the last list stays)`);
+    return value;
+  }
+  const before = _opencodeProvidersSeen;
+  _opencodeProvidersSeen = { key, signature: value.signature };
+  _opencodeProvidersLastLoaded = { compact: value.compact, signature: value.signature };
+  // The first list under a new key (OpenCode was updated, its configuration changed) has no earlier answer in the
+  // cache to differ from: said here when it is another list than the last one read.
+  if (before && before.key !== key && before.signature !== value.signature && _opencodeProviders.peek(key) === undefined) {
+    setImmediate(() => { try { announceOpencodeProvidersChanged(); } catch {} });
+  }
+  return value;
+}
+
+/** A kept provider list: the serve's own, loaded (never the answer of a serve that had not loaded it yet). */
+function opencodeProvidersWorthKeeping(value) {
+  if (!value) return false;
+  if (value.full) return providerCatalogLoaded(value.full);
+  return compactCatalogLoaded(value.compact);
+}
+
 const _opencodeProviders = createLaunchCache({
   name: 'opencode-providers',
   dir: LAUNCH_CACHE_DIR,
   ttlMs: OPENCODE_PROVIDERS_TTL_MS,
   maxEntries: 2,
-  load: async () => {
-    if (!_ocpReady) throw new Error('OpenCode server not running');
-    const r = await ocpProxy('GET', '/provider');
-    if (r.status !== 200 || !isProviderCatalog(r.data)) {
-      throw Object.assign(new Error(r.status === 200 ? 'OpenCode did not answer with a provider list' : `OpenCode answered ${r.status}`), { status: r.status === 200 ? 502 : r.status, data: r.data });
-    }
-    return { full: r.data, compact: compactProviderCatalog(r.data), signature: providerCatalogSignature(r.data) };
-  },
-  accept: (value) => !!value && (isProviderCatalog(value.full) || isProviderCatalog(value.compact)),
+  load: loadOpencodeProviders,
+  accept: opencodeProvidersWorthKeeping,
   equals: (a, b) => !!a?.signature && a.signature === b?.signature && !!a.full === !!b.full,
   persistValue: (value) => (value?.compact ? { compact: value.compact, signature: value.signature } : undefined),
   // A refresh found another list than the kept one: every window's pickers read it again.
@@ -11044,6 +11340,12 @@ async function readOpencodeProviders(view = 'full', { refresh = false } = {}) {
   const key = opencodeProvidersKey();
   let { value } = await _opencodeProviders.read(key, { refresh });
   if (view === 'full' && !value?.full) ({ value } = await _opencodeProviders.read(key, { refresh: true }));
+  // The serve has not loaded its list yet (loadOpencodeProviders): the last loaded one stands in for the pickers,
+  // and without one the answer is an error (which no caller keeps), never an empty list.
+  if (value && !opencodeProvidersWorthKeeping(value)) {
+    value = view === 'compact' ? _opencodeProvidersLastLoaded : null;
+    if (!value) throw Object.assign(new Error('OpenCode has not loaded its provider list yet'), { status: 502, loading: true });
+  }
   if (!value || !(view === 'full' ? value.full : value.compact)) throw new Error('OpenCode did not answer with a provider list');
   return value;
 }
@@ -11094,6 +11396,8 @@ app.post('/api/opencode/serve/start', async (req, res) => {
 
 app.post('/api/opencode/serve/stop', (req, res) => {
   try {
+    // The owner's Stop: the shared serve stays down until something starts it again (reviveSharedOpencodeServe).
+    _ocpSharedWanted = false;
     stopOpencodeServer();
     res.json({ ok: true });
   } catch (err) {
@@ -11139,6 +11443,7 @@ app.post('/api/opencode-v2/serve/start', async (req, res) => {
 
 app.post('/api/opencode-v2/serve/stop', (req, res) => {
   try {
+    _ocpSharedWanted = false;
     stopOpencodeServer();
     res.json({ ok: true });
   } catch (err) {
@@ -11213,10 +11518,19 @@ function hiddenModelsAssistant(req, route = '') {
 
 // Full provider data including connected[] array and auth methods. ?view=compact: only the connected
 // providers, with what the pickers read (lib/opencode-provider-view.js); ?refresh=1 reads the serve again.
+function keptOpencodeProviders() {
+  const kept = _opencodeProviders.peek(opencodeProvidersKey());
+  return opencodeProvidersWorthKeeping(kept) ? kept : _opencodeProvidersLastLoaded;
+}
+
 app.get('/api/opencode/providers/full', async (req, res) => {
   try {
-    if (!_ocpReady) return res.json({ ok: false, error: 'OpenCode server not running', data: {} });
     const view = req.query?.view === 'compact' ? 'compact' : 'full';
+    if (!_ocpReady) {
+      const kept = view === 'compact' && keptOpencodeProviders();
+      if (kept) return sendOpencodeProviders(res, kept, view);
+      return res.json({ ok: false, error: 'OpenCode server not running', data: {} });
+    }
     const value = await readOpencodeProviders(view, { refresh: req.query?.refresh === '1' });
     sendOpencodeProviders(res, value, view);
   } catch (err) {
@@ -13075,6 +13389,7 @@ app.get('/api/youtube/config', (req, res) => {
 
 // PUT /api/youtube/config — secrets → .env, pipeline → json. Masked values are ignored (treated as unchanged).
 app.put('/api/youtube/config', (req, res) => {
+  if (!ownerPageApprovalCall(req)) return refuseNotOwnerPage(req, res, 'Change YouTube credentials and pipeline settings from Settings.');
   try {
     const body = req.body || {};
     if (body.secrets && typeof body.secrets === 'object') {
@@ -13757,7 +14072,7 @@ const styleGuideStore = createStyleGuideStore({
   projects: () => loadHookProjects(),
   log: (tag, message) => console.warn(`[${tag}] ${message}`),
 });
-registerStyleGuideRoutes(app, { store: styleGuideStore, log: (tag, message) => console.error(`[${tag}] ${message}`) });
+registerStyleGuideRoutes(app, { store: styleGuideStore, ownerPage: ownerPageApprovalCall, refuseOwner: refuseNotOwnerPage, log: (tag, message) => console.error(`[${tag}] ${message}`) });
 
 
 // ══════════════════════════════════════════════════
@@ -19542,6 +19857,8 @@ const cliInstaller = createCliInstaller({
 app.use('/api/cli/install', createCliInstallApi({ installer: cliInstaller, isGuestRequest, port: () => PORT, log: (line) => console.warn(line) }));
 // Settings beside the CLIs: the Git Bash Claude Code gets on Windows, its download and a new look (lib/git-bash/).
 app.use('/api/cli/git-bash', createGitBashApi({ manager: gitBash, isGuestRequest, port: () => PORT, onRecheck: async () => { syncGitBashSettings(); } }));
+// Whether the installed Codex and OpenCode work with this SynaBun, and the owner's Check again (cli-compat).
+app.use('/api/cli/compat', createCliCompatApi({ monitor: cliCompat, isGuestRequest, port: () => PORT }));
 
 // ═══════════════════════════════════════════
 // FULL SYSTEM BACKUP & RESTORE
@@ -25441,6 +25758,17 @@ function runClaudePluginCommand(args, { timeoutMs = 180000 } = {}) {
     child.on('close', (code) => finish({ ok: code === 0, code: code ?? -1, stdout, stderr, combined: `${stdout}${stderr ? `\n${stderr}` : ''}`.trim() }));
   });
 }
+app.post('/api/assistant/broker', brokerRoute({
+  host: () => ({ runtime: _assistantRuntime, dispatcher: _assistantDispatcher, terminalTokens: _terminalTokens }),
+  skills: skillsService.broker, guest: isGuestRequest, pageSession: _pageSession,
+  external: createExternalBroker({ reservedPorts: () => [PORT, ...liveOpencodeServePorts()], inventory: ctx => {
+    const custom = ctx.accountId && !['default','auto'].includes(ctx.accountId);
+    const account = custom && ctx.provider === 'codex' ? { codexHome:_codexAccounts().homeFor(ctx.accountId) } :
+      custom && ctx.provider === 'claude-code' ? { claudeHome:_panelClaudeAccounts().homeFor(ctx.accountId) } : {};
+    if (Object.values(account).some(value => !value)) throw Error('Missing broker account');
+    return brokerInventory(ctx, { dataHome:DATA_HOME, ...account });
+  }}),
+}));
 registerSkillsV2Routes(app, {
   service: skillsService, isGuestRequest,
   ownerGuard: ownerRouteGuard({ isGuestRequest, port: PORT, allowedOrigins: publicWebOrigins, refuseCrossSite: true, ownOriginsOnly: true, requireOrigin: true }),
@@ -27706,6 +28034,22 @@ function deleteMcpKey() {
 // Load key on startup
 loadMcpKey();
 
+// Management endpoints require the page session even when peer lookup is off.
+// Keep the MCP runtime's own tool report on its existing authentication path.
+function requireMcpOwner(req, res, next) {
+  if (fromAutomationBrowser(_pageSession, req)) return res.status(403).json({ ok: false, code: 'WORKER_BROWSER', error: 'Manage MCP servers and plugins in your own browser or the app.' });
+  if (ownerPageApprovalCall(req)) return next();
+  return refuseNotOwnerPage(req, res, 'Manage MCP servers and plugins from Settings.');
+}
+app.use('/api/mcp-key', requireMcpOwner);
+app.use('/api/mcp/registry', requireMcpOwner);
+app.use('/api/mcp/installed-all', requireMcpOwner);
+app.use('/api/mcp/env', requireMcpOwner);
+app.use('/api/mcp/install', requireMcpOwner);
+app.use('/api/mcp/sync', requireMcpOwner);
+app.use('/api/mcp/tools/default', requireMcpOwner);
+app.use('/api/plugins', requireMcpOwner);
+
 app.get('/api/mcp-key', (req, res) => {
   const data = loadMcpKey();
   if (!data || !data.key) {
@@ -27735,7 +28079,7 @@ function redactOpenCodeMcpOutput(text, xdgRoot, env, captured = null) {
   return redactMcpValues(text, values);
 }
 function externalInventory(provider, cwd = PACKAGE_ROOT, options = {}) {
-  return { ...externalServerInventory({ provider, cwd, dataHome: DATA_HOME, registry: readMcpRegistry(), ...(provider === 'opencode' ? { opencodeConfig: readOpencodeGlobalConfig().config } : {}), ...options }), catalog: () => externalToolsCatalog(cwd) };
+  return { ...externalServerInventory({ provider, cwd, dataHome: DATA_HOME, registry: options.managed ? undefined : readMcpRegistry(), ...(provider === 'opencode' ? { opencodeConfig: readOpencodeGlobalConfig().config } : {}), ...options }), catalog: () => externalToolsCatalog(cwd) };
 }
 // Strict unless `strict: false`: a provider whose configuration cannot be read fails the catalog, which is what
 // every validation and grant path needs. Only the page's read (GET /api/mcp/tools) asks for the degraded report,
@@ -27758,8 +28102,8 @@ function externalToolsCatalogReport(cwd = null, { strict = true } = {}) {
 }
 function externalToolsCatalog(cwd = null) { return externalToolsCatalogReport(cwd).servers; }
 
-function applyOpenCodeExternalScope(xdgRoot, config, tools, cwd, { readProject = true } = {}) {
-  const scoped = scopeOpenCodeServers(config, tools, externalInventory('opencode', cwd || PACKAGE_ROOT, { readProject }));
+function applyOpenCodeExternalScope(xdgRoot, config, tools, cwd, { readProject = true, managed = false } = {}) {
+  const scoped = scopeOpenCodeServers(config, tools, externalInventory('opencode', cwd || PACKAGE_ROOT, { readProject, managed }), { managed });
   Object.assign(config, scoped.config);
   _externalMcpLogValues.set(xdgRoot, mcpSecretValues(scoped.config.mcp.servers));
   writeFileSync(resolve(xdgRoot, 'synabun-external-scope.json'), JSON.stringify(scoped.scope), { mode: 0o600 });
@@ -28022,6 +28366,21 @@ app.post('/api/mcp/runtime-tools', applyRuntimeTools);
 // --- MCP Registry API ---
 const MCP_REGISTRY_PATH = resolve(DATA_HOME, 'data', 'mcp-registry.json');
 
+function managedDispatchScope(tools, cwd) {
+  if (!tools.some(tool => tool.startsWith('mcp:'))) return selectExternalServers(tools, { servers: [] });
+  const registry = managedRegistry(DATA_HOME);
+  if (!registry) throw new Error('MCP access settings unavailable.');
+  const access = agentAccessFrom(registry);
+  const report = externalCatalogReport({
+    cwd, dataHome: DATA_HOME, registry, managed: true, opencodeConfig: readOpencodeGlobalConfig().config,
+  }, { strict: true });
+  const servers = report.servers.map(row => {
+    const name = row.ref.slice(4);
+    return { name, blocked: row.blocked || access[name] === false, deliverable: Object.values(row.providers).includes('deliverable') };
+  });
+  return selectExternalServers(tools, { registry, servers });
+}
+
 function readMcpRegistry() {
   try {
     if (existsSync(resolve(DATA_HOME, 'data', 'mcp-registry.json'))) {
@@ -28053,13 +28412,33 @@ function buildLaunchConfig(name, serverEntry) {
   return base;
 }
 
+// Agent headers authorize agent calls, never a change to the registry that
+// grants those calls. Don't save over a damaged registry with empty defaults.
+function ownerRegistry(req, res) {
+  if (!ownerPageApprovalCall(req)) {
+    refuseNotOwnerPage(req, res, 'Manage MCP servers and agent access from Settings.');
+    return null;
+  }
+  try {
+    const current = managedRegistry(DATA_HOME);
+    if (!current) return readMcpRegistry();
+    return { ...current, servers: current.servers || {}, agentAccess: agentAccessFrom(current) };
+  } catch {
+    res.status(503).json({ ok:false, error:'Cannot read MCP access settings. Check the registry before saving.' });
+    return null;
+  }
+}
+
 app.get('/api/mcp/registry', (req, res) => {
-  const { servers, agentAccess } = readMcpRegistry();
+  const reg = ownerRegistry(req, res);
+  if (!reg) return;
+  const { servers, agentAccess } = reg;
   res.json({ ok: true, servers, agentAccess });
 });
 
 app.put('/api/mcp/registry/agent-access/:name', (req, res) => {
-  const reg = readMcpRegistry();
+  const reg = ownerRegistry(req, res);
+  if (!reg) return;
   const name = req.params.name;
   if (reg.servers?.[name]?.builtin || (!Object.hasOwn(reg.servers || {}, name) && !externalToolsCatalog().some(row => row.ref === `mcp:${name}`))) return res.status(404).json({ ok: false, error: 'Unknown external MCP server' });
   if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ ok: false, error: 'enabled must be a boolean' });
@@ -28075,7 +28454,8 @@ app.put('/api/mcp/registry/servers/:name', (req, res) => {
     const { name } = req.params;
     const config = req.body;
     if (!name || !config?.type) return res.status(400).json({ ok: false, error: 'Missing name or type' });
-    const reg = readMcpRegistry();
+    const reg = ownerRegistry(req, res);
+    if (!reg) return;
     reg.servers[name] = { ...config };
     writeMcpRegistry(reg);
     res.json({ ok: true, server: name });
@@ -28088,7 +28468,8 @@ app.delete('/api/mcp/registry/servers/:name', (req, res) => {
   try {
     const { name } = req.params;
     const { purgeFiles } = req.query || {};
-    const reg = readMcpRegistry();
+    const reg = ownerRegistry(req, res);
+    if (!reg) return;
     if (reg.servers[name]?.builtin) return res.status(400).json({ ok: false, error: 'Cannot delete built-in server' });
     delete reg.servers[name];
     delete reg.agentAccess?.[name];
@@ -30024,6 +30405,7 @@ _nativeLoopRuntime = new NativeLoopRuntime({
       }
       return createClaudeNativeLoopAdapter({
         ...state,
+        brokerExternal: brokerWorker(state),
         // A sandboxed worker's shell cannot reach :3344, so SynaBun's user hooks (pre-websearch) are told how to
         // reach SynaBun over the worker-only channel instead (its browser proxy forwards /api/browser/*). A hook
         // that sees this var and still cannot reach SynaBun applies the worker default (deny) rather than failing
@@ -30059,12 +30441,16 @@ _nativeLoopRuntime = new NativeLoopRuntime({
       // names the account. A run whose account is gone does not start under another identity.
       const launch = _codexAccounts().launchFor(state.codexAccountId || 'default');
       if (!launch.ok) throw new Error(`${launch.message} The run did not start.`);
+      // cli-compat: a Codex that failed SynaBun's check after an update starts no run (a loop, a schedule, a worker).
+      const incompatible = cliCompatRefusal('codex');
+      if (incompatible) throw incompatible;
       if (state.resumingWorker && state.codexHome && resolve(state.codexHome) !== resolve(launch.home)) throw new Error('Codex CODEX_HOME changed; the worker cannot resume under another account');
       ensureCanonicalCodexConfig({ strict: true, codexHome: launch.home });
       const workerAdminSandbox = state.resumingWorker ? state.adminSandbox === true : adminSandboxOn();
       state.onCodexSandbox?.(workerAdminSandbox);
       return createCodexNativeLoopAdapter({
         ...state,
+        brokerExternal: brokerWorker(state),
         extraEnv: { ...(state.extraEnv || {}), ...codexExecEnv(launch) },
         unsetEnv: launch.unset,
         apiKey: launch.apiKey, configArgs: codexAppServerArgs(launch),
@@ -30091,6 +30477,7 @@ _nativeLoopRuntime = new NativeLoopRuntime({
         : antigravityHomeFor('run', state.runId || state.terminalSessionId || `loop-${Date.now()}`);
       return createAntigravityNativeLoopAdapter({
         ...state,
+        brokerExternal: brokerWorker(state),
         launch,
         // The PATH a new terminal has: Antigravity runs the user's own tools.
         extraEnv: { PATH: antigravityChildEnv().PATH, ...(state.extraEnv || {}) },
@@ -30163,7 +30550,7 @@ _nativeLoopRuntime = new NativeLoopRuntime({
         // Assistant task runs: the browser policy plugin (loops and schedules unchanged) with the registered code
         // projects its test runners may run in (the sandboxed serve cannot read the registry), and the run's confinement
         // (lib/worker-confinement.js, lib/skills/draft-confinement.js): its permission rules, tool switches, MCP.
-        { browserPolicy: state.runMode === 'task', cwd: state.cwd || null, policyRoots: taskBrowserPolicyRoots(state), confinement: openCodeRunConfigFor(state), remoteMcp, readProject: !(protectedWorker || state.confinement), terminalToken: !!runTerminalToken },
+        { browserPolicy: state.runMode === 'task', cwd: state.cwd || null, policyRoots: taskBrowserPolicyRoots(state), confinement: openCodeRunConfigFor(state), remoteMcp, readProject: !(protectedWorker || state.confinement), terminalToken: !!runTerminalToken, agent: state.agent, brokerExternal: brokerWorker(state) },
       );
       // An evaluation trial with the skill: its copy goes into this run's own configuration folder, which OpenCode reads
       // as its global one (never OPENCODE_CONFIG_DIR, which would take the place of this configuration).
@@ -30171,6 +30558,8 @@ _nativeLoopRuntime = new NativeLoopRuntime({
       if (remoteMcp?.maritaca && !_workerMcpChannel?.allowMaritaca?.(state.runId)) {
         try { state.onNote?.('Maritaca through the worker channel could not be enabled for this run: its Sabiá models will not answer.'); } catch {}
       }
+      // The scope holds exact grant names, before any native tool-name disambiguation.
+      const externalServers = JSON.parse(readFileSync(resolve(xdgRoot, 'synabun-external-scope.json'), 'utf8'));
       const entry = await ensureIsolatedServe(state.runId, {
         xdgRoot,
         keepAlive: true,
@@ -30188,9 +30577,12 @@ _nativeLoopRuntime = new NativeLoopRuntime({
       });
       if (!entry?.client) throw new Error('OpenCode isolated native serve failed to start');
       let providerSessionId = null;
+      const configured = mcpServersOf(readOpencodeConfigDocument(isolatedOpencodeConfigPath(xdgRoot)).config);
       return createOpenCodeNativeLoopAdapter({
         ...state,
         client: entry.client,
+        externalServers,
+        externalValues: mcpSecretValues(configured, {env:process.env}),
         synabunExpected: synabunConfigured(xdgRoot),
         // The run's own serve and the band SynaBun keeps for its serves: a guarded worker's shell calls neither.
         servePort: entry.port,
@@ -30365,8 +30757,11 @@ function noteMoreLoginContextClose(session, sessionId) {
       // OpenCode's providers are read in process, the connected ones only (the whole models.dev catalog is
       // megabytes and the catalog lists connected providers alone): what the route answers for ?view=compact.
       if (path === '/api/opencode/providers/full') {
-        if (!_ocpReady) return { ok: false, error: 'OpenCode server not running', data: {} };
-        try { return { ok: true, data: (await readOpencodeProviders('compact')).compact }; } catch { return null; }
+        if (_ocpReady) {
+          try { return { ok: true, data: (await readOpencodeProviders('compact')).compact }; } catch { /* last loaded list below */ }
+        }
+        const kept = keptOpencodeProviders();
+        return kept ? { ok: true, stale: true, data: kept.compact } : null;
       }
       try {
         const response = await fetch(`http://127.0.0.1:${PORT}${path}`, { signal: AbortSignal.timeout(4000) });
@@ -30409,6 +30804,7 @@ function noteMoreLoginContextClose(session, sessionId) {
       listAccounts: () => accountUsage.list(),
       readFilter: () => assistantConfigStore.routing().catalogFilter || {},
       readHidden: () => assistantHiddenModels.all(),
+      readOpencodeVisibility: opencodeHiddenModels.snapshot,
       // A list that cannot be read and is known nowhere is unknown, never empty: that provider runs nothing until it can be read.
       readHiddenUnknown: () => assistantHiddenModels.unknown(),
       // A hidden alias ("haiku") records the model it named when it was hidden: each build notes what it names now.
@@ -30441,7 +30837,8 @@ function noteMoreLoginContextClose(session, sessionId) {
         }
         return;
       }
-      assistantCatalog.invalidate();
+      // OpenCode switches are projected from the store on every catalog read.
+      if (change?.provider !== 'opencode') assistantCatalog.invalidate();
     });
     // The catalog is a copy of the lists the panels' own selectors read. When Claude Code's
     // changes (a CLI update, other models on the account) the copy goes with it; Codex's
@@ -30686,7 +31083,11 @@ function noteMoreLoginContextClose(session, sessionId) {
       },
       log: (tag, message) => assistantLog(tag, message),
       clarifier: assistantClarifier,
+      // Protect workers: with the sandbox off a needs_host task can go to a worker.
+      workerGuard: () => _workerGuard.mode(),
     });
+    // Open cards of such tasks are made again when the owner changes it.
+    _workerGuard.subscribe(() => { assistantRouter.workerGuardChanged(); });
     // How a saved route is checked and saved, whoever asks (the routes editor's PUT, an approved route change), and
     // the proposals themselves: the Assistant proposes a change of one task class's saved route, the user approves it
     // on a card in the panel, and only then is the row saved (lib/assistant-route-proposals.js). The record of what was
@@ -30772,7 +31173,7 @@ function noteMoreLoginContextClose(session, sessionId) {
         dataHome: DATA_HOME,
         log: (tag, message) => assistantLog(tag, message),
       });
-      app.use('/api/desktop', createDesktopApi({ desktop: assistantDesktop, isGuestRequest, log: (tag, message) => assistantLog(tag, message) }));
+      app.use('/api/desktop', createDesktopApi({ desktop: assistantDesktop, pageSession: _pageSession, isGuestRequest, log: (tag, message) => assistantLog(tag, message) }));
       { const desktop = assistantDesktop; _desktopControlProbe = () => desktop.status()?.control || null; }
     } catch (err) {
       console.warn('[assistant] computer use unavailable:', err.message);
@@ -30795,9 +31196,17 @@ function noteMoreLoginContextClose(session, sessionId) {
     }
     // ══ end Agents P2 ══════════════════════════════════════════════════════════════════════════════════════════
     _assistantDispatcher = createAssistantDispatcher({
+      skillBroker: skillsService.broker,
+      // cli-compat: a provider whose CLI failed SynaBun's check after an update takes no new run (409
+      // CLI_UPDATE_INCOMPATIBLE with the version, what the CLI said and the way back).
+      cliGate: (provider) => (provider === 'codex' || provider === 'opencode' ? cliCompat.beforeSpawn(provider) : null),
       resolveExternalTools: (spec, tools) => spec.provider
-        ? selectExternalServers(tools, externalInventory(spec.provider, spec.cwd || PACKAGE_ROOT, { readProject: spec.provider !== 'opencode' || !openCodeProtectedWorker({ ...spec, cwd: spec.cwd || PACKAGE_ROOT, guardMode: _workerGuard.mode() }) }))
-        : selectExternalServers(tools, { registry: readMcpRegistry(), servers: externalToolsCatalog(spec.cwd || PACKAGE_ROOT).map(row => ({ name: row.ref.slice(4), blocked: row.blocked, deliverable: Object.values(row.providers).includes('deliverable') })) }),
+        ? selectExternalServers(tools, externalInventory(spec.provider, spec.cwd || PACKAGE_ROOT, {
+            managed: true,
+            codexHome: spec.provider === 'codex' && spec.accountId ? _codexAccounts().homeFor(spec.accountId) : undefined,
+            env: spec.provider === 'claude-code' && spec.accountId ? { ...process.env, ...claudeAccounts.envFor(spec.accountId) } : process.env,
+            readProject: spec.provider !== 'opencode' || !openCodeProtectedWorker({ ...spec, cwd: spec.cwd || PACKAGE_ROOT, guardMode: workerRunGuardMode(_workerGuard.mode(), spec) }) }))
+        : managedDispatchScope(tools, spec.cwd || PACKAGE_ROOT),
       observeSkillEvent: (run, event) => skillsService?.telemetry.observe(run, event),
       completeSkillUsage: (run) => skillsService?.telemetry.complete(run),
       accountUsage,
@@ -30861,11 +31270,62 @@ function noteMoreLoginContextClose(session, sessionId) {
         check();
       }),
     });
+    // The summary kept with each chat (docs/assistant-chat-summary.md): one small question to a small model on the
+    // chat's own provider and account, without tools and outside the chat's session. In its own try/catch: without it
+    // no summary is written and a switch goes on from the plain handoff.
+    let assistantSummaryWriter = null;
+    try {
+      const [{ createSummaryWriter }, { createOneShot: createSummaryOneShot }, { query: summaryClaudeQuery }, { ANTIGRAVITY_BRAIN_POLICY_HOOK: summaryPolicyHook }, { codexMcpServerNames: summaryCodexServers }] = await Promise.all([
+        import('./lib/assistant-chat-summary-writer.js'), import('./lib/assistant-user-writer.js'), import('@anthropic-ai/claude-agent-sdk'),
+        import('./lib/assistant-brains/antigravity.js'), import('./lib/mcp-external-servers.js'),
+      ]);
+      const summaryWorkDir = resolve(DATA_HOME, 'runtime', 'chat-summary');
+      const summaryShots = new Map(); // one per account: each remembers that its account is not signed in
+      assistantSummaryWriter = createSummaryWriter({
+        workDir: summaryWorkDir,
+        claude: (accountId) => {
+          const account = accountId || 'default';
+          if (!summaryShots.has(account)) summaryShots.set(account, createSummaryOneShot({
+            claudeQuery: summaryClaudeQuery,
+            claudeExecutable: () => getClaudeSdkExecutable(),
+            accountEnv: () => claudeAccounts.envFor?.(account) || {},
+            cwd: summaryWorkDir,
+            env: { ...process.env, DISABLE_PROMPT_CACHING: '1' }, // one call each: writing a cache costs double and nobody reads it
+            childEnv: claudeChildEnv,
+            label: 'chat summary writer',
+            logTag: 'chat-summary:writer-error',
+            log: (tag, message) => assistantLog(tag, message),
+            queryOptions: { effort: 'low', maxThinkingTokens: 0, thinking: { type: 'disabled' } },
+          }));
+          return summaryShots.get(account);
+        },
+        codex: {
+          session: codexAppServerOneShot,
+          refusal: () => cliCompatRefusal('codex')?.message || null,
+          servers: (accountId) => summaryCodexServers(_codexAccounts().homeFor(accountId || 'default')),
+        },
+        opencode: { ready: () => ensureOpencodeServer(), client: opencodeV2Client },
+        antigravity: { launch: antigravityLaunch, childEnv: antigravityChildEnv, policy: defaultAntigravityPolicy, policyUrl: antigravityPolicyUrl(), hookScript: summaryPolicyHook },
+      });
+    } catch (err) {
+      console.warn('[assistant] chat summaries unavailable:', err?.message || err);
+    }
     _assistantRuntime = createAssistantRuntime({
+      summaryWriter: assistantSummaryWriter,
+      phoneAuthority: _phoneAuthority.verify, // the verifier only
       toolListOptions,
+      skillBroker: skillsService.broker,
+      brainInventory: brain => {
+        let registry = null;
+        try { registry = managedRegistry(DATA_HOME); }
+        catch { console.warn('[assistant] External MCP access disabled. Check the MCP registry.'); }
+        const inventory = managedBrainInventory(assistantConfigStore.read().inventory, registry || {}, brain.tools, skillsService.broker.disabled());
+        if (!registry) inventory.brokerServers.clear();
+        return inventory;
+      },
+      discoverAssistantServers: options => externalInventory(options.provider, options.cwd, options),
       accountUsage,
       dispatcher: _assistantDispatcher,
-      phoneAuthority: _phoneAuthority.verify, // the verifier only
       claudeAccounts, codexAccounts: _codexAccounts(),
       codexHomeForAccount: (accountId) => _codexAccounts().homeFor(accountId),
       ClaudeSession: claudeBridgeModule.ClaudeSession,
@@ -30905,6 +31365,8 @@ function noteMoreLoginContextClose(session, sessionId) {
       greeting: _greeting,
       // The Admin sandbox setting: every session view shows it (features.adminSandbox gates the panel's control).
       adminSandbox: _agentSandbox,
+      // Protect workers: the brain is told whether workers are sandboxed (needs_host in its persona).
+      workerSandbox: () => _workerGuard.mode(),
       // A brain's pin is proven by its launch credential (lib/terminal-tokens.js bind), revoked with the brain.
       terminalTokens: _terminalTokens,
     });
@@ -30943,6 +31405,7 @@ function noteMoreLoginContextClose(session, sessionId) {
         session: (sessionId) => ({ remote: !!_assistantRuntime?.sessionPolicy?.(sessionId), taskId: _assistantRuntime?.currentTask?.(sessionId) }),
         // The owner's latest UI turn: cleanup needs one after the team landed, so a worktree is never deleted on the model's word alone.
         lastOwnerTurnAt: (sessionId) => _assistantRuntime?.lastOwnerTurnAt?.(sessionId) ?? null,
+        workerGuard: () => _workerGuard.mode(),
         git: teamGit,
         dataDir: LOOP_DATA_DIR,
         // Every team event, to the owner's pages (broadcastSync keeps `assistant:` messages to the owner).
@@ -31075,7 +31538,7 @@ function noteMoreLoginContextClose(session, sessionId) {
  * plugin (lib/assistant-brains/opencode2-browser-policy/), `cwd` the run's project, `policyRoots` the registered code
  * projects its test runners may also run in.
  */
-function setupOpencodeLoopConfig(terminalSessionId, browserSessionId, browserTabId, selection = null, model = null, extraMcpEnv = {}, { browserPolicy = false, cwd = null, policyRoots = [], confinement = null, remoteMcp = null, readProject = true, terminalToken = false } = {}) {
+function setupOpencodeLoopConfig(terminalSessionId, browserSessionId, browserTabId, selection = null, model = null, extraMcpEnv = {}, { browserPolicy = false, cwd = null, policyRoots = [], confinement = null, remoteMcp = null, readProject = true, terminalToken = false, agent = null, brokerExternal = false } = {}) {
   const xdgRoot = resolve(DATA_HOME, 'data', 'loop-configs', `opencode-${terminalSessionId}`);
   const targetDir = resolve(xdgRoot, 'opencode');
   if (!existsSync(targetDir)) mkdirSync(targetDir, { recursive: true });
@@ -31086,6 +31549,10 @@ function setupOpencodeLoopConfig(terminalSessionId, browserSessionId, browserTab
   const baseCfg = opencodeServeBaseConfig();
   const existingEntry = mcpServersOf(baseCfg).SynaBun;
   const { mcpIndexPath, envPath } = getMcpPaths();
+  if (extraMcpEnv.SYNABUN_RUN_MODE === 'task' && confinement?.mcp !== 'off') {
+    baseCfg.skills = [];
+    appendRules(baseCfg, [{ action: 'skill', resource: '*', effect: 'deny' }]);
+  }
   if (remoteMcp && remoteMcp.url) {
     // A sandboxed (guarded + macOS) worker: its SynaBun MCP is the HTTP worker-only channel, like Claude, so NOTHING
     // inside the Seatbelt sandbox needs the live memory DB on disk (the data home is denied). The tools run in the
@@ -31093,6 +31560,10 @@ function setupOpencodeLoopConfig(terminalSessionId, browserSessionId, browserTab
     // main port — both outside the sandbox. The run's routing travels as headers (the channel pins the terminal to
     // the run from its token; authority headers are stripped there).
     const headers = {};
+    if (extraMcpEnv.SYNABUN_RUN_MODE === 'task') {
+      headers['X-Synabun-Run-Mode'] = 'task';
+      headers['X-Synabun-Compact-Tools'] = 'opencode';
+    }
     for (const [k, v] of Object.entries(remoteMcp.headers || {})) if (v) headers[k] = String(v);
     setMcpServer(baseCfg, 'SynaBun', { type: 'remote', codemode: false, url: String(remoteMcp.url), ...(Object.keys(headers).length ? { headers } : {}) });
     // Maritaca's block reaches SynaBun's proxy on the control port with a key file in the data home: the sandbox
@@ -31110,6 +31581,7 @@ function setupOpencodeLoopConfig(terminalSessionId, browserSessionId, browserTab
   // The run's terminal token (lib/terminal-tokens.js): this file (under data/, in every backup) and the
   // OPENCODE_CONFIG_CONTENT overlay copied from it only name the variable; the value is in the environment of the
   // opencode process that reads them (the loop's PTY, the worker's serve).
+  if (extraMcpEnv.SYNABUN_RUN_MODE === 'task') pinOverrides.SYNABUN_COMPACT_TOOLS = 'opencode';
   if (terminalToken) pinOverrides[TERMINAL_TOKEN_ENV] = `{env:${TERMINAL_TOKEN_ENV}}`;
   // Assistant task runs: e.g. SYNABUN_DESKTOP_GRANT for computer-use workers.
   for (const [key, value] of Object.entries(extraMcpEnv || {})) if (value) pinOverrides[key] = String(value);
@@ -31130,7 +31602,7 @@ function setupOpencodeLoopConfig(terminalSessionId, browserSessionId, browserTab
     ],
   }));
   }
-  applyOpenCodeExternalScope(xdgRoot, baseCfg, confinement?.mcp === 'off' ? [] : resolvedTools, cwd, { readProject });
+  const nativeScope = applyOpenCodeExternalScope(xdgRoot, baseCfg, confinement?.mcp === 'off' || brokerExternal ? [] : resolvedTools, cwd, { readProject, managed: browserPolicy });
   // Loop permission bypass: SynaBun Automation Studio runs loops unattended,
   // so the loop must not stall on permission gates. `--auto` does NOT cover the
   // `external_directory` gate (a separate permission rule), which auto-REJECTS
@@ -31148,7 +31620,20 @@ function setupOpencodeLoopConfig(terminalSessionId, browserSessionId, browserTab
     if (confinement.directMcp === true) for (const [name, entry] of Object.entries(mcpServersOf(baseCfg))) setMcpServer(baseCfg, name, { ...entry, codemode: false });
   }
   // The plugin refuses what the permissions above allow (webfetch, a browser from the shell) before it runs.
-  if (browserPolicy) withOpenCodeBrowserPolicy(baseCfg, { cwd, roots: policyRoots });
+  const firstExternalRule = baseCfg.permissions?.length || 0;
+  if (browserPolicy) {
+    appendRules(baseCfg,nativeOpenCodeDenials({cwd:cwd || PACKAGE_ROOT, agent, servers:nativeScope.names}));
+    withOpenCodeBrowserPolicy(baseCfg, { cwd, roots: policyRoots });
+  }
+  if (browserPolicy && nativeScope.names.length) {
+    // Agent permissions are evaluated after the global rules. Keep the
+    // external checks last there as well, including legacy agent entries.
+    const selected = agent || 'build';
+    const rules = baseCfg.permissions.slice(firstExternalRule);
+    for (const agents of [baseCfg.agent,baseCfg.agents]) {
+      if (agents && Object.hasOwn(agents, selected)) appendRules(agents[selected], rules);
+    }
+  }
   // OpenCode's generic provider request timeout defaults to five minutes. Long
   // cloud-model turns in an unattended loop need a larger but still finite cap.
   const providerId = String(model || '').split('/')[0];
@@ -32945,7 +33430,10 @@ function stripAnsi(str) {
 const CLI_SIDECAR_CONFIG = {
   'claude-code': { args: ['-p', '--verbose'], stdin: true },   // -p = non-interactive mode; reads prompt from stdin
   'antigravity': { args: ['-p'],              stdin: false },   // agy -p <prompt>: one print-mode turn
-  'codex':       { args: ['-q'],              stdin: false },   // -q <msg>; flag takes a value
+  // codex exec <prompt>: one non-interactive turn, its answer on stdout. (The `-q <msg>` this used until 2026-12-18
+  // was an option of the first Codex CLI; Codex 0.179.0 refuses it: "unexpected argument '-q'". Both words are
+  // checked against the installed Codex by lib/cli-compat/probes.js CODEX_FLAGS.)
+  'codex':       { args: ['exec', '--skip-git-repo-check'], stdin: false },
   'shell':       null,
 };
 
@@ -33100,7 +33588,7 @@ function spawnSidecarProcess(linkId, sessionId, message) {
     // Use PowerShell which correctly passes $msg as a single argument value.
     tmpFile = join(os.tmpdir(), `synabun-relay-${randomBytes(4).toString('hex')}.txt`);
     writeFileSync(tmpFile, message, 'utf-8');
-    const flag = sidecarConfig.args[0]; // e.g. '-p', '-q'
+    const flag = sidecarConfig.args.join(' '); // the words before the message: '-p', 'exec --skip-git-repo-check' (plain words, no quoting needed)
     const lead = leadArgs.map((word) => ` '${word}'`).join('');
     spawnCmd = 'powershell.exe';
     spawnArgs = ['-NoProfile', '-NonInteractive', '-Command',
@@ -41102,6 +41590,10 @@ const httpServer = app.listen(PORT, async () => {
   // The lists windows, menus and Settings wait for, read once in the background (see LAUNCH_TASKS above).
   startLaunchWarmup();
 
+  // cli-compat: Codex and OpenCode are looked at now, once a minute and when their folders change; a file that was
+  // not checked yet (an update while SynaBun was not running) is checked in the background.
+  try { cliCompat.start({ initialDelayMs: 6000 }); } catch (error) { console.warn(`[cli-compat] not started: ${error?.message || error}`); }
+
   // The owner's extension folder, when it holds an older extension than this release pins: the pinned package is
   // fetched and verified in the background (lib/browser-extension-package.js). Nothing is downloaded for somebody who
   // never set the extension up, and a failure keeps the folder that is there.
@@ -41425,6 +41917,13 @@ httpServer.on('upgrade', function onUpgrade(req, socket, head) {
     return;
   }
 
+  // Only the UI opens a terminal or panel. No integration uses a pin to drive one.
+  // The browser panel has its own page and invite check below.
+  if (isAgentCall(req) && _ownerAuthority.socketScope(url.pathname).owner && !url.pathname.startsWith('/ws/browser/')) {
+    refuseUpgrade(socket, 403);
+    return;
+  }
+
   // Terminal sockets belong to the pty-host: hand the raw socket over (after
   // the auth checks above) so this event loop never touches terminal bytes.
   // The host answers unknown ids with {type:'error', message:'Session not found'}.
@@ -41498,7 +41997,7 @@ wss.on('connection', (ws, req) => {
 
   // ── Route: Main assistant (bottom CLI region) ──
   if (url.pathname.startsWith('/ws/assistant/')) {
-    if (_assistantRuntime) _assistantRuntime.handleWebSocket(ws, url).catch((err) => { try { ws.close(1011, err?.message || 'assistant error'); } catch {} });
+    if (_assistantRuntime) _assistantRuntime.handleWebSocket(ws, url, { automationBrowser: fromAutomationBrowser(_pageSession, req) }).catch((err) => { try { ws.close(1011, err?.message || 'assistant error'); } catch {} });
     else { try { ws.close(1011, 'assistant unavailable'); } catch {} }
     return;
   }

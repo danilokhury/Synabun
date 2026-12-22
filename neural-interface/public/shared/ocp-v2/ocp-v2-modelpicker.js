@@ -8,6 +8,8 @@
 import { getProviderMeta, isMaritacaModel } from '../provider-icons.js';
 
 import { fetchProvidersFull } from './ocp-v2-providers.js';
+import { hydrateHiddenModels, onOpencodeVisibilityChange, opencodeModelEnabled, opencodeVisibilityKnown, opencodeVisibilityState } from '../ocp-hidden-models.js';
+import { t } from '../i18n.js';
 import { opencodeProviders } from '../opencode-providers.js';
 import { modelRowMeta } from './ocp-v2-status-logic.js';
 import { openProviderSettings } from './ocp-v2-settings-link.js';
@@ -21,7 +23,6 @@ const subscribe = (l) => _currentStore.subscribe(l);
 const STOR_MODEL = 'opencode-v2-model';     // "providerID/modelID" string
 const LEGACY_STOR_MODEL = 'synabun-ocp-model';
 const FAV_KEY    = 'ocp-model-favorites';
-const HIDDEN_KEY = 'ocp-hidden-models';
 const CAP_FILTER_EXPANDED_KEY = 'ocp-cap-filter-expanded';
 
 const ARROW_DOWN = '▾';
@@ -51,7 +52,7 @@ let _searchInput = null;
 let _unsubscribe = null;
 let _outsideHandler = null;
 let _providersChangedHandler = null;
-let _hiddenModelsChangedHandler = null;
+let _stopVisibility = null;
 let _providersCacheStop = null;
 
 let _providers = [];               // [{ id, name, models: [...] }]
@@ -93,7 +94,8 @@ export function mountModelPicker(rootEl, store = getDefaultStore()) {
     if (event.target.closest('.ocpv2-dd-menu')) return;
     if (_dd.classList.contains('open')) { closeMenu(); return; }
     // The kept list opens the menu at once; only a list never read shows "Loading…" until it arrives.
-    if (!_loaded) adoptKeptProviders();
+    if (!opencodeVisibilityKnown()) hydrateHiddenModels();
+    adoptKeptProviders();
     if (!_loaded) {
       paintMenu('');
       openMenu();
@@ -113,9 +115,8 @@ export function mountModelPicker(rootEl, store = getDefaultStore()) {
   document.addEventListener('mousedown', _outsideHandler);
 
   _providersChangedHandler = () => { refreshProviders(); };
-  _hiddenModelsChangedHandler = () => { repaintOpenMenu(); };
+  _stopVisibility = onOpencodeVisibilityChange(repaintOpenMenu);
   document.addEventListener('ocp-providers-changed', _providersChangedHandler);
-  document.addEventListener('ocp-hidden-models-changed', _hiddenModelsChangedHandler);
   // A background read of the kept list brought another one: the open menu follows in place.
   _providersCacheStop = opencodeProviders.subscribe(() => { refreshProviders(); });
 
@@ -131,12 +132,12 @@ export function unmountModelPicker() {
   if (_unsubscribe) { try { _unsubscribe(); } catch {} }
   if (_outsideHandler) document.removeEventListener('mousedown', _outsideHandler);
   if (_providersChangedHandler) document.removeEventListener('ocp-providers-changed', _providersChangedHandler);
-  if (_hiddenModelsChangedHandler) document.removeEventListener('ocp-hidden-models-changed', _hiddenModelsChangedHandler);
+  _stopVisibility?.();
   try { _providersCacheStop?.(); } catch {}
   _providersCacheStop = null;
   _outsideHandler = null;
   _providersChangedHandler = null;
-  _hiddenModelsChangedHandler = null;
+  _stopVisibility = null;
   _unsubscribe = null;
   _dd?.remove();
   _dd = null;
@@ -190,6 +191,7 @@ function refreshProviders() {
   _loaded = false;
   _loadInflight = null;
   _loadGeneration += 1;
+  adoptKeptProviders();
   return ensureLoaded().finally(() => { repaintOpenMenu(); });
 }
 
@@ -256,11 +258,6 @@ function loadFavorites() {
 function saveFavorites(set) {
   try { localStorage.setItem(FAV_KEY, JSON.stringify([...set])); } catch {}
 }
-function loadHidden() {
-  try { return new Set(JSON.parse(localStorage.getItem(HIDDEN_KEY) || '[]')); }
-  catch { return new Set(); }
-}
-
 function escAttr(value) {
   return String(value ?? '')
     .replace(/&/g, '&amp;')
@@ -302,22 +299,22 @@ function paintMenu(searchTerm) {
   _searchInput.addEventListener('click', (e) => e.stopPropagation());
   _searchInput.addEventListener('input', applyFilters);
 
-  if (!_loaded || !_providers.length) {
+  const ready = _loaded && opencodeVisibilityKnown();
+  if (!ready || !_providers.length) {
     const header = document.createElement('div');
     header.className = 'ocpv2-dd-header';
     header.appendChild(_searchInput);
     _menu.appendChild(header);
     const empty = document.createElement('div');
     empty.className = 'ocpv2-dd-option';
-    empty.style.cssText = 'opacity:0.5;cursor:default;justify-content:center';
-    empty.textContent = _loaded ? 'No connected providers' : 'Loading…';
+    empty.style.cssText = 'opacity:0.5;cursor:default;justify-content:center;white-space:normal';
+    empty.textContent = ready ? 'No connected providers' : opencodeVisibilityState() === 'unavailable' ? t('assistant.brain.opencodeUnavailable') : 'Loading…';
     _menu.appendChild(empty);
-    if (_loaded) _menu.appendChild(connectProviderOption());
+    if (ready) _menu.appendChild(connectProviderOption());
     return;
   }
 
   const favorites = loadFavorites();
-  const hidden = loadHidden();
   const currentFull = currentFullId();
 
   // Group connected providers
@@ -326,11 +323,11 @@ function paintMenu(searchTerm) {
     const provId = p.id || 'unknown';
     if (!_connected.has(provId)) continue;
     const provName = p.name || provId;
-    const modelArr = Array.isArray(p.models) ? p.models : Object.values(p.models || {});
+    const modelArr = Array.isArray(p.models) ? p.models : Object.entries(p.models || {}).map(([id, m]) => typeof m === 'string' ? m : { id, ...m });
     if (!groups[provId]) groups[provId] = { name: provName, models: [] };
     for (const m of modelArr) {
-      const modelId = typeof m === 'string' ? m : (m.id || m.name || '');
-      if (modelId && !hidden.has(`${provId}/${modelId}`)) {
+      const modelId = typeof m === 'string' ? m : (m.id || m.modelID || m.name || '');
+      if (modelId && opencodeModelEnabled(`${provId}/${modelId}`)) {
         groups[provId].models.push({ id: modelId, _obj: typeof m === 'object' ? m : null });
       }
     }

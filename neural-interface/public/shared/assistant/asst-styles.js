@@ -739,6 +739,26 @@ export function injectAssistantStyles() {
       line-height: 1.45;
     }
     .asst-auto-ids { display: flex; flex-wrap: wrap; gap: 2px 10px; font-family: var(--asst-mono); font-size: 11px; }
+    /* ── Continued from a summary (asst-summary.js): the same row, with the box for the owner's corrections ── */
+    .asst-summary-own { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-top: 2px; color: var(--asst-text); }
+    .asst-summary-actions { display: flex; gap: 6px; }
+    .asst-summary-input {
+      box-sizing: border-box;
+      width: 100%;
+      min-height: 76px;
+      padding: 8px 10px;
+      border: 0;
+      border-radius: var(--asst-r-field);
+      outline: none;
+      background: var(--asst-field);
+      box-shadow: inset 0 0 0 1px var(--asst-line-2);
+      color: var(--asst-text);
+      font: inherit;
+      font-size: 12.5px;
+      line-height: 1.45;
+      resize: vertical;
+    }
+    .asst-summary-input:focus-visible { box-shadow: inset 0 0 0 1px var(--asst-text-2); }
     .asst-link { padding: 0; border: 0; background: transparent; color: var(--asst-focus); font: inherit; text-align: left; cursor: pointer; }
     .asst-link:hover { text-decoration: underline; }
     .asst-link:disabled { color: var(--asst-text-4); cursor: default; text-decoration: none; }
@@ -2139,8 +2159,8 @@ export function injectAssistantStyles() {
     /* ── Narrow / short containers (the tab or float window) ──────────
        Toolbar priority, highest first: route mode · Computer · project ·
        MCP. The composer row (attach · model · effort · permission mode ·
-       test density · agent density · account) keeps model; account hides
-       ≤720px, where test density and agent density are their glyphs alone
+       test density · agent density · sandbox · account) keeps model; account hides
+       ≤720px, where test density, agent density and sandbox are their glyphs alone
        (agents-p4). A capsule that runs out of
        room drops its label half first and stays a glyph (its words remain in
        aria-label and the tooltip): route mode and Computer ≤960px, the mode
@@ -2166,6 +2186,9 @@ export function injectAssistantStyles() {
       .asst-composer-brain .asst-dd:is(.asst-dd-tests, .asst-dd-agents) { display: grid; place-content: center; place-items: center; padding: 0; }
       .asst-composer-brain .asst-dd:is(.asst-dd-tests, .asst-dd-agents) > :is(.asst-dd-label, .asst-dd-caret) { display: none; }
       .asst-composer-brain .asst-dd:is(.asst-dd-tests, .asst-dd-agents) > .asst-icon:not([hidden]) { margin: 0; padding: 0 var(--cap-glyph-pad); box-shadow: none; }
+      .asst-composer-brain .asst-dd-sandbox { display: grid; place-content: center; place-items: center; padding: 0; }
+      .asst-composer-brain .asst-dd-sandbox > .asst-dd-label { display: none; }
+      .asst-composer-brain .asst-dd-sandbox > .asst-icon:not([hidden]) { margin: 0; padding: 0 var(--cap-glyph-pad); box-shadow: none; }
       .asst-route-keys { display: none; }
     }
     @container asst (max-width: 540px) {

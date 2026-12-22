@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import {
   type AdapterContext,
@@ -64,6 +65,46 @@ export function gemini(id: string, entry: SurfaceMapEntry, mapVersion: string): 
       option = (await resolve(ctx, id, optionName, { target: optionTarget, forClick }))!;
     }
     return option;
+  }
+  // 2026-12-20: the original-size download moved into the image's overflow menu. The menu is a portal outside
+  // the response, so it is found through the trigger's aria-controls. `use` runs while it is open; the menu is
+  // closed again afterwards whatever `use` did (clicking an item closes it by itself). Undefined: no trigger.
+  async function menuScope(ctx: AdapterContext, trigger: { selector: string }, url?: string) {
+    const token = randomUUID();
+    const found = await browser(ctx).evaluate<string>(
+      js.controlledMenu(trigger.selector, token, ctx.map.entry?.hosts ?? [], url),
+    );
+    return found === 'open' ? { selector: '[data-vs="' + token + '"]', index: 0, ...(url ? { url } : {}) } : null;
+  }
+  async function withDownloadMenu<T>(ctx: AdapterContext, scope: js.Scope, use: (menu: js.Scope) => Promise<T>) {
+    const trigger = await resolve(ctx, id, 'download.menu.button', { scope, optional: true, forClick: true });
+    if (!trigger) return undefined;
+    const driver = browser(ctx);
+    await driver.click(trigger);
+    try {
+      const menu = await waitFor(ctx, id, 'download.menu.list', () => menuScope(ctx, trigger, scope.url), 3_000);
+      return await use(menu);
+    } finally {
+      if (!ctx.signal.aborted && await menuScope(ctx, trigger, scope.url).catch(() => null)) {
+        await driver.click(trigger).catch(() => {});
+      }
+    }
+  }
+  // The probe opens the menu of the last result on the page (when there is one), finds the download item without
+  // clicking it, and closes the menu. It never downloads and spends no quota.
+  async function probeDownload(ctx: AdapterContext) {
+    if (!at(ctx.map, 'download.menu')) return;
+    const responses = at(ctx.map, 'result.response') as string;
+    const index = await browser(ctx).evaluate<number>(js.lastResult(responses, at(ctx.map, 'result.' + media)));
+    if (!Number.isInteger(index) || index < 0) return;
+    const scope = { selector: responses, index };
+    const found = await withDownloadMenu(ctx, scope, async (menu) => {
+      await resolve(ctx, id, 'download.menu.item', { scope: menu });
+      return true;
+    });
+    if (found) return;
+    if (at(ctx.map, 'download.button') && await resolve(ctx, id, 'download.button', { scope, optional: true })) return;
+    throw missing(id, 'download.menu.button');
   }
   async function quota(ctx: AdapterContext) {
     const driver = browser(ctx), q = ctx.map.quota!;
@@ -282,20 +323,41 @@ export function gemini(id: string, entry: SurfaceMapEntry, mapVersion: string): 
         }
         for (const name of entered.navigated ? required.slice(1) : required) await resolve(ctx, id, name);
         await resolve(ctx, id, 'account.planLabel');
-        if (!await resolve(ctx, id, 'mode.activeWhen', { optional: true })) {
-          await clickChecked(ctx, id, 'composer.toolsButton');
-          try {
-            if (!await resolve(ctx, id, 'mode.enter[1]', { optional: true })) {
-              const trigger = (await resolve(ctx, id, 'composer.toolsButton', { forClick: true }))!;
-              const editor = await resolve(ctx, id, 'composer.editor', { optional: true });
-              const compactWhen = at(ctx.map, 'composer.expand.when') as string | undefined;
-              await browser(ctx).evaluate(js.openMenu(trigger.selector, editor?.selector, compactWhen));
-              await resolve(ctx, id, 'mode.enter[1]');
-            }
-          } finally {
-            await closeMenu(ctx, id, 'composer.toolsButton');
+        await probeDownload(ctx);
+        const afterMode = ctx.map.probe!.afterMode as string[];
+        if (await resolve(ctx, id, 'mode.activeWhen', { optional: true })) {
+          for (const name of afterMode) await resolve(ctx, id, name);
+          return;
+        }
+        // Generation needs the active-mode chip (mode.activeWhen) after it enters the mode, so the probe enters
+        // the mode too, checks the chip and the controls that only exist in the mode, then deselects it again.
+        // Toggling a mode submits nothing and spends no quota.
+        await clickChecked(ctx, id, 'composer.toolsButton');
+        let modeOption;
+        try {
+          modeOption = await resolve(ctx, id, 'mode.enter[1]', { optional: true, forClick: true });
+          if (!modeOption) {
+            const trigger = (await resolve(ctx, id, 'composer.toolsButton', { forClick: true }))!;
+            const editor = await resolve(ctx, id, 'composer.editor', { optional: true });
+            const compactWhen = at(ctx.map, 'composer.expand.when') as string | undefined;
+            await browser(ctx).evaluate(js.openMenu(trigger.selector, editor?.selector, compactWhen));
+            modeOption = (await resolve(ctx, id, 'mode.enter[1]', { forClick: true }))!;
           }
-        } else for (const name of ctx.map.probe!.afterMode as string[]) await resolve(ctx, id, name);
+        } catch (e) {
+          await closeMenu(ctx, id, 'composer.toolsButton');
+          throw e;
+        }
+        await browser(ctx).click(modeOption);
+        await dialogState(ctx, id, true);
+        await waitFor(ctx, id, 'mode.activeWhen', () =>
+          resolve(ctx, id, 'mode.activeWhen', { optional: true, expandOnCompact: true }));
+        try {
+          for (const name of afterMode) await resolve(ctx, id, name);
+        } catch (e) {
+          await clickChecked(ctx, id, 'mode.activeWhen').catch(() => {});
+          throw e;
+        }
+        await clickChecked(ctx, id, 'mode.activeWhen');
       }),
     quota,
     ...(media === 'image' ? { generateImage: generate } : { generateVideo: generate }),
@@ -322,7 +384,19 @@ export function gemini(id: string, entry: SurfaceMapEntry, mapVersion: string): 
       };
       const click = async () => {
         await ensureVisible(ctx, id, 'download', !!at(ctx.map, 'download.needsVisible'));
-        await clickChecked(ctx, id, 'download.button', undefined, scope);
+        const inMenu = !!at(ctx.map, 'download.menu');
+        if (inMenu) {
+          const clicked = await withDownloadMenu(ctx, scope, async (menu) => {
+            await clickChecked(ctx, id, 'download.menu.item', undefined, menu);
+            return true;
+          });
+          if (clicked) return;
+        }
+        // The single button Gemini showed before 2026-12-20 stays a fallback.
+        const button = at(ctx.map, 'download.button') &&
+          await resolve(ctx, id, 'download.button', { scope, optional: inMenu, forClick: true });
+        if (!button) throw missing(id, 'download.menu.button');
+        await browser(ctx).click(button);
       };
       return [await browser(ctx).capture(spec, join(toDir, job.jobId + (media === 'image' ? '.jpeg' : '.mp4')), click)];
     },

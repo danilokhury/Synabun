@@ -442,6 +442,8 @@ export function initNavbar() {
   whenIdle(() => {
     import('./ui-freeze-diagnostics.js').then((notice) => notice.initFreezeDiagnostics()).catch(() => {});
     import('./ui-launch-block-notice.js').then((notice) => notice.initLaunchBlockNotice()).catch(() => {});
+    // The notice that an updated Codex or OpenCode failed SynaBun's check (docs/cli-update-resilience.md).
+    import('./ui-cli-compat-notice.js').then((notice) => notice.initCliCompatNotice()).catch(() => {});
   });
   // ── The banner while the server cannot identify its callers (macOS: the owner's actions are paused, 503) ──
   initOwnerAuthorityNotice();

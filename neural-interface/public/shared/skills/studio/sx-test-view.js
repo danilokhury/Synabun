@@ -13,6 +13,7 @@
 // of another tool's test prompts into the draft. Every answer is fenced by the window's generation and the tab's own
 // signal, and redraws only its part (never a field being typed in). Strings: skillsStudio.test.*.
 
+import { opencodeModelEnabled } from '../../ocp-hidden-models.js';
 import { dropdownHTML, wireDropdowns } from '../../cc-dropdown.js';
 import { html, raw, setHTML, ICONS, relativeTime, fullTime, formatBytes, idempotencyKey } from './sx-dom.js';
 import { changedFiles } from './sx-diff.js';
@@ -63,7 +64,18 @@ function runtimeWords(ctx) {
     loadingModels: () => t('skillsStudio.test.setup.loadingModels'),
     noModels: () => t('skillsStudio.test.setup.noModels'),
     catalogError: () => t('skillsStudio.test.setup.catalogError'),
+    unavailable: (target) => t('skillsStudio.test.setup.modelUnavailable', { target }),
   };
+}
+
+/** A pick of an OpenCode model that is switched off (or not known to be on yet): shown, never sent. */
+function modelSwitchedOff(value) {
+  return typeof value === 'string' && value.startsWith('opencode|') && !opencodeModelEnabled(value.slice(9));
+}
+
+/** Whether a runtime or the grader of the form names a model that is switched off. */
+function formSwitchedOff(form) {
+  return [...(Array.isArray(form?.runtimes) ? form.runtimes : []), form?.grader].some(modelSwitchedOff);
 }
 const runtimeLabel = (t, r) => `${providerName(t, r.provider)}${r.model ? ` · ${r.model}` : ''}`;
 const graderLabel = (t, g) => `${runtimeLabel(t, g)}${g?.effort ? ` (${g.effort})` : ''}`;
@@ -317,7 +329,7 @@ export function setupHTML(ctx, ws, st) {
   const gHint = graderHintState(t, st);
   const dd = (id, entries, label) => raw(dropdownHTML(id, entries, { label, classes: 'sx-dd' }));
   const runtimeRows = f.runtimes.map((value, i) => html`<div class="sx-test-runtime" data-index="${i}">
-      ${dd(`sx-test-runtime-${i}`, runtimeEntries({ options: st.options, catalog: st.catalog, selected: value, words, allowNone: true, noneLabel: t('skillsStudio.test.setup.pickRuntime'), noneDisabled: true, catalogError: !!st.catalogError }), t('skillsStudio.test.setup.runtime'))}
+      ${dd(`sx-test-runtime-${i}`, runtimeEntries({ options: st.options, catalog: st.catalog, selected: value, words, allowNone: true, noneLabel: t('skillsStudio.test.setup.pickRuntime'), noneDisabled: true, catalogError: !!st.catalogError, unavailable: modelSwitchedOff }), t('skillsStudio.test.setup.runtime'))}
       ${i > 0 ? html`<button type="button" class="sx-icon-btn sx-icon-btn--sm" data-test="remove-runtime" data-index="${i}" aria-label="${t('skillsStudio.test.setup.removeRuntime')}" title="${t('skillsStudio.test.setup.removeRuntime')}">${ICONS.close}</button>` : ''}
     </div>`);
   // The skill's other versions, newest first (a baseline can be one of them).
@@ -335,7 +347,7 @@ export function setupHTML(ctx, ws, st) {
         <button type="button" class="sx-link sx-test-add" id="sx-test-add-runtime" data-test="add-runtime"${canAddRuntime(st) ? '' : ' hidden'}>${ICONS.plus}<span>${t('skillsStudio.test.setup.addRuntime')}</span></button>
         <p class="sx-field-note${rHint.tone ? ` sx-${rHint.tone}-text` : ''}" id="sx-test-runtime-hint"${rHint.text ? '' : ' hidden'}>${rHint.text}</p></div>
       <div class="sx-field sx-test-grader"><span class="sx-field-label">${t('skillsStudio.test.setup.grader')}</span>
-        ${dd('sx-test-grader', runtimeEntries({ options: st.options, catalog: st.catalog, selected: f.grader, words, allowNone: true, noneLabel: reviewGraderOptionLabel(t, rg), catalogError: !!st.catalogError }), t('skillsStudio.test.setup.grader'))}
+        ${dd('sx-test-grader', runtimeEntries({ options: st.options, catalog: st.catalog, selected: f.grader, words, allowNone: true, noneLabel: reviewGraderOptionLabel(t, rg), catalogError: !!st.catalogError, unavailable: modelSwitchedOff }), t('skillsStudio.test.setup.grader'))}
         <p class="sx-field-note${gHint.tone ? ` sx-${gHint.tone}-text` : ''}" id="sx-test-grader-hint"${gHint.text ? '' : ' hidden'}>${gHint.text}</p></div>
       <div class="sx-field"><span class="sx-field-label" id="sx-test-baseline-label">${t('skillsStudio.test.setup.baseline')}</span>
         ${dd('sx-test-baseline', BASELINE_CHOICES.map((b) => ({ value: b, label: t(`skillsStudio.test.setup.baselines.${b}`), selected: f.baseline === b, disabled: b === 'revision' && !revisions.length })), t('skillsStudio.test.setup.baseline'))}
@@ -751,9 +763,18 @@ async function load(panel, ctx, ws, signal) {
       if (ok()) redraw(panel, ctx, ws, ['setup']);
     }).catch(() => { st.revisions = []; }));
   }
-  if (!st.catalog) {
-    jobs.push(import('../../assistant/asst-brain-picker.js').then((m) => m.loadModelCatalog()).then((catalog) => { st.catalog = catalog; st.catalogError = false; if (ok()) redraw(panel, ctx, ws, ['setup']); }).catch(() => { st.catalogError = true; if (ok()) redraw(panel, ctx, ws, ['setup', 'hints']); }));
-  }
+  jobs.push(import('../../assistant/asst-brain-picker.js').then(picker => {
+    if (!ok()) return;
+    const update = catalog => {
+      st.catalog = catalog;
+      st.catalogError = false;
+      if (ok()) redraw(panel, ctx, ws, ['setup']);
+    };
+    const stop = picker.onModelCatalogUpdate(update);
+    signal.addEventListener('abort', () => { stop(); st.catalog = null; }, { once: true });
+    if (picker.cachedModelCatalog()) update(picker.cachedModelCatalog());
+    return picker.loadModelCatalog();
+  }).catch(() => { st.catalogError = true; if (ok()) redraw(panel, ctx, ws, ['setup', 'hints']); }));
   await Promise.allSettled(jobs);
   if (st.openId && st.run && isActiveEvalRun(st.run.state) && ok()) follow(panel, ctx, ws, signal);
   else if (st.openId && st.run && !st.runFull && ok()) openRun(panel, ctx, ws, signal, st.openId);
@@ -853,6 +874,15 @@ async function start(panel, ctx, ws, signal, purpose, caseIds = null) {
     st.setupOpen = true;
     st.noticeCode = 'runtime_model_required';
     st.notice = testErrorText(ctx.t, { code: 'runtime_model_required' });
+    ctx.toast(st.notice, 'error');
+    if (live(panel, signal)) redraw(panel, ctx, ws, ['setup', 'run', 'bar']);
+    return;
+  }
+  // What the setup shows is what is sent: a model switched off is refused until another is picked.
+  if (formSwitchedOff(form)) {
+    st.setupOpen = true;
+    st.noticeCode = 'model_switched_off';
+    st.notice = testErrorText(ctx.t, { code: 'model_switched_off' });
     ctx.toast(st.notice, 'error');
     if (live(panel, signal)) redraw(panel, ctx, ws, ['setup', 'run', 'bar']);
     return;
@@ -1059,7 +1089,7 @@ export function testShortcut(e, ctx, ws) {
 
 function wire(panel, ctx, ws, signal) {
   const st = stateOf(ws);
-  const FORM_REFUSALS = new Set(['runtime_model_required', 'grader_codex_not_allowed', 'grader_choice_required', 'codex_not_confirmed']);
+  const FORM_REFUSALS = new Set(['runtime_model_required', 'model_switched_off', 'grader_codex_not_allowed', 'grader_choice_required', 'codex_not_confirmed']);
   const formChanged = ({ resetCodex = false } = {}) => {
     st.formTouched = true;
     keepForm(ctx, st.form);

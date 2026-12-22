@@ -5,6 +5,7 @@ import {
   type Edl,
   type EdlAudioEvent,
   type EdlOverlayEvent,
+  type ShotGrade,
   isAssetId,
   VIDEO_STUDIO_LIMITS,
   type VideoProject,
@@ -56,6 +57,21 @@ const intra = [
   '2',
 ];
 const secs = (value: number) => String(Number(value.toFixed(8)));
+
+// Map the normalized controls to FFmpeg. Limit brightness and colour shifts to
+// a quarter of their range. Contrast and saturation are multipliers around 1.
+function gradeFilter({ exposure = 0, contrast = 0, saturation = 0, warmth = 0 }: ShotGrade = {}) {
+  const filters: string[] = [];
+  if (exposure || contrast || saturation) {
+    filters.push(`eq=brightness=${exposure / 4}:contrast=${1 + contrast}:saturation=${1 + saturation}`);
+  }
+  if (warmth) {
+    const red = warmth / 4, blue = -red;
+    // Shift all tonal ranges and preserve lightness, including black and white.
+    filters.push(`colorbalance=rs=${red}:bs=${blue}:rm=${red}:bm=${blue}:rh=${red}:bh=${blue}:pl=1`, 'format=yuv420p');
+  }
+  return filters.join(',');
+}
 export const LOUDNORM = `loudnorm=I=${VIDEO_STUDIO_LIMITS.loudnessLufs}:TP=${VIDEO_STUDIO_LIMITS.truePeakDb}:LRA=11`;
 
 export function assetFile(project: VideoProject, assetId: AssetId): string {
@@ -104,11 +120,17 @@ export function renderGraph(project: VideoProject, edl: Edl, map: BeatMap, optio
   const picture: { file: string; frames: number }[] = [];
   const overlays = tracks.overlay.map((e) => textSpec(e, width, height, fps, project.styleBible.styleGuide));
   const clipEvents: EdlAudioEvent[] = [];
-  for (const e of resolveMotions(tracks.video)) {
-    const { assetId, asset, segment } = resolveSource(project, e.source);
+  // v2 has already resolved each still. Re-resolving after a shot edit can change its neighbour.
+  for (const e of edl.schemaVersion === 2 ? tracks.video : resolveMotions(tracks.video)) {
+    // The v2 frame range was checked against the pinned original by validateEdl.
+    // Only v1 needs the current segment library to find its input or start frame.
+    const legacy = edl.schemaVersion === 1 ? resolveSource(project, e.source) : undefined;
+    const assetId = legacy?.assetId ?? e.source.assetId!;
+    const asset = project.assets[assetId];
     const file = input(assetId), num = String(e.frames);
+    const grade = edl.schemaVersion === 2 ? gradeFilter(e.grade) : '';
     let output: string;
-    if (segment) {
+    if (e.source.kind === 'segment') {
       const conform = step('conform', [
         '-i',
         file,
@@ -116,7 +138,7 @@ export function renderGraph(project: VideoProject, edl: Edl, map: BeatMap, optio
         `fps=${fps},scale=${width}:${height}:force_original_aspect_ratio=increase:flags=lanczos,crop=${width}:${height},setsar=1,format=yuv420p`,
         ...intra,
       ], 'conform');
-      const offset = e.sourceInFrame ?? Math.round(segment.in * fps);
+      const offset = e.sourceInFrame ?? Math.round(legacy!.segment!.in * fps);
       output = step('segment', [
         '-ss',
         t(offset),
@@ -126,9 +148,7 @@ export function renderGraph(project: VideoProject, edl: Edl, map: BeatMap, optio
         '0:v:0',
         '-frames:v',
         num,
-        '-an',
-        '-c:v',
-        'copy',
+        ...(grade ? ['-vf', grade, ...intra] : ['-an', '-c:v', 'copy']),
       ], 'segments');
       if (project.audio.clipAudio === 'under' && !options.silentClips?.includes(assetId)) {
         clipEvents.push({
@@ -146,7 +166,7 @@ export function renderGraph(project: VideoProject, edl: Edl, map: BeatMap, optio
         '-i',
         file,
         '-vf',
-        motionFilter(motion, e.frames, width, height, fps),
+        motionFilter(motion, e.frames, width, height, fps) + (grade ? ',' + grade : ''),
         '-frames:v',
         num,
         ...intra,

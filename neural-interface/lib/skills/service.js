@@ -21,6 +21,7 @@ import { collectFolder } from './bundle.js';
 import { folderDigest } from './library.js';
 import { readHeadOf, readSidecar } from './export.js';
 import { lintText, frontmatterData, asText } from './frontmatter.js';
+import { createSkillBroker } from './broker.js';
 import { withExternalScans, SCAN_ENGINE, SCAN_ENGINE_VERSION, SCAN_POLICY } from './scan.js';
 import { scanArtifactOffThread } from './scan-task.js';
 import { authorityDelta } from './reviews.js';
@@ -563,6 +564,7 @@ export function createSkillsService({ dataDir, roots, catalog, library, deployer
     submitReview, decideReview, installPlan, install, status, legacyTargetStates,
     autoMigrateBridges, enableEligibility,
   };
+  service.broker = createSkillBroker({ service, dataDir, runtimeChecks });
   return attachSkillOperations(service, { dataDir, ...operationsOptions });
 }
 

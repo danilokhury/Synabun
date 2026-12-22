@@ -90,8 +90,10 @@ function shellDidNotFindIt(code, stderr) {
  * @param {number} [spec.timeoutMs] @param {number} [spec.requestTimeoutMs] @param {number} [spec.maxBytes]
  * @param {boolean} [spec.requireAccount] refuse (codex_not_signed_in) when `account/read` names no account
  * @param {typeof spawn} [spec.spawnImpl]
- * @param {(rpc: { request(method: string, params?: object, o?: { timeoutMs?: number }): Promise<any>, account(): Promise<any>, info: any, bytes(): number }) => Promise<T>} run
- *   (`bytes()`: how much the process has written so far)
+ * @param {AbortSignal} [spec.signal] stops the conversation (codex_exited) and ends the process
+ * @param {(rpc: { request(method: string, params?: object, o?: { timeoutMs?: number }): Promise<any>, account(): Promise<any>, info: any, bytes(): number, onNotification(fn: (message: { method: string, params?: any }) => void): void }) => Promise<T>} run
+ *   (`bytes()`: how much the process has written so far; `onNotification`: what the app-server says by itself, for
+ *   a conversation that runs a turn)
  * @returns {Promise<T>}
  */
 export function codexAppServerSession(spec, run) {
@@ -100,7 +102,7 @@ export function codexAppServerSession(spec, run) {
     clientName = 'synabun-codex-oneshot', clientTitle = 'SynaBun', clientVersion = '0.0.1',
     timeoutMs = CODEX_ONESHOT_LIMITS.timeoutMs, requestTimeoutMs = CODEX_ONESHOT_LIMITS.requestTimeoutMs,
     maxBytes = CODEX_ONESHOT_LIMITS.maxBytes, endGraceMs = CODEX_ONESHOT_LIMITS.endGraceMs,
-    requireAccount = false, spawnImpl = spawn,
+    requireAccount = false, spawnImpl = spawn, signal = null,
   } = spec || {};
   let apiKey = typeof spec?.apiKey === 'string' && spec.apiKey ? spec.apiKey : null;
 
@@ -124,6 +126,7 @@ export function codexAppServerSession(spec, run) {
     let exited = false;
     let settled = false;
     let killTimer = null;
+    const listeners = [];
     const closed = new Promise((done) => { child.once('close', () => { exited = true; done(); }); child.once('error', () => { exited = true; done(); }); });
 
     const stderrTail = () => stderr.slice(-CODEX_ONESHOT_LIMITS.stderrChars);
@@ -146,6 +149,7 @@ export function codexAppServerSession(spec, run) {
       if (outcome) return;
       outcome = result;
       clearTimeout(deadline);
+      signal?.removeEventListener?.('abort', onAbort);
       apiKey = null;
       end();
       // Bounded: a process that survives the kill does not hold the answer for ever.
@@ -170,6 +174,9 @@ export function codexAppServerSession(spec, run) {
       fail(new CodexAppServerError('codex_timeout', `Codex did not answer within ${Math.round(timeoutMs / 1000)} s.`, { method: waiting }));
     }, timeoutMs);
     deadline.unref?.();
+    const onAbort = () => fail(new CodexAppServerError('codex_exited', 'The conversation with Codex was stopped.'));
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
 
     function write(message) {
       try { child.stdin.write(`${JSON.stringify(message)}\n`); return true; } catch { return false; }
@@ -203,6 +210,7 @@ export function codexAppServerSession(spec, run) {
       if (msg.method !== undefined) {
         // A request of the app-server's (an approval, an elicitation): nobody is here to answer it.
         if (msg.id !== undefined && msg.id !== null) write({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'This client answers no requests.' } });
+        else for (const listener of listeners) { try { listener(msg); } catch { /* the caller's own */ } }
         return;
       }
       if (msg.id === undefined || msg.id === null) return;
@@ -267,7 +275,7 @@ export function codexAppServerSession(spec, run) {
         if (!who || typeof who !== 'object') throw codexMalformed('account/read', 'not an object');
         if (!who.account && who.requiresOpenaiAuth !== false) throw new CodexAppServerError('codex_not_signed_in', 'This Codex account is signed out.', { method: 'account/read' });
       }
-      return run({ request, account, info, bytes: () => received });
+      return run({ request, account, info, bytes: () => received, onNotification: (listener) => { listeners.push(listener); } });
     })().then((value) => finish({ ok: true, value }), (error) => {
       // A failure of the conversation itself wins over what the caller made of it.
       finish({ ok: false, error: failure || (error instanceof Error ? error : new Error(String(error || 'Codex request failed'))) });

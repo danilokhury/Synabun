@@ -100,7 +100,7 @@ const READ_ACTIONS: Readonly<Record<string, ReadonlySet<string | undefined>>> = 
   video_clips: new Set(['list']),
   video_segments: new Set(['list']),
   video_audio: new Set(['show']),
-  video_edit: new Set(['show']),
+  video_edit: new Set(['show', 'history']),
   video_render: new Set(['list']),
   video_review: new Set(['gate_status']),
   youtube_playlist: new Set(['list']),

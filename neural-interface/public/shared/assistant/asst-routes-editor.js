@@ -137,9 +137,10 @@ export async function openRoutesEditor(hooks = {}) {
   const modelsWatch = watchRouteModels(catalog => {
     if (!overlay.isConnected || !state.data) return;
     const focusKey = document.activeElement?.dataset?.focusKey || state.menuFocus;
-    closeMenu(); state.catalog = catalog; state.modelError = routeModelsStatus().partial; state.modelsLoading = false;
+    state.catalog = catalog; state.modelError = routeModelsStatus().partial; state.modelsLoading = false;
     state.notice = tr('assistant.routes.editorState.modelsUpdated', 'Model list updated. Your unsaved changes are kept.');
-    render(focusKey);
+    if (currentMenu()) state.pendingRender = true;
+    else render(focusKey);
   });
 
   function button(cls, label, action) {

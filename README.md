@@ -477,11 +477,11 @@ The `video_studio` group manages video projects and their quota ledger, inspects
 |------|---------|----------------|
 | `remember` | Store a new memory | `content`, `category`, `project`, `tags`, `importance`, `subcategory` |
 | `recall` | Semantic search across memories | `query`, `category`, `project`, `tags`, `limit`, `min_importance` |
-| `reflect` | Update an existing memory | `memory_id` (full UUID), `content`, `importance`, `tags`, `category` |
-| `forget` | Soft-delete a memory (moves to trash) | `memory_id` |
-| `restore` | Restore a trashed memory | `memory_id` |
+| `reflect` | Update an existing memory | `memory_id` (full UUID; alias `id`), `content`, `importance`, `tags`, `category` |
+| `forget` | Soft-delete a memory (moves to trash) | `memory_id` (alias `id`) |
+| `restore` | Restore a trashed memory | `memory_id` (alias `id`) |
 | `memories` | List recent memories or get stats | `action` (recent, stats, by-category, by-project) |
-| `sync` | Detect stale memories via file hash comparison | `project` (optional filter) |
+| `sync` | Detect stale memories via file hash comparison | `project`, `categories`, `limit` (all optional; any other argument is refused) |
 | `category` | Create, update, delete, or list categories | `action` (create, update, delete, list), `name`, `description`, `parent` |
 
 ### Tool groups (1 tool)
@@ -508,7 +508,7 @@ Advertised only to the [central assistant](https://synabun.ai/docs) (MCP session
 | `agent_clarify` | Ask the user 1–3 targeted questions before routing an ambiguous request; the answers become part of every worker's brief |
 | `agent_catalog` | Providers, models (tier, price, vision, image / video output, context), accounts, projects, SynaBun tool groups, limits, live runs |
 | `agent_dispatch` | Start one autonomous worker run: provider, model, effort, account, project, SynaBun tool list, permission policy, capability, budget, `route_id`, `brief_id`, `uses_computer` |
-| `agent_list` / `agent_status` / `agent_read` | The board, one run's descriptor, its parsed `## Result` (with the `media` a creation run generated) or its transcript tail |
+| `agent_list` / `agent_status` / `agent_read` | The board, one run's descriptor, its parsed `## Result` (with the `media` a creation run generated) or its transcript tail; with `format:"chat"`, a search of the Assistant's own whole chat |
 | `agent_send` | A follow-up turn, user steering, or a reply to a pending permission or question |
 | `agent_wait` | Barrier: block until runs go idle, finish, or need a decision |
 | `agent_stop` / `agent_focus` | Stop a run or workflow (or all); bring a run's sidepanel tab forward |
@@ -888,7 +888,7 @@ sync({ project: "my-project" })
 // Returns: list of memories whose related_files have changed since last update
 ```
 
-The `sync` tool compares SHA-256 hashes of files referenced in `related_files` against stored checksums. Use it to find memories that may need updating after code changes.
+The `sync` tool compares SHA-256 hashes of files referenced in `related_files` against stored checksums. It takes `project`, `categories` and `limit`, and refuses any other argument. Use it to find memories that may need updating after code changes.
 
 For detailed usage patterns and best practices, see the [Usage Guide](https://synabun.ai/docs).
 

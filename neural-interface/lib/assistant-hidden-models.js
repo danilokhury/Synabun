@@ -757,22 +757,21 @@ export function createAssistantHiddenModelsRouter({ hiddenModels, catalog = null
       const changed = results.filter((r) => r.changed);
       const providers = hiddenModels.all();
       const pins = hiddenModels.allPins?.() || {};
+      // The PATCH response can arrive on either side of its broadcasts.
+      const oc = results.find((r) => r.provider === 'opencode');
+      const snapshot = oc && opencodeStore?.snapshot?.();
+      const visibility = snapshot ? { opencodeVisibility: { version: snapshot.version, generation: snapshot.generation } } : {};
+      if (snapshot) providers.opencode = snapshot.models;
       if (changed.length) {
-        broadcastSync({ type: ASSISTANT_HIDDEN_SYNC_TYPE, providers, pins, changed: changed.map((r) => r.provider), ...(by ? { by, switched: switchedView(changed) } : {}) });
-        const oc = changed.find((r) => r.provider === 'opencode');
-        if (oc) {
-          let version = oc.version;
-          let generation;
-          try { version = opencodeStore?.read?.().version ?? version; generation = opencodeStore?.generation?.(); } catch {}
-          broadcastSync({ type: OPENCODE_SYNC_TYPE, models: providers.opencode, version, ...(generation !== undefined ? { generation } : {}) });
-        }
+        broadcastSync({ type: ASSISTANT_HIDDEN_SYNC_TYPE, providers, pins, ...visibility, changed: changed.map((r) => r.provider), ...(by ? { by, switched: switchedView(changed) } : {}) });
+        if (oc?.changed) broadcastSync({ type: OPENCODE_SYNC_TYPE, models: providers.opencode, version: oc.version, ...visibility.opencodeVisibility });
       }
       // The session's own panel says what its Assistant switched (server.js: a line in the conversation).
       if (by && changed.length && typeof onSwitched === 'function') {
         try { onSwitched({ sessionId: assistant, channel, switched: switchedView(changed), reason: caller.reason || null }); } catch { /* the record and the broadcast say it */ }
       }
       const answer = {
-        providers, pins, changed: changed.length > 0, applied, outcomes,
+        providers, pins, ...visibility, changed: changed.length > 0, applied, outcomes,
         added: Object.fromEntries(changed.map((r) => [r.provider, r.added])),
         removed: Object.fromEntries(changed.map((r) => [r.provider, r.removed])),
         ...(by ? { by } : {}),

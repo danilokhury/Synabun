@@ -211,6 +211,16 @@
           "type": "object",
           "properties": {
             "needsVisible": { "type": "boolean" },
+            "menu": {
+              "description": "A download inside a menu: the trigger in the response, then the item of the menu the trigger controls (aria-controls). null switches off an inherited menu.",
+              "type": ["object", "null"],
+              "required": ["button", "item"],
+              "properties": {
+                "button": { "$ref": "#/$defs/target" },
+                "item": { "$ref": "#/$defs/target" },
+                "note": { "type": "string" }
+              }
+            },
             "capture": {
               "type": "object",
               "required": ["method"],

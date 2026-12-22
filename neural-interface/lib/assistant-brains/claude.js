@@ -116,6 +116,7 @@ export function createClaudeBrain({ session, sink, deps = {}, persona = '', hook
     // What plan mode means here, inside the CLI's own plan-mode reminder. A remote
     // session keeps the CLI's read-only wording: its level can hold plan mode read-only.
     planModeInstructions: deps.remoteLevel ? undefined : planModeInstructions({ provider: 'claude-code' }),
+    assistantInventory: deps.inventory, discoverAssistantServers: deps.discoverAssistantServers,
     systemPromptAppend: persona || undefined,
     // User-level settings (global permissions, CLAUDE.md) apply; project hooks
     // are CLI-oriented (greeting, loop driver, stop nudges) and are not loaded.

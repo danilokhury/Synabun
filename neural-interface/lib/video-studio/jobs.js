@@ -6,6 +6,8 @@ const active = record => ['queued', 'running'].includes(record.state);
 const laneOf = record => record.surface || 'media';
 const resumable = new Set(['interrupted', 'waiting-for-quota', 'waiting-for-owner', 'cancelled']);
 const fault = (status, message) => Object.assign(new Error(message), { status });
+// A failed download has a locator. A media job can rebuild from its cache. Neither needs another submission.
+export const retryable = record => record.state === 'failed' && (!record.surface || !!record.generation || !record.submitting);
 
 /** The store owns atomic records. Browser credentials only live until a run finishes. */
 export function createVideoJobs({ store, execute }) {
@@ -102,11 +104,17 @@ export function createVideoJobs({ store, execute }) {
       if (controller.signal.aborted) return;
       const error = { code: err.code || 'JOB_FAILED', detail: err.detail || err.message || 'Video Studio job failed' };
       for (const key of ['surface', 'resetText', 'resetsAt', 'pageText', 'target', 'gate']) if (err[key] != null) error[key] = err[key];
+      const cause = err.cause?.message ?? (typeof err.cause === 'string' ? err.cause : null);
+      if (cause) error.cause = String(cause).slice(0, 300);
+      // The job's log says why it stopped, next to the steps that led there.
+      const failedRecord = get(current.id);
+      const log = [...(failedRecord.log ?? []).slice(-39), { at: new Date().toISOString(), step: 'error',
+        detail: [error.code, error.target].filter(Boolean).join(' ') + ': ' + (error.cause ?? error.detail) }];
       if (humanStops.has(error.code) && current.surface) {
-        save(get(current.id), { state: waiting(error.code), error });
+        save(failedRecord, { state: waiting(error.code), error, log });
         pauseSurface(current, error);
       } else {
-        save(get(current.id), { state: error.code === 'GENERATION_BLOCKED' ? 'blocked' : 'failed', error });
+        save(failedRecord, { state: error.code === 'GENERATION_BLOCKED' ? 'blocked' : 'failed', error, log });
       }
     }).finally(() => {
       controllers.delete(current.id);
@@ -146,9 +154,14 @@ export function createVideoJobs({ store, execute }) {
     if (controllers.has(id) && !active(previous)) await lanes.get(laneOf(previous));
     const record = get(id);
     if (active(record) || record.state === 'done') return record;
-    // A failed download has a locator. A media job can rebuild from its cache. Neither needs another submission.
-    const safeRetry = record.state === 'failed' && (!record.surface || record.generation || !record.submitting);
-    if (!resumable.has(record.state) && !safeRetry) throw fault(409, 'This job cannot be resumed');
+    if (!resumable.has(record.state) && !retryable(record)) {
+      if (record.state !== 'failed' || !record.surface) throw fault(409, 'This job cannot be resumed');
+      // Submitted with no result located: resuming could generate twice. Say which attempt to start instead.
+      const next = 1 + Math.max(0, ...list(record.projectId)
+        .filter(r => r.kind === record.kind && r.subject === record.subject).map(r => r.attempt ?? 0));
+      throw Object.assign(fault(409, `This job cannot be resumed: it was submitted and no result was located, so resuming could generate twice. Start attempt ${next} instead (action "regenerate" with attempt ${next}).`),
+        { code: 'JOB_NOT_RESUMABLE', nextAttempt: next });
+    }
     const quota = stopFor(record);
     if ((quota || humanStops.has(record.error?.code)) && !(binding?.humanOwner ?? binding?.owner)) {
       throw Object.assign(fault(403, 'A person must resume this job'), { code: 'OWNER_REQUIRED' });

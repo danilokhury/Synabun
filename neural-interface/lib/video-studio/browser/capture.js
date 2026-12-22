@@ -184,6 +184,20 @@ async function matchingFile(
   };
 }
 
+// What the surface or the browser said stays what it said: a page that changed is UI_CHANGED with the target it
+// lost (download.menu.item), a browser refusal keeps its code. Only a failure with no code of its own (a capture
+// nobody supplied, an integrity check) becomes DOWNLOAD_FAILED, and its detail names the cause.
+const ownCode = (e) => typeof e?.code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(e.code) && (e.surface || e.operation);
+function downloadError(e, surface) {
+  if (ownCode(e)) {
+    const detail = e.detail || e.message || e.code;
+    return Object.assign(e instanceof Error ? e : new Error(detail), e, { surface: e.surface || surface, detail });
+  }
+  const cause = String(e?.message ?? e ?? '').replace(/\s+/g, ' ').trim().slice(0, 240);
+  const detail = 'Could not verify the original media file' + (cause ? ': ' + cause : '.');
+  return Object.assign(new Error(detail), { code: 'DOWNLOAD_FAILED', detail, surface, cause: e });
+}
+
 export async function captureMedia(options, spec, toFile, click) {
   const { evaluate, captureRoot, signal, downloadsDir } = options;
   let fd, part, key;
@@ -259,12 +273,7 @@ export async function captureMedia(options, spec, toFile, click) {
     return { path: file, ...result };
   } catch (e) {
     if (signal?.aborted) throw signal.reason;
-    throw Object.assign(new Error('Could not verify the original media file.'), {
-      code: 'DOWNLOAD_FAILED',
-      detail: 'Could not verify the original media file.',
-      surface: spec.surface ?? spec.media,
-      cause: e,
-    });
+    throw downloadError(e, spec.surface ?? spec.media);
   } finally {
     if (key) await (options.release ?? evaluate)(releaseCapture(key)).catch(() => {});
     if (fd) await fd.close().catch(() => {});

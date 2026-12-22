@@ -136,3 +136,30 @@ export function createCliPathApi({ pathManager, resolver, diagnostics = async ()
   return router;
 }
 
+/**
+ * /api/cli/compat: whether the installed Codex and OpenCode work with this SynaBun (lib/cli-compat/monitor.js,
+ * docs/cli-update-resilience.md), beside the CLIs' install and PATH, with the same guards.
+ *
+ *   GET  /                 { ok, enabled, tools: { codex: status, opencode: status } }   what is on record; starts nothing
+ *   POST /recheck/:tool    check that CLI now (Settings → Executable paths: Check again), then the same answer
+ *
+ * A status is `{ tool, label, state: off | missing | unknown | checking | pass | fail, version, lastGoodVersion,
+ * checkedAt, warnings }` and, when it failed, `error`, `message` and `rollback: { version, method, commands, note }`.
+ * A request names a tool and nothing else.
+ */
+export const CLI_COMPAT_TOOLS = Object.freeze(['codex', 'opencode']);
+export function createCliCompatApi({ monitor, isGuestRequest, port } = {}) {
+  if (!monitor) throw new Error('createCliCompatApi needs the monitor');
+  const { router, mutating } = localCliRouter({ isGuestRequest, port });
+  const answer = () => ({ ok: true, enabled: monitor.enabled !== false, tools: monitor.status() });
+  router.get('/', (req, res) => { res.json(answer()); });
+  router.post('/recheck/:tool', ...mutating, async (req, res) => {
+    const tool = String(req.params.tool || '');
+    if (!CLI_COMPAT_TOOLS.includes(tool)) return res.status(400).json({ ok: false, code: 'UNKNOWN_TOOL' });
+    if (Object.keys(req.body || {}).length) return res.status(400).json({ ok: false, code: 'UNEXPECTED_BODY' });
+    try { await monitor.recheck(tool); } catch { /* the status says what is known */ }
+    res.json(answer());
+  });
+  return router;
+}
+

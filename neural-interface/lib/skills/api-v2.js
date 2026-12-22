@@ -22,6 +22,8 @@
 
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { isAgentCall } from '../owner-authority.js';
+import { fromAutomationBrowser } from '../page-session.js';
 import { AGENT_HEADERS, sendGuardError } from '../http-guards.js';
 import { PathConfineError } from '../path-confine.js';
 import { readConfinedFile } from '../confined-fs.js';
@@ -136,7 +138,7 @@ export function registerSkillsV2Routes(app, { service, isGuestRequest = null, ow
   };
   const owner = (req, res, next) => {
     req.principal = principalOf(req, isGuestRequest, assistantOf);
-    if (req.principal.kind !== 'owner') return sendGuardError(res, 403, req.principal.kind === 'guest' ? 'GUEST_FORBIDDEN' : 'UI_ONLY', req.principal.kind === 'guest' ? 'Available to the owner only.' : 'Installing, approving and migrating are the owner\'s, from SynaBun\'s own page: ask the owner to review it in Skills Studio.');
+    if (req.principal.kind !== 'owner' || isAgentCall(req)) return sendGuardError(res, 403, req.principal.kind === 'guest' ? 'GUEST_FORBIDDEN' : 'UI_ONLY', req.principal.kind === 'guest' ? 'Available to the owner only.' : 'Installing, approving and migrating are the owner\'s, from SynaBun\'s own page: ask the owner to review it in Skills Studio.');
     if (req.headers['x-synabun-ui'] !== '1') return sendGuardError(res, 403, 'UI_HEADER_REQUIRED', 'Send the X-SynaBun-UI: 1 header.');
     // The page secret: what a local process that merely left the agent headers out lacks.
     if (pageSession && !pageSession.verify(req)) return pageSession.require(req, res, next);
@@ -303,6 +305,18 @@ export function registerSkillsV2Routes(app, { service, isGuestRequest = null, ow
   }));
   route('post', '/catalog/rescan', json, writer, safe(async (req, res) => { const s = await service.catalogScan({ force: true }); res.json({ ok: true, generation: s.generation, generatedAt: s.generatedAt, entries: s.entries.length, truncated: s.truncated }); }));
   // The settings, with the assistants on this computer (detected, chosen, in effect): what Publish ticks by default.
+  // These switches grant access to agents even outside the current page.
+  const accessOwner = (req, res, next) => {
+    if (fromAutomationBrowser(pageSession, req) || isAgentCall(req)) {
+      return sendGuardError(res, 403, 'UI_ONLY', 'Manage skill access in your own browser or the app.');
+    }
+    return owner(req, res, next);
+  };
+  route('post', '/agent-access', json, accessOwner, safe(async (req, res) => res.json({ skills: await service.broker.list() })));
+  route('put', '/agent-access', json, accessOwner, safe(async (req, res) => {
+    try { res.json(service.broker.set(req.body?.name, req.body?.enabled)); }
+    catch { res.status(400).json({ error: 'Could not save skill access.' }); }
+  }));
   route('get', '/config', reader, safe(async (req, res) => res.json({ ok: true, config: service.getConfig(), assistants: service.assistantsView() })));
   route('put', '/config', json, owner, safe(async (req, res) => res.json({ ok: true, config: service.setConfig(req.body || {}), assistants: service.assistantsView() })));
 

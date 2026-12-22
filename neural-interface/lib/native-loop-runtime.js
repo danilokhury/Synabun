@@ -1,6 +1,6 @@
 import { mayEndSuspendedRun, shutdownStopReason, stampStopProvenance } from './worker-stop.js';
 import { isolatedServeFailure } from './opencode-launch-error.js';
-import { retainExternalRefs } from './mcp-external-servers.js';
+import { bindWorkerServers, retainExternalRefs } from './mcp-external-servers.js';
 import { storedToolList, toolListRecord, readStoredToolListRecord } from './tool-lists.js';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -596,6 +596,10 @@ export class NativeLoopRuntime {
     const startupSignal = record.startupAbortController.signal;
     const factoryPromise = Promise.resolve().then(() => factory({
         ...nativeState,
+        // Persist the requested list, but a provider can only launch the
+        // names captured at dispatch, on first start and resume alike.
+        ...(nativeState.runMode === 'task' && nativeState.tools?.includes('mcp:*')
+          ? { tools: bindWorkerServers(nativeState.tools, nativeState.externalServers) } : {}),
         runId,
         source,
         title: record.title,

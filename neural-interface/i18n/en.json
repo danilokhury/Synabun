@@ -3744,7 +3744,7 @@
         },
         "aut061": {
           "label": "Protect workers",
-          "help": "What a worker the Assistant dispatches with capability read-only or workspace may touch, on Claude Code, Codex, OpenCode and Antigravity alike: writes inside its working directory, the temp folder and its own scratch folder only; never ~/.claude, ~/.codex, ~/.agents, ~/.config/opencode, ~/.gemini, ~/.synabun or another project; a read-only worker runs read-only commands only. Capability full is never limited."
+          "help": "What a worker the Assistant dispatches with capability read-only or workspace may touch, on Claude Code, Codex, OpenCode and Antigravity alike: writes inside its working directory, the temp folder and its own scratch folder only; never ~/.claude, ~/.codex, ~/.agents, ~/.config/opencode, ~/.gemini, ~/.synabun or another project; a read-only worker runs read-only commands only. Capability full is never limited. The Worker sandbox toggle in the Assistant panel is this same setting: on is Enforce or Warn only."
         },
         "aut062": {
           "label": "SynaBun hooks in Claude Code",
@@ -4738,6 +4738,7 @@
         "noteBody": "OpenCode and Antigravity load the selected groups. Claude Code and Codex reach every SynaBun tool on demand.",
         "externalServers": "Your other MCP servers",
         "externalServersHelp": "Applies to task workers and automations on Codex, OpenCode and Claude, including FleetView, plus the OpenCode tools picker. Other sessions you drive keep their servers.",
+        "externalServersApproval": "In the Assistant's Default mode, each call to an external server still asks you. Allow runs without a card only in Auto-accept or Bypass, and never with Codex. Deny always wins.",
         "installedHelp": "Every tool server from another maker that is registered with Claude Code, OpenCode, Codex, Antigravity or SynaBun. SynaBun's own tool groups are not listed here.",
         "plugins": "Claude Code plugins",
         "pluginsHelp": "Plugins installed from GitHub repositories that ship a .claude-plugin folder. They are linked into ~/.claude/plugins.",
@@ -4945,6 +4946,13 @@
         }
       },
       "skills": {
+        "broker": {
+          "title": "Skills for agents",
+          "help": "Allow the Assistant and workers to load these skills. A switch covers all copies with that name.",
+          "loading": "Loading skills…",
+          "empty": "No installed skills.",
+          "error": "Could not update skill access. Close and reopen this section to retry."
+        },
         "installFor": "Install /{skill} for {assistant}",
         "targets": "Assistants that have /{skill}",
         "none": "No skills are registered.",
@@ -5210,7 +5218,7 @@
           "modeHelp": {
             "enforce": "A call outside the capability is refused, with the reason in the run's transcript. On macOS, Claude Code and OpenCode workers also run under an OS sandbox (Seatbelt) that blocks SynaBun's own control port, so nothing they run can reach it; a guarded Codex worker runs with its shell network off (no internet — Codex's sandbox network is all-or-nothing). Off macOS the in-code guard applies, without the OS sandbox. Claude Code: a hook on every tool call. Codex: its sandbox, without the parent folder. OpenCode: rules in the run's config, each ask answered by the policy.",
             "warn": "Nothing new is refused and no OS sandbox is applied. Claude Code keeps its read-only tool list from before (no shell under read-only); Codex keeps its sandbox and internet as before (the parent folder writable under workspace); OpenCode answers every ask \"once\". Each call Enforce would refuse — and the internet it would cut from a Codex worker — is noted in the run's transcript.",
-            "off": "The capability is instructions only, as before this setting: Codex keeps its sandbox (the parent folder writable), Claude Code and OpenCode are not held back."
+            "off": "No sandbox on any provider: workers can read and change any file your user account can, including keys and SynaBun's own data, and reach local services on this computer. Tasks that need that access can run on a worker instead of only in the conversation. Runs set to read-only stay read-only. SynaBun asks before it turns this off."
           },
           "applies": "Applies to workers started from now on; a running worker keeps the mode it started with.",
           "sandboxFallback": "Protect workers couldn't apply the macOS sandbox to this run ({reason}); the built-in guard is active.",
@@ -5460,7 +5468,7 @@
         "lastBenchNever": "Last bench: never",
         "applyJudgedImportanceToMemories": "Apply judged importance to memories",
         "offByDefaultMaintenanceRecordsJev": "Off by default. Maintenance records Jev's importance beside the writer's but never writes it to",
-        "untilThisIsOnLockedUntil": "until this is on. Locked until the importance bench has been run and reviewed; the 2026-09-19 bench recommends keeping it off (judged values run 2–3 points below what loops write).",
+        "untilThisIsOnLockedUntil": "until this is on. Even then it can raise any memory but never lowers one at 8 or higher. Locked until the importance bench has been run and reviewed; the 2026-09-19 bench recommends keeping it off (judged values run 2–3 points below what loops write).",
         "jevAdvisesTheBrowserToolsIt": "Jev advises the browser tools; it never drives them. After",
         "itSaysWhetherThePageIs": "it says whether the page is usable, still loading, behind a sign-in, verification or consent wall, errored, or genuinely empty. Given a snapshot",
         "orAFailedSelectorS": "or a failed selector's",
@@ -5734,7 +5742,7 @@
         "safeAutoHealIsOffAdvice": "Safe auto-heal is off. Advice continues.",
         "pressByIntentIsOnOne": "Press by intent is on: one guarded press of a low-risk control when an intent asks for it.",
         "pressByIntentIsOffAdvice": "Press by intent is off. Advice continues.",
-        "judgedImportanceWillBeAppliedBy": "Judged importance will be applied by maintenance from now on.",
+        "judgedImportanceWillBeAppliedBy": "Judged importance will be applied by maintenance from now on. Memories at 8 or higher are never lowered.",
         "judgedImportanceStaysRecordedOnly": "Judged importance stays recorded only.",
         "categoryCheck": "Category check: {error}",
         "memoryMoved": "Memory moved.",
@@ -8110,6 +8118,7 @@
         "loadingModels": "Loading models…",
         "noModels": "No models available",
         "catalogError": "Could not load models",
+        "modelUnavailable": "{target} (unavailable — choose another)",
         "catalogErrorHint": "Could not load the model catalog. Reload the page to pick a provider and model.",
         "addRuntime": "Compare on another runtime",
         "removeRuntime": "Remove this runtime",
@@ -8482,6 +8491,7 @@
         "sealed": "The held-out cases run only in a final check.",
         "codex": "Codex runs a version only after you allow it here.",
         "runtimeModelRequired": "Pick a provider and model for each runtime before running. No model is chosen automatically.",
+        "modelSwitchedOff": "A model you picked is switched off in Settings → OpenCode. Choose another model before running.",
         "graderCodexNotAllowed": "Codex cannot grade this version until you allow it. Use “Allow Codex for this version” above, or pick another grader model.",
         "allowCodexAction": "Go to “Allow Codex for this version”",
         "graderChoiceRequired": "No usable grader is set on your Review route. Pick a grader model in Run setup or save a Review route first.",
@@ -9477,7 +9487,9 @@
           "draftsOnOnly": "Drafting runs on {providers} here. The worker is held to the drafting folder: it writes nowhere else and has no web or MCP tools.",
           "providerUnavailable": "{provider}: {reason}",
           "providerOff": "{provider}: not available now ({reason})",
-          "providerOffPlain": "{provider}: not available now"
+          "providerOffPlain": "{provider}: not available now",
+          "modelUnavailable": "{target} (unavailable — choose another)",
+          "modelSwitchedOff": "That model is switched off in Settings → OpenCode. Choose another model to draft with."
         },
         "problem": {
           "prompt": "Describe the skill, or add a source.",
@@ -12025,6 +12037,39 @@
       "done": "done",
       "error": "error"
     },
+    "summary": {
+      "title": "Continued from a summary",
+      "why": {
+        "late": "after a break",
+        "account": "another account",
+        "move": "{from} → {to}"
+      },
+      "about": "A new session started here with this summary and the latest messages. The whole chat stays stored, and the model can search it.",
+      "version": "Version {version} · up to message {covered} · {time}",
+      "startedFrom": "This session started from version {version}. Below is the summary as it is now.",
+      "none": "There is no summary of this chat right now.",
+      "loading": "Reading the summary…",
+      "failed": "Could not read the summary: {error}",
+      "goal": "Goal",
+      "rules": "Your rules and decisions, word for word",
+      "rulesOrder": "Newest first. Where two differ, the newer one counts.",
+      "replaced": "Replaced later",
+      "open": "Still open",
+      "state": "State",
+      "tried": "Tried without success",
+      "files": "Files changed",
+      "corrections": "Your corrections",
+      "correctionsHint": "Your words are kept as you write them, and no update changes them. They win over the summary. The model gets them with your next message.",
+      "write": "Write a correction",
+      "edit": "Edit",
+      "save": "Save",
+      "cancel": "Cancel",
+      "saving": "Saving…",
+      "saved": "Saved.",
+      "saveFailed": "Not saved: {error}",
+      "changed": "Not saved: your corrections were changed in another window. They now read: “{text}”. Save again to replace them with yours.",
+      "changedEmpty": "Not saved: your corrections were removed in another window. Save again to keep yours."
+    },
     "automation": {
       "title": "Automation",
       "sum": {
@@ -12445,6 +12490,7 @@
       "modelDefault": "Default model",
       "modelCustom": "Custom model id…",
       "modelDisabled": "{model} is disabled in the Assistant's Models list.",
+      "opencodeUnavailable": "Models unavailable: SynaBun could not read which ones are switched off. Reopen to try again.",
       "modelFallback": "{from} is disabled in the Assistant's Models list — started on {to}.",
       "providerFallback": "Every {provider} model is disabled in the Assistant's Models list — started on {to}.",
       "default": "default",
@@ -12485,7 +12531,7 @@
       "asAccount": "as {account}",
       "projectHome": "Home",
       "projectNoneTip": "Working project: home directory",
-      "newConversation": "starts a new conversation",
+      "newConversation": "continues in a new session",
       "vision": "vision",
       "imageOut": "makes images",
       "videoOut": "makes video",
@@ -12539,6 +12585,29 @@
         "pair": "2 workers on code, complex, research or review tasks. Fewer only with a reason.",
         "team": "4 workers on code, complex, research or review tasks. Fewer only with a reason.",
         "swarm": "6 workers on code, complex, research or review tasks. Fewer only with a reason."
+      }
+    },
+    "workerSandbox": {
+      "label": "Worker sandbox",
+      "short": "Sandbox",
+      "shortOff": "Sandbox off",
+      "on": "On",
+      "warn": "On, warn only",
+      "off": "Off",
+      "tipOn": "Deployed agents are held to what their task allows.",
+      "tipWarn": "Nothing is blocked. What the sandbox would block is noted in each run.",
+      "tipOff": "Deployed agents can read and change any file your user account can.",
+      "statusOn": "Worker sandbox: on. It applies to new runs.",
+      "statusOff": "Worker sandbox: off. New runs on every provider have no sandbox until you turn it back on.",
+      "saveFailed": "The worker sandbox was not changed: {reason}",
+      "noAnswer": "SynaBun did not answer. Is the server running?",
+      "confirm": {
+        "title": "Turn off the worker sandbox?",
+        "access": "Deployed agents will be able to read and change any file your user account can, including keys and SynaBun's own data, and to reach local services on this computer.",
+        "misuse": "A malicious web page or file that an agent reads could misuse that access.",
+        "scope": "This applies to new runs on every provider until you turn the sandbox back on. Runs set to read-only stay read-only.",
+        "confirm": "Turn sandbox off",
+        "cancel": "Cancel"
       }
     },
     "adminSandbox": {
@@ -12889,7 +12958,7 @@
         "here": "Here",
         "dispatch": "Dispatch",
         "hereDesc": "Runs in this conversation.",
-        "hostOnly": "This task requires host access in this conversation.",
+        "hostOnly": "The worker sandbox keeps this task here: it needs access the sandbox blocks. To let a worker run it, turn the sandbox off with the Worker sandbox toggle.",
         "dispatchDesc": "A worker runs it; the result comes back here.",
         "workerOnly": "{taskClass} always runs on a worker.",
         "noWorker": "No worker model can run this task.",
@@ -12906,6 +12975,8 @@
       "runDispatch": "Dispatch",
       "keysSides": "← → Here or Dispatch · 1–9 choose · Enter runs · Esc cancels",
       "otherHereTitle": "Continue here on another model",
+      "hostAccess": "The worker sandbox is off: a worker will run this without a sandbox.",
+      "sandboxOnAgain": "The worker sandbox is on again, so a worker cannot run this. Run it here, or turn the sandbox off.",
       "computerNote": "Asked from WhatsApp: on the phone, a yes to “{option}” also lets the assistant control this Mac for the task. Approved here, it only decides where the task runs; the phone is then asked about the Mac.",
       "task": "task",
       "state": {
@@ -14382,6 +14453,10 @@
     "errorUnknown": "The download did not finish.",
     "errorRequest": "SynaBun did not answer: {message}"
   },
+  "automationStudio": {
+    "modelOff": "{model} is switched off in the Assistant's Models list — choose another model",
+    "allModelsOff": "Every model is switched off in the Assistant's Models list"
+  },
   "automationApproval": {
     "account": {
       "unknown": "The account it runs in is not known.",
@@ -14626,6 +14701,17 @@
       "switchLabel": "Run {name} on schedule",
       "pause": "Pause",
       "resume": "Resume"
+    },
+    "modelOff": {
+      "flag": "Model switched off: {model}",
+      "title": "{model} is switched off {place}.",
+      "runs": "This schedule still runs on it.",
+      "runsWhenActive": "This schedule is paused; once it is active again, it runs on it.",
+      "fixOwn": "Pick another model here, or switch it on again there.",
+      "fixGroup": "It comes from the group “{name}”: pick another model here or in that group, or switch it on again there.",
+      "fixTemplate": "It comes from the automation “{name}”: pick another model here or in that automation, or switch it on again there.",
+      "placeAssistant": "in the Assistant's Models list",
+      "placeOpencode": "in Settings → OpenCode"
     },
     "detail": {
       "runs": "Runs",
@@ -15044,6 +15130,36 @@
     "profileById": "profile {id}",
     "dismiss": "Dismiss"
   },
+  "cliCompat": {
+    "label": "A command-line tool stopped working with SynaBun after an update",
+    "title": "{tool} {version} does not work with this SynaBun.",
+    "titleNoVersion": "The installed {tool} does not work with this SynaBun.",
+    "held": "Nothing new starts on it until it passes the check. What is already running goes on, and its model lists show what the last working version reported.",
+    "errorTitle": "What the check found",
+    "fixTitle": "How to go back",
+    "fixCommands": "To go back to {tool} {version}, which passed the check (installed with {method}), run in a terminal:",
+    "fixNone": "No earlier {tool} that passed the check is on record. Install an earlier version, or choose another {tool} in Settings → Executable paths.",
+    "recheck": "Check again",
+    "checking": "Checking…",
+    "dismiss": "Dismiss",
+    "banner": "{tool} {version} stopped working with SynaBun after an update. New runs on it are refused; Settings → Executable paths shows how to go back.",
+    "bannerNoVersion": "{tool} stopped working with SynaBun after an update. New runs on it are refused; Settings → Executable paths shows how to go back.",
+    "rowLabel": "{tool} check",
+    "badgePass": "Works",
+    "badgeFail": "Does not work",
+    "badgeChecking": "Checking",
+    "badgeUnknown": "Not checked yet",
+    "badgeOff": "Off",
+    "rowPass": "{tool} {version} passed the check on {date} at {time}.",
+    "rowPassToday": "{tool} {version} passed the check today at {time}.",
+    "rowFail": "{tool} {version} failed the check: {error}",
+    "rowChecking": "Starting {tool} in a throwaway home to see that it still works with SynaBun.",
+    "rowUnknown": "{tool} has not been checked yet. It is checked when its file changes and when you ask.",
+    "rowOff": "The check after an update is switched off (SYNABUN_CLI_COMPAT=off).",
+    "rowWarning": "It passed with a note: {warning}",
+    "rowHelp": "After every update of the tool, SynaBun starts it once the way it does for real work, in a throwaway home with no account, and moves to the new version only when that works.",
+    "errorRequest": "The check could not be asked for: {message}"
+  },
   "ownerAuthority": {
     "peerUnavailable": "SynaBun could not check which program sent this ({reason}), so it refused to act as the owner. Reload the page to try again. If it keeps happening, start SynaBun outside any sandbox, or turn this check off with SYNABUN_PEER_IDENTITY=off in ~/.synabun/.env and restart SynaBun.",
     "proxyRefused": "Your browser reaches SynaBun through {name} (pid {pid}), a proxy or relay, so SynaBun can't tell it is you and refused this. Let the browser connect directly: add localhost and 127.0.0.1 to the proxy's bypass list (macOS: System Settings › Network › your network › Details › Proxies › Bypass proxy settings for these Hosts & Domains; or the list in the proxy app or browser extension), or turn the proxy off for SynaBun, then reload."
@@ -15088,7 +15204,8 @@
     "future": "Applies to future runtimes. Running sessions keep their own tools.",
     "servers": "Your other MCP servers",
     "agentAccess": "Agents may use it",
-    "agentAccessHelp": "Applies to task workers and automations on Codex, OpenCode and Claude, including FleetView, plus the OpenCode tools picker. Other sessions you drive keep their servers.",
+    "agentAccessDefault": "Available for dispatch. The Assistant uses its own settings. Switch off to block access, or off and on to include this server in new Assistant sessions.",
+    "agentAccessHelp": "Switch off to block this server for the Assistant, workers and automations. Switch on to include it in a new Assistant session. A worker still needs a dispatch grant. Ordinary panels keep their settings.",
     "loadFailed": "Could not load the tool catalog. Try again.",
     "saveFailed": "Could not save the tool list. Try again.",
     "saved": "Default tools saved.",

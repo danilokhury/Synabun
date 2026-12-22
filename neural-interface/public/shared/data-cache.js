@@ -52,6 +52,8 @@ export function createDataCache(name, {
   const entries = new Map();     // key → { value, at, stale }
   const inflight = new Map();    // key → promise
   const generations = new Map(); // key → bumped by invalidate(): a request begun before it is not kept
+  const dues = new Map();        // key → bumped by markStale(): a request begun before it is kept as stale
+  const latest = new Map();      // key → the request begun last (a superseded one hands its waiters that one's answer)
   const listeners = new Set();
   const restored = new Set();    // keys looked up in sessionStorage already
 
@@ -90,10 +92,10 @@ export function createDataCache(name, {
     }
   }
 
-  function store(key, value) {
+  function store(key, value, { stale = false } = {}) {
     const previous = entries.get(key);
     const same = !!previous && equals(previous.value, value);
-    const entry = { value: same ? previous.value : value, at: now(), stale: false };
+    const entry = { value: same ? previous.value : value, at: now(), stale };
     entries.set(key, entry);
     save(key, entry);
     if (!same) notify(key, entry.value, previous?.value);
@@ -107,16 +109,25 @@ export function createDataCache(name, {
   function request(key, force) {
     if (inflight.has(key)) return inflight.get(key);
     const generation = generations.get(key) || 0;
+    const due = dues.get(key) || 0;
     const job = (async () => {
-      try {
-        const value = await load(key, { force });
-        if (ok(value, key) && (generations.get(key) || 0) === generation) return { value: store(key, value), kept: true };
-        return { value, kept: false };
-      } finally {
-        if (inflight.get(key) === job) inflight.delete(key);
+      let value;
+      let failure = null;
+      try { value = await load(key, { force }); } catch (err) { failure = err; }
+      if (inflight.get(key) === job) inflight.delete(key);
+      // Superseded (a change asked again while this ran): its waiters get the newer request's answer, and its own
+      // answer, from before the change, is never kept. Only if the newer one fails do they get this one.
+      const newer = latest.get(key);
+      if (newer && newer !== job) {
+        try { return await newer; } catch { if (failure) throw failure; return { value, kept: false }; }
       }
+      if (failure) throw failure;
+      if (!ok(value, key) || (generations.get(key) || 0) !== generation) return { value, kept: false };
+      // Begun before a markStale: kept, but still due (asked for again on the next read).
+      return { value: store(key, value, { stale: (dues.get(key) || 0) !== due }), kept: true };
     })();
     inflight.set(key, job);
+    latest.set(key, job);
     return job;
   }
 
@@ -162,14 +173,23 @@ export function createDataCache(name, {
     },
     /** Keep an answer obtained elsewhere (a save that returned the new state). */
     set(key = '', value) { const id = String(key); if (ok(value, id)) store(id, value); },
-    /** The answer is due: still given, asked for again on the next read (`refetch`: now). */
+    /**
+     * The answer is due: still given, asked for again on the next read (`refetch`: now). A request already running
+     * began before the change: with `refetch` its answer is not kept and its waiters get the new request's answer;
+     * without, its answer is kept but stays due.
+     */
     markStale(key = null, { refetch = false } = {}) {
-      const ids = key === null ? [...entries.keys()] : [String(key)];
+      const ids = key === null ? [...new Set([...entries.keys(), ...inflight.keys()])] : [String(key)];
       for (const id of ids) {
         restore(id);
         const entry = entries.get(id);
         if (entry) entry.stale = true;
-        if (refetch) request(id, false).catch(() => {});
+        // Without `refetch` a request already running still answers its waiters, and its answer stays due.
+        dues.set(id, (dues.get(id) || 0) + 1);
+        if (!refetch) continue;
+        // A request already running is not joined by later reads; its waiters get this new one's answer (request).
+        inflight.delete(id);
+        request(id, false).catch(() => {});
       }
     },
     /** Drop the answer: the next read waits for a new one; a request already running is not kept (`refetch`: ask now). */

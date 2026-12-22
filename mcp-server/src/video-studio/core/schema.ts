@@ -13,21 +13,43 @@ export function readStudioJson(relative: string): unknown {
 type Rule = {
   $ref?: string; type?: string | string[]; const?: unknown; enum?: unknown[];
   oneOf?: Rule[]; anyOf?: Rule[]; minimum?: number; maximum?: number; exclusiveMinimum?: number;
-  minLength?: number; pattern?: string; items?: Rule; uniqueItems?: boolean; propertyNames?: Rule;
+  minLength?: number; pattern?: string; items?: Rule | false; uniqueItems?: boolean; propertyNames?: Rule;
   properties?: Record<string, Rule>; additionalProperties?: boolean | Rule; required?: string[];
 };
 
 const schema = readStudioJson('./project.schema.json') as Rule & { $defs: Record<string, Rule> };
+
+// Keep the legacy reader strict without copying the entire manifest schema.
+// Remove the v2 fields from both the allowed and required sets before validating v1.
+function legacySchema() {
+  const v1 = structuredClone(schema);
+  function omit(rule: Rule, ...names: string[]) {
+    for (const name of names) delete rule.properties![name];
+    rule.required = rule.required?.filter(name => !names.includes(name));
+  }
+  v1.properties!.schemaVersion = { const: 1 };
+  omit(v1, 'versions', 'editRevision', 'repairs', 'fixes');
+  const defs = v1.$defs;
+  omit(defs.budget, 'maxFixAttemptsPerShot');
+  omit(defs.overlay, 'kind');
+  omit(defs.shotSource.oneOf![0], 'assetId');
+  const guide = defs.styleBible.properties!.styleGuide.oneOf![1];
+  omit(guide, 'fonts', 'logos', 'theme', 'takenAt');
+  guide.required = ['projectPath'];
+  defs.studioCode.enum = ['BUDGET_DOES_NOT_FIT', 'GATE_OPEN', 'FFMPEG_MISSING', 'FFMPEG_LACKS', 'revision_conflict'];
+  return v1;
+}
+const v1 = legacySchema();
 
 export function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) &&
     [null, Object.prototype].includes(Object.getPrototypeOf(value));
 }
 
-function problem(rule: Rule, value: unknown, path: string): string | undefined {
-  if (rule.$ref) return problem(schema.$defs[rule.$ref.split('/').pop()!], value, path);
-  if (rule.oneOf && rule.oneOf.filter(r => !problem(r, value, path)).length !== 1) return path;
-  if (rule.anyOf && !rule.anyOf.some(r => !problem(r, value, path))) return path;
+function problem(rule: Rule, value: unknown, path: string, defs: Record<string, Rule>): string | undefined {
+  if (rule.$ref) return problem(defs[rule.$ref.split('/').pop()!], value, path, defs);
+  if (rule.oneOf && rule.oneOf.filter(r => !problem(r, value, path, defs)).length !== 1) return path;
+  if (rule.anyOf && !rule.anyOf.some(r => !problem(r, value, path, defs))) return path;
   if (Object.hasOwn(rule, 'const') && rule.const !== value) return path;
   if (rule.enum && !rule.enum.includes(value)) return path;
   const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
@@ -37,9 +59,10 @@ function problem(rule: Rule, value: unknown, path: string): string | undefined {
     value > (rule.maximum ?? Infinity) || value <= (rule.exclusiveMinimum ?? -Infinity))) return path;
   if (typeof value === 'string' && (value.length < (rule.minLength ?? 0) || (rule.pattern && !new RegExp(rule.pattern).test(value)))) return path;
   if (Array.isArray(value)) {
+    if (rule.items === false && value.length) return path;
     if (rule.uniqueItems && new Set(value.map(v => JSON.stringify(v))).size !== value.length) return path;
     if (rule.items) for (const [i, item] of value.entries()) {
-      const error = problem(rule.items, item, path + '[' + i + ']');
+      const error = problem(rule.items, item, path + '[' + i + ']', defs);
       if (error) return error;
     }
   }
@@ -48,11 +71,11 @@ function problem(rule: Rule, value: unknown, path: string): string | undefined {
     for (const key of rule.required ?? []) if (!Object.hasOwn(value, key)) return path + '.' + key;
     for (const [key, item] of Object.entries(value)) {
       const field = path + '.' + key;
-      if (rule.propertyNames && problem(rule.propertyNames, key, field)) return field;
+      if (rule.propertyNames && problem(rule.propertyNames, key, field, defs)) return field;
       const child = rule.properties && Object.hasOwn(rule.properties, key) ? rule.properties[key] : rule.additionalProperties;
       if (child === false) return field;
       if (typeof child === 'object') {
-        const error = problem(child, item, field);
+        const error = problem(child, item, field, defs);
         if (error) return error;
       }
     }
@@ -60,7 +83,8 @@ function problem(rule: Rule, value: unknown, path: string): string | undefined {
 }
 
 export function validateManifest(value: unknown): void {
-  const invalid = problem(schema, value, 'project');
+  const root = isObject(value) && value.schemaVersion === 1 ? v1 : schema;
+  const invalid = problem(root, value, 'project', root.$defs);
   if (invalid) throw Object.assign(new Error('Invalid manifest field ' + invalid), { status: 400 });
 }
 

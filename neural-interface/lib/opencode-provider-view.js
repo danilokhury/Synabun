@@ -26,6 +26,47 @@ function providersOf(data) {
   return data?.all && typeof data.all === 'object' ? Object.values(data.all) : [];
 }
 
+/**
+ * Whether a provider list is the serve's own list, or the answer of a serve that has not loaded it yet.
+ *
+ * An OpenCode 2 serve answers its health check (/api/info) before it has loaded a location's catalog, and until then
+ * /api/provider, /api/model and /api/integration answer 200 with empty lists (measured on 2.6.4, 2026-12-18: the
+ * first read of a location after a start is always empty, the lists arrive some hundred milliseconds to seconds
+ * later with `integration.updated`, `provider.updated` and `model.updated`). A loaded serve always lists something:
+ * the integrations of the catalog it ships with are there with no account at all (`all` holds every provider and
+ * every integration, connected or not). So an answer with nothing in `all` is "not loaded yet", never "this
+ * OpenCode has no models": it is not kept, not announced and not taken for a list. "Nothing connected" is a loaded
+ * list whose `connected` is empty.
+ */
+export function providerCatalogLoaded(data) {
+  return isProviderCatalog(data) && providersOf(data).length > 0;
+}
+
+/**
+ * The same question of the compact view, whose `all` holds the connected providers only: `total` is the size of the
+ * whole catalog it was made from. (A compact view from before `total` existed is taken as loaded.)
+ */
+export function compactCatalogLoaded(compact) {
+  if (!isProviderCatalog(compact)) return false;
+  if (compact.total === undefined) return true;
+  return Number(compact.total) > 0 || providersOf(compact).length > 0;
+}
+
+/**
+ * The events of an OpenCode serve after which its provider list is read again. Every name any OpenCode 2 has used
+ * for it stays listed: 2.6 announces a loaded or changed catalog as `provider.updated` / `model.updated` /
+ * `integration.updated` and no longer as `catalog.updated`, and sends `models-dev.refreshed` only when it fetched the
+ * catalog anew (measured on 2.6.4, 2026-12-18). public/shared/ocp-v2/ocp-v2-status-logic.js keeps the same list for
+ * the panel (PROVIDER_CATALOG_EVENTS there; tests/opencode-provider-loaded.test.mjs compares the two).
+ */
+export const PROVIDER_CATALOG_EVENTS = Object.freeze([
+  'catalog.updated', 'models-dev.refreshed', 'provider.updated', 'model.updated', 'integration.updated', 'integration.connection.updated',
+]);
+export function isProviderCatalogEvent(eventType) {
+  const type = String(eventType || '');
+  return PROVIDER_CATALOG_EVENTS.includes(type) || type.startsWith('integration.');
+}
+
 function slimModel(model, providerId = null, modelId = null) {
   if (!model || typeof model !== 'object') return model;
   const out = {};

@@ -132,7 +132,9 @@ export function createCodexBrain({ session, sink, deps = {}, persona = '' } = {}
       translator.handle(packet);
     },
   });
-  deps.handleCodexSkinWebSocket(socket, { assistantPersona: persona });
+  deps.handleCodexSkinWebSocket(socket, { assistantPersona: persona,
+    ...(deps.inventory ? { inventory: deps.inventory, assistantCwd: brain.cwd || deps.PACKAGE_ROOT } : {}),
+  });
   const send = (message) => socket.receive({ ...message, sessionId: ownerSessionId, connectionEpoch });
   // A query: busy from before it is sent (a refusal may come back at once) until its turn ends or Codex refuses it.
   const sendQuery = (message) => {

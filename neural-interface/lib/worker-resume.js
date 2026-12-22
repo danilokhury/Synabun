@@ -188,6 +188,27 @@ export function processCommandLine(pid, { platform = process.platform, run = exe
 }
 
 /**
+ * The keys a Codex worker's app-server has named its run by on its command line:
+ *   mcp_servers.SynaBun.env.SYNABUN_TERMINAL_SESSION=<run id>   the SynaBun MCP server's pin, a key of Codex's own
+ *                                                              configuration: what every worker is started with
+ *   synabun_worker_run=<run id>                                 the marker of 2026-10-27 to 2026-12-18, which Codex
+ *                                                              0.179.0 refuses (an unknown -c key); still read, so
+ *                                                              an app-server an earlier SynaBun left on an older
+ *                                                              Codex is found
+ * The value may be quoted and the quotes escaped (a Windows command line): KEY="id", KEY=\"id\", KEY=id.
+ */
+const CODEX_RUN_KEYS = Object.freeze(['mcp_servers.SynaBun.env.SYNABUN_TERMINAL_SESSION', 'synabun_worker_run']);
+const escapeRegExp = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Whether a command line is a Codex app-server that names `runId` as its run (never another run's, never by a prefix). */
+export function isCodexWorkerCommand(command, runId) {
+  const text = String(command || '');
+  if (!runId || !/(?:^|[\s"'])app-server(?:[\s"']|$)/.test(text)) return false;
+  const id = escapeRegExp(runId);
+  return CODEX_RUN_KEYS.some((key) => new RegExp(`${escapeRegExp(key)}=[\\\\"']*${id}(?![A-Za-z0-9_-])`).test(text));
+}
+
+/**
  * A run's own Claude Code CLI: started by the Agent SDK (stream-json both ways) with the run's id in its SynaBun MCP
  * headers (X-Synabun-Terminal). Anything else with the pid is left alone.
  */
@@ -195,7 +216,7 @@ export function isRunCliCommand(command, runId) {
   const text = String(command || '');
   return !!runId && text.includes(String(runId)) && (
     (text.includes('--input-format') && text.includes('stream-json'))
-    || (text.includes('app-server') && text.includes('synabun_worker_run='))
+    || isCodexWorkerCommand(text, runId)
     // Antigravity: `agy acp --gemini-dir <data home>/runtime/antigravity/homes/run-<run id>-…` (lib/antigravity/home.js).
     || (/\sacp(?:\s|$)/.test(text) && text.includes('--gemini-dir') && /[\\/]antigravity[\\/]homes[\\/]run-/.test(text))
   );

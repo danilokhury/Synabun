@@ -1,4 +1,5 @@
 import { migrateStoredTools } from './tool-list-storage.js';
+import { opencodeModelEnabled, opencodeVisibilityKnown, opencodeVisibilityState } from './ocp-hidden-models.js';
 import { dropdownHTML, setDropdownItems, setDropdownValue, wireDropdowns } from './cc-dropdown.js';
 import { configureToolPickerTranslation, toolPickerHTML, readToolPicker, updateToolPicker, taskToolHost as strictToolHost, toolWord } from './tool-list-picker.js';
 // ═══════════════════════════════════════════
@@ -21,6 +22,7 @@ import {
 import {
   CLI_PROFILES,
   ensureModelsForProfile,
+  onOpencodeModelsChange,
   fetchToolCatalog,
   getCachedToolCatalog,
   fetchCodexAccounts,
@@ -231,6 +233,13 @@ const ICON_KEYS = Object.keys(AS_ICONS).filter(k => !['back','forward','down','c
 
 const _modelLoadRequests = new Set();
 const _modelLoadAttempts = new Set();
+// The models switched off in Assistant → Models (GET /api/assistant/hidden-models), per provider; null = not known, and
+// then nothing is hidden or marked. Only the template editor reads them (OpenCode's list is ocp-hidden-models.js's).
+// switched-off-models.js decides; it loads with the studio's data (the boot budget has no room for it).
+let _offLists = null;
+let _offListsSeq = 0;
+let _switches = null;
+let _switchesLoad = null;
 
 // Persistent launch preferences (remembered across launches in session)
 let _launchProfile = migrateProviderId(storage.getItem('as-launch-profile') || 'claude-code');
@@ -945,8 +954,10 @@ function showLaunchInline(params) {
   const models = automationModels(profile, _launchModel);
   const defaultModel = models.find(m => m.tier === 'default') || models[0];
   const currentModel = _launchModel && models.some(m => modelMatchesSelector(m, _launchModel)) ? _launchModel : modelSelectorValue(defaultModel);
-  _launchModel = currentModel || null;
-  storage.setItem('as-launch-model', _launchModel || '');
+  if (profile !== 'opencode' || opencodeVisibilityKnown()) {
+    _launchModel = currentModel || null;
+    storage.setItem('as-launch-model', _launchModel || '');
+  }
 
   const iterCount = params.iterations || 10;
   const timeCount = params.maxMinutes || 30;
@@ -1089,8 +1100,10 @@ function showLaunchInline(params) {
         return;
       }
       if (!list.length) _modelLoadRequests.delete(loadKey);
+      if (profile === 'opencode' && !opencodeVisibilityKnown()) return;
       const def = list.find(m => m.tier === 'default') || list[0];
-      if (!_launchModel || !list.some(m => modelMatchesSelector(m, _launchModel))) {
+      const keepUnavailable = profile === 'opencode' && !!_launchModel && !opencodeModelEnabled(_launchModel);
+      if (!_launchModel || (!keepUnavailable && !list.some(m => modelMatchesSelector(m, _launchModel)))) {
         _launchModel = modelSelectorValue(def) || null;
         storage.setItem('as-launch-model', _launchModel);
         setLaunchContextMode('default');
@@ -1132,7 +1145,8 @@ if (typeof document !== 'undefined') {
 function dynamicModelEmptyText(profileId) {
   const loaded = dynamicModelLoadStarted(profileId);
   if (profileId === 'opencode') {
-    return loaded
+    if (opencodeVisibilityState() === 'unavailable') return t('assistant.brain.opencodeUnavailable');
+    return loaded && opencodeVisibilityKnown()
       ? 'No OpenCode models found — start OpenCode or connect a provider in Settings → OpenCode.'
       : 'Loading OpenCode models...';
   }
@@ -1158,7 +1172,28 @@ function preserveSavedDynamicModel(profileId, models, selectedModel) {
   selectedModel = normalizeAutomationSelection(profileId, selectedModel).model;
   if (!isDynamicModelProfile(profileId) || !selectedModel) return models;
   if (models.some(m => m.id === selectedModel)) return models;
+  // A saved OpenCode model that is switched off stays what is selected, marked, so nothing launches or saves another
+  // one in its place; while the switches are not known yet it is kept as saved (a save never writes none).
+  if (profileId === 'opencode' && opencodeVisibilityKnown() && !opencodeModelEnabled(selectedModel)) {
+    return [{ id: selectedModel, label: selectedModel, desc: UNAVAILABLE_MODEL_DESC, unavailable: true }, ...models];
+  }
   return [{ id: selectedModel, label: selectedModel, desc: 'Saved selection' }, ...models];
+}
+
+const UNAVAILABLE_MODEL_DESC = 'Unavailable — choose another';
+
+/** Nothing to choose in the template editor's model dropdown: every model is switched off, or there is none. */
+function templateModelEmptyText(profileId) {
+  const allOff = profileId !== 'opencode' && _offLists?.[profileId] && getModelsForProfile(profileId, _selected?.codexAccountId || 'default').length;
+  return allOff ? t('automationStudio.allModelsOff') : dynamicModelEmptyText(profileId);
+}
+
+/** The template editor's model entries (cc-dropdown.js): an unavailable saved model is shown and kept, never offered. */
+function templateModelEntries(profileId, models, selectedId) {
+  if (!models.length) return [opt('', templateModelEmptyText(profileId), true)];
+  return models.map(m => (m.unavailable
+    ? { ...opt(m.id, `${m.id} (unavailable — choose another)`, modelMatchesSelector(m, selectedId)), disabled: true }
+    : opt(modelSelectorValue(m), m.desc ? `${m.label} \u2014 ${m.desc}` : m.label, modelMatchesSelector(m, selectedId))));
 }
 
 function automationModels(profileId, selectedModel = null, accountId = _launchAccount) {
@@ -1166,14 +1201,55 @@ function automationModels(profileId, selectedModel = null, accountId = _launchAc
     automationModelOptions(profileId, getModelsForProfile(profileId, accountId)), selectedModel);
 }
 
-function automationContextEntries(profileId, model, mode, accountId = _launchAccount) {
+/**
+ * The template editor's models: without the ones switched off in Assistant → Models (every context version of them, a
+ * model with a usable one stays), the selected one kept on top and marked, as preserveSavedDynamicModel does for
+ * OpenCode's. `mode` is the context of the selection.
+ */
+function templateModels(profileId, selectedModel, mode, accountId) {
+  const models = automationModels(profileId, selectedModel, accountId);
+  const kept = normalizeAutomationSelection(profileId, selectedModel).model;
+  const isOff = (m) => templateVersions(profileId, m.id, m.id === kept ? mode : null, accountId).allOff;
+  const saved = models.find(m => m.id === kept && isOff(m));
+  const offered = models.filter(m => !isOff(m));
+  return saved ? [{ ...saved, desc: UNAVAILABLE_MODEL_DESC, unavailable: true }, ...offered] : offered;
+}
+
+/** The context a template was saved at; null: it names no model and no context, so the filled-in model's first usable one is taken. */
+function savedContextOf(template) {
+  if (!template?.model) return template?.contextMode && template.contextMode !== 'default' ? template.contextMode : null;
+  return template.contextMode || normalizeAutomationSelection(template.profile || 'claude-code', template.model).contextMode || 'default';
+}
+
+/** Which context versions of `model` are switched off in Assistant → Models (switched-off-models.js contextVersions). */
+function templateVersions(profileId, model, mode, accountId) {
+  if (!_switches || !_offLists || profileId === 'opencode') return { off: [], usable: [], allOff: false };
+  return _switches.contextVersions(profileId, model, getModelsForProfile(profileId, accountId), _offLists, mode);
+}
+
+function automationContextEntries(profileId, model, mode, accountId = _launchAccount, { disableUnavailable = false } = {}) {
   const choices = automationContextOptions(profileId, model, getModelsForProfile(profileId, accountId));
   const selected = mode || 'default';
   const entries = choices.map((choice) => opt(choice.id, choice.label, selected === choice.id));
   if (!choices.some((choice) => choice.id === selected)) {
-    entries.push(opt(selected, `${selected} (unavailable — choose another)`, true));
+    const entry = opt(selected, `${selected} (unavailable — choose another)`, true);
+    entries.push(disableUnavailable ? { ...entry, disabled: true } : entry);
   }
   return entries;
+}
+
+/**
+ * The template editor's context entries (cc-dropdown.js): an unavailable or switched-off saved context is shown and
+ * kept, never offered. `mode` null: the model was just chosen, so its first usable version is taken. While every
+ * version is off the Model row carries the mark, and the context is only shown.
+ */
+function templateContextEntries(profileId, model, mode, accountId) {
+  const { off, usable, allOff } = templateVersions(profileId, model, mode, accountId);
+  const selected = mode || usable[0] || 'default';
+  const entries = automationContextEntries(profileId, model, selected, accountId, { disableUnavailable: true });
+  if (allOff) return entries.filter((entry) => entry.value === selected);
+  return entries.map((entry) => (off.includes(entry.value)
+    ? { ...entry, label: `${entry.value} (unavailable — choose another)`, disabled: true } : entry));
 }
 
 function renderAutomationContextSelect(profileId, model, mode, id, accountId = _launchAccount) {
@@ -1186,25 +1262,95 @@ function automationContextAvailable(profileId, model, mode, accountId = _launchA
 }
 
 function automationModelAvailable(profileId, model, accountId = _launchAccount) {
+  if (profileId === 'opencode' && model) return opencodeModelEnabled(model);
   if (profileId !== 'codex' || !model) return true;
   const models = getModelsForProfile('codex', accountId);
   return !models.length || models.some((entry) => entry.id === model);
+}
+
+/** Why `model` cannot run (a toast), or null. */
+function automationModelRefusal(profileId, model, accountId = _launchAccount) {
+  if (automationModelAvailable(profileId, model, accountId)) return null;
+  if (profileId !== 'opencode') return 'This model is unavailable for the selected account';
+  if (opencodeVisibilityState() === 'unavailable') return t('assistant.brain.opencodeUnavailable');
+  return opencodeVisibilityKnown()
+    ? `${model} is switched off in Settings \u2192 OpenCode \u2014 choose another model`
+    : 'OpenCode models are still loading \u2014 try again in a moment';
+}
+
+/** Why the template editor cannot save a model the user chose (a toast), or null. */
+function templateModelRefusal(profileId, model, mode, accountId) {
+  return automationModelRefusal(profileId, model, accountId)
+    || (model && templateVersions(profileId, model, mode, accountId).allOff ? t('automationStudio.modelOff', { model }) : null);
+}
+
+function loadSwitchesModule() {
+  _switchesLoad ||= import('./switched-off-models.js')
+    .then((mod) => { _switches = mod; return mod; })
+    .catch(() => { _switchesLoad = null; return null; });
+  return _switchesLoad;
+}
+
+/** The Assistant's lists of switched-off models; a failure or a refusal (a guest) leaves them unknown. */
+async function loadSwitchedOffModels() {
+  const seq = ++_offListsSeq;
+  const answer = (async () => {
+    try {
+      const res = await fetch('/api/assistant/hidden-models');
+      return res.ok ? await res.json().catch(() => null) : null;
+    } catch { return null; }
+  })();
+  const [mod, data] = await Promise.all([loadSwitchesModule(), answer]);
+  if (!mod || seq !== _offListsSeq) return; // a broadcast or a later answer came first
+  _offLists = mod.assistantListsFrom(data);
+  refreshTemplateSwitches();
+}
+
+/** A model switched on or off (Assistant → Models, here or in another window): the broadcast carries every list. */
+function applySwitchedOffBroadcast(msg) {
+  if (_switches && msg?.providers && typeof msg.providers === 'object') {
+    _offListsSeq += 1; // an answer still on its way is older than this
+    _offLists = _switches.assistantListsFrom({ ok: true, providers: msg.providers });
+    refreshTemplateSwitches();
+  } else if (_panel) loadSwitchedOffModels();
+}
+
+/** The open template editor's Model and Context follow the lists; nothing else in it is touched. */
+function refreshTemplateSwitches() {
+  const profile = $('as-f-profile')?.value;
+  if (profile && profile !== 'opencode') $('as-f-model')?.refreshSwitches?.();
 }
 
 function setLaunchContextMode(mode = 'default') {
   _launchContextMode = mode;
   storage.setItem('as-launch-context-mode', mode);
 }
-function renderModelChips(profileId, selectedModel) {
+// Update the model controls without replacing an in-progress launch or template.
+onOpencodeModelsChange(() => {
+  const box = $('as-launch-models');
+  if (box && _launchProfile === 'opencode') {
+    box.innerHTML = renderModelChips('opencode', _launchModel);
+    wireModelChips(box.closest('.as-launch-inline') || box);
+  }
+  const timer = $('as-qt-models');
+  if (_launchProfile === 'opencode' && timer) {
+    timer.innerHTML = renderModelChips('opencode', _launchModel, true);
+    wireTimerModels();
+  }
+  const model = $('as-f-model');
+  if (model && $('as-f-profile')?.value === 'opencode') model.refreshModels?.();
+});
+
+function renderModelChips(profileId, selectedModel, timer = false) {
   const models = automationModels(profileId, selectedModel);
   if (!models.length) {
     return `<span class="as-launch-no-models">${_escLaunch(dynamicModelEmptyText(profileId))}</span>`;
   }
   if (models.length > LAUNCH_CHIP_MAX) {
-    return renderLaunchSelect('model', models, selectedModel, { groupByDesc: profileId === 'opencode' });
+    return renderLaunchSelect(timer ? 'qt-model' : 'model', models, selectedModel, { groupByDesc: profileId === 'opencode' });
   }
   return models.map(m => `
-    <button class="as-launch-model${modelMatchesSelector(m, selectedModel) ? ' active' : ''}${m.tier ? ` as-launch-model--${m.tier}` : ''}" data-model="${_escLaunch(modelSelectorValue(m))}">
+    <button class="as-launch-model${modelMatchesSelector(m, selectedModel) ? ' active' : ''}${m.tier ? ` as-launch-model--${m.tier}` : ''}${m.unavailable ? ' as-launch-mode--disabled' : ''}"${timer ? ' data-action="qt-model"' : ''} data-model="${_escLaunch(modelSelectorValue(m))}"${unavailableAttrs(m)}>
       <span class="as-launch-model-name">${_escLaunch(m.label)}</span>
       <span class="as-launch-model-desc">${_escLaunch(m.desc)}</span>
     </button>
@@ -1216,6 +1362,11 @@ function refreshManualContext(root) {
   if (!field) return;
   field.innerHTML = `<label class="as-launch-label" id="as-launch-context-label">Context</label>${renderAutomationContextSelect(_launchProfile, _launchModel, _launchContextMode, 'as-launch-context')}`;
   field.querySelector('input')?.addEventListener('change', (event) => setLaunchContextMode(event.target.value));
+}
+
+/** A kept model that is switched off (preserveSavedDynamicModel): shown as the selection, greyed, never a choice. */
+function unavailableAttrs(m) {
+  return m?.unavailable ? ` disabled aria-disabled="true" title="${_escLaunch(UNAVAILABLE_MODEL_DESC)}"` : '';
 }
 
 function _escLaunch(s) {
@@ -1239,7 +1390,7 @@ function renderLaunchSelect(type, options, selectedId, opts = {}) {
 
   const searchFor = o => esc(((o.label || '') + ' ' + (o.desc || '')).toLowerCase());
   const renderOpt = o => `
-    <button class="as-launch-select-option${modelSelectorValue(o) === selValue ? ' active' : ''}${o.tier ? ` as-launch-select-option--${o.tier}` : ''}" type="button" data-value="${esc(modelSelectorValue(o))}" data-search="${searchFor(o)}">
+    <button class="as-launch-select-option${modelSelectorValue(o) === selValue ? ' active' : ''}${o.tier ? ` as-launch-select-option--${o.tier}` : ''}${o.unavailable ? ' as-launch-mode--disabled' : ''}" type="button" data-value="${esc(modelSelectorValue(o))}" data-search="${searchFor(o)}"${unavailableAttrs(o)}>
       <span class="as-launch-select-opt-name">${esc(o.label)}</span>
       ${o.desc && !grouped ? `<span class="as-launch-select-opt-desc">${esc(o.desc)}</span>` : ''}
     </button>`;
@@ -1512,8 +1663,9 @@ function closeLaunchInline() {
 
 async function confirmLaunch() {
   if (!_pendingLaunchParams) return;
-  if (!automationModelAvailable(_launchProfile, _launchModel)) {
-    showToast('This model is unavailable for the selected account');
+  const modelRefusal = automationModelRefusal(_launchProfile, _launchModel);
+  if (modelRefusal) {
+    showToast(modelRefusal);
     return;
   }
   if (!automationContextAvailable(_launchProfile, _launchModel, _launchContextMode)) {
@@ -1728,6 +1880,9 @@ function buildTemplateCommand(template) {
 export function initAutomationStudio() {
   // Launch: the studio's lists are read once the page has painted (launch-prefetch.js), so the first open paints at once.
   registerLaunchPrefetch('automation-studio', prefetchAutomationStudio, { order: 72 });
+  on('sync:assistant:hidden-models-changed', applySwitchedOffBroadcast);
+  // The sync socket is back: what was switched while it was away was not told.
+  on('session:info', () => { if (_panel) loadSwitchedOffModels(); });
   on('automations:open', (opts) => openPanel(opts || {}));
   on('automations:open-wizard', () => { openPanel(); });
   on('automations:import', () => { openPanel().then(() => triggerImport()); });
@@ -2427,6 +2582,7 @@ async function promptCreateFolder() {
 // ═══════════════════════════════════════════
 
 async function loadData() {
+  void loadSwitchedOffModels();
   _launchTools = await migrateStoredTools(storage, 'as-launch-tools', 'as-launch-mcp-profile');
   await fetchToolCatalog();
   // One round trip for the three lists (they were asked one after another), then the agents.
@@ -2803,10 +2959,10 @@ function buildDetailMeta(t, isPreset) {
   const disabled = isPreset ? 'disabled readonly' : '';
   const tProfile = t.profile || 'claude-code';
   const templateAccountId = t.codexAccountId || 'default';
-  let tModelsList = automationModels(tProfile, t.model, templateAccountId);
+  const tSavedContext = savedContextOf(t);
+  let tModelsList = templateModels(tProfile, t.model, tSavedContext, templateAccountId);
   const tDefaultModel = tModelsList.find(m => m.tier === 'default') || tModelsList[0];
   const tModel = (t.model && tModelsList.some(m => modelMatchesSelector(m, t.model))) ? normalizeAutomationSelection(tProfile, t.model).model : (modelSelectorValue(tDefaultModel) || '');
-  const tContextMode = t.contextMode || normalizeAutomationSelection(tProfile, t.model).contextMode || 'default';
   const tEffort = t.effort || 'off';
   const tTools = t.tools ?? null;
   return `
@@ -2900,13 +3056,11 @@ function buildDetailMeta(t, isPreset) {
           </div>
           <div class="as-runtime-field">
             <label id="as-f-model-label">Model</label>
-            ${dropdownHTML('as-f-model', tModelsList.length
-                ? tModelsList.map(m => opt(modelSelectorValue(m), m.desc ? `${m.label} \u2014 ${m.desc}` : m.label, modelMatchesSelector(m, tModel)))
-                : [opt('', dynamicModelEmptyText(tProfile), true)], { classes: 'as-select', labelledBy: 'as-f-model-label' })}
+            ${dropdownHTML('as-f-model', templateModelEntries(tProfile, tModelsList, tModel), { classes: 'as-select', labelledBy: 'as-f-model-label' })}
           </div>
           <div class="as-runtime-field">
             <label id="as-f-context-label">Context</label>
-            ${renderAutomationContextSelect(tProfile, tModel, tContextMode, 'as-f-context', templateAccountId)}
+            ${dropdownHTML('as-f-context', templateContextEntries(tProfile, tModel, tSavedContext, templateAccountId), { classes: 'as-select', labelledBy: 'as-f-context-label' })}
           </div>
           <div class="as-runtime-field" id="as-f-effort-field" style="${profileSupportsEffort(tProfile) ? '' : 'display:none'}">
             <label id="as-f-effort-label">Think</label>
@@ -3132,16 +3286,30 @@ function wireLaunchDefaults(isPreset) {
 
   const renderModelOptions = (profileId, preferredId) => {
     if (!modelSel) return;
-    const models = automationModels(profileId, preferredId, templateAccountId);
+    const models = templateModels(profileId, preferredId, preferredId ? contextSel?.value : null, templateAccountId);
     const def = models.find(m => m.tier === 'default') || models[0];
     const selectedId = preferredId && models.some(m => modelMatchesSelector(m, preferredId)) ? preferredId : modelSelectorValue(def);
-    setDropdownItems(modelSel, models.length
-      ? models.map(m => opt(modelSelectorValue(m), m.desc ? `${m.label} \u2014 ${m.desc}` : m.label, modelMatchesSelector(m, selectedId)))
-      : [opt('', dynamicModelEmptyText(profileId), true)]);
+    setDropdownItems(modelSel, templateModelEntries(profileId, models, selectedId));
   };
 
+  if (modelSel) modelSel.refreshModels = () => renderModelOptions(profileSel.value, modelSel.value || _selected?.model);
+
+  // `mode` null: the first usable version of the model (templateContextEntries).
   const renderContextOptions = (mode = contextSel?.value || 'default') => {
-    if (contextSel) setDropdownItems(contextSel, automationContextEntries(profileSel.value, modelSel?.value, mode, templateAccountId));
+    if (contextSel) setDropdownItems(contextSel, templateContextEntries(profileSel.value, modelSel?.value, mode, templateAccountId));
+  };
+
+  // While the model is only what the editor filled in (none saved, or the CLI was just changed), it and its context
+  // are picked again once the lists are known; a saved or chosen one is kept, marked when it is switched off.
+  let filledIn = !_selected?.model;
+  let filledContext = filledIn ? savedContextOf(_selected) : null;
+  let filledKnowing = !!_offLists?.[profileSel.value];
+  if (modelSel) modelSel.refreshSwitches = () => {
+    const profileId = profileSel.value;
+    const pickAgain = filledIn && !filledKnowing && !!_offLists?.[profileId];
+    if (pickAgain) filledKnowing = true;
+    renderModelOptions(profileId, pickAgain ? null : modelSel.value || null);
+    renderContextOptions(pickAgain ? filledContext : undefined);
   };
 
   const renderEffortOptions = (profileId, preferredId) => {
@@ -3160,15 +3328,18 @@ function wireLaunchDefaults(isPreset) {
     ensureModelsForProfile(profileId, false, templateAccountId).then((list) => {
       if (!list.length) _modelLoadRequests.delete(key);
       if (profileSel.value !== profileId) return;
-      renderModelOptions(profileId, preferredId);
-      renderContextOptions();
+      renderModelOptions(profileId, filledIn && profileId !== 'opencode' ? null : preferredId);
+      renderContextOptions(filledIn ? filledContext : undefined);
     });
   };
 
   profileSel.addEventListener('change', () => {
     const profileId = profileSel.value;
+    filledIn = true;
+    filledContext = null;
+    filledKnowing = !!_offLists?.[profileId];
     renderModelOptions(profileId, null);
-    renderContextOptions('default');
+    renderContextOptions(null);
     refreshDynamicModelOptionsIfNeeded(profileId, null);
     renderEffortOptions(profileId, 'off');
     if (effortField) effortField.style.display = profileSupportsEffort(profileId) ? '' : 'none';
@@ -3179,16 +3350,17 @@ function wireLaunchDefaults(isPreset) {
   });
 
   modelSel?.addEventListener('change', () => {
-    renderContextOptions('default');
+    filledIn = false;
+    renderContextOptions(null);
     if (!isPreset) markDirty();
   });
-  contextSel?.addEventListener('change', () => { if (!isPreset) markDirty(); });
+  contextSel?.addEventListener('change', () => { filledIn = false; if (!isPreset) markDirty(); });
   mcpSel?.addEventListener('change', () => { if (!isPreset) markDirty(); });
 
   void loadToolOptions();
   renderEffortOptions(profileSel.value, effortSel?.value || 'off');
   if (effortField) effortField.style.display = profileSupportsEffort(profileSel.value) ? '' : 'none';
-  refreshDynamicModelOptionsIfNeeded(profileSel.value, modelSel?.value || null);
+  refreshDynamicModelOptionsIfNeeded(profileSel.value, modelSel?.value || (profileSel.value === 'opencode' ? _selected?.model : null));
 }
 
 function resetDirty() {
@@ -3229,10 +3401,18 @@ async function saveCurrentTemplate() {
 
   if (!name) { showToast('Name is required'); return; }
   if (!task) { showToast('Task description is required'); return; }
-  if (!automationModelAvailable(profile || 'claude-code', model, _selected?.codexAccountId || 'default')) {
-    showToast('This model is unavailable for the selected account'); return;
-  }
-  if (!automationContextAvailable(profile || 'claude-code', model, contextMode, _selected?.codexAccountId || 'default')) {
+  // A template's own saved model is kept as it is, switched off or not: only a model the user chose is checked.
+  const savedProfile = _selected.profile || 'claude-code';
+  const savedSelection = normalizeAutomationSelection(savedProfile, _selected.model);
+  const templateAccountId = _selected.codexAccountId || 'default';
+  const savedModel = (profile || 'claude-code') === savedProfile && !!savedSelection.model
+    && normalizeAutomationSelection(savedProfile, model).model === savedSelection.model;
+  const modelRefusal = savedModel ? null : templateModelRefusal(profile || 'claude-code', model, contextMode, templateAccountId);
+  if (modelRefusal) { showToast(modelRefusal); return; }
+  // Likewise its own saved context, while its CLI and model are the saved ones: only a context the user's choices made is checked.
+  const savedContext = savedModel && contextMode === savedContextOf(_selected);
+  if (!savedContext && (!automationContextAvailable(profile || 'claude-code', model, contextMode, templateAccountId)
+    || templateVersions(profile || 'claude-code', model, contextMode, templateAccountId).off.includes(contextMode))) {
     showToast('This context window is unavailable for the selected model'); return;
   }
 
@@ -4484,7 +4664,7 @@ async function handlePanelClick(e) {
       const qtProfile = _launchProfile || 'claude-code';
       const qtModel = _launchModel || null;
       const qtContextMode = $('as-qt-context')?.value || _launchContextMode;
-      if (!automationModelAvailable(qtProfile, qtModel)) { showToast('This model is unavailable for the selected account'); break; }
+      { const refusal = automationModelRefusal(qtProfile, qtModel); if (refusal) { showToast(refusal); break; } }
       if (!automationContextAvailable(qtProfile, qtModel, qtContextMode)) { showToast('This context window is unavailable for the selected model and account'); break; }
       const qtBrowser = !!$('as-qt-browser')?.checked;
       const qtEffort = normalizeEffortForProfile(qtProfile, _launchEffort) || undefined;
@@ -4513,7 +4693,7 @@ async function handlePanelClick(e) {
       const qtProfile = _launchProfile || 'claude-code';
       const qtModel = _launchModel || null;
       const qtContextMode = $('as-qt-context')?.value || _launchContextMode;
-      if (!automationModelAvailable(qtProfile, qtModel)) { showToast('This model is unavailable for the selected account'); break; }
+      { const refusal = automationModelRefusal(qtProfile, qtModel); if (refusal) { showToast(refusal); break; } }
       if (!automationContextAvailable(qtProfile, qtModel, qtContextMode)) { showToast('This context window is unavailable for the selected model and account'); break; }
       const qtBrowser = !!$('as-qt-browser')?.checked;
       const qtEffort = normalizeEffortForProfile(qtProfile, _launchEffort) || undefined;
@@ -4842,8 +5022,8 @@ function renderSchedulesMain() {
     _modelLoadAttempts.add(qtProfile);
     _modelLoadRequests.add(loadKey);
     ensureModelsForProfile(qtProfile, false, _launchAccount).then((list) => {
-      if (!list.length) _modelLoadRequests.delete(loadKey);
-      if ((_launchProfile || 'claude-code') === qtProfile) renderSchedulesMain();
+      if (!list.length && qtProfile !== 'opencode') _modelLoadRequests.delete(loadKey);
+      if ((_launchProfile || 'claude-code') === qtProfile && qtProfile !== 'opencode') renderSchedulesMain();
     });
   }
 
@@ -4854,16 +5034,7 @@ function renderSchedulesMain() {
     </button>
   `).join('');
 
-  const qtModelChips = qtModels.length
-    ? (qtModels.length > LAUNCH_CHIP_MAX
-        ? renderLaunchSelect('qt-model', qtModels, qtCurrentModel, { groupByDesc: qtProfile === 'opencode' })
-        : qtModels.map(m => `
-        <button class="as-launch-model${modelMatchesSelector(m, qtCurrentModel) ? ' active' : ''}${m.tier ? ` as-launch-model--${m.tier}` : ''}" data-action="qt-model" data-model="${_escLaunch(modelSelectorValue(m))}">
-          <span class="as-launch-model-name">${_escLaunch(m.label)}</span>
-          <span class="as-launch-model-desc">${_escLaunch(m.desc)}</span>
-        </button>
-      `).join(''))
-    : `<span class="as-launch-no-models">${esc(dynamicModelEmptyText(qtProfile))}</span>`;
+  const qtModelChips = renderModelChips(qtProfile, qtCurrentModel, true);
 
   const qtEffortChips = getEffortLevelsForProfile(qtProfile).map(e => `
     <button class="as-launch-effort${e.id === _launchEffort ? ' active' : ''}${e.tier ? ` as-launch-effort--${e.tier}` : ''}" data-action="qt-effort" data-effort="${e.id}">
@@ -5029,6 +5200,11 @@ function renderSchedulesMain() {
     });
   }
 
+  wireTimerModels();
+  $('as-qt-context')?.addEventListener('change', (event) => setLaunchContextMode(event.target.value));
+}
+
+function wireTimerModels() {
   // Wire qt-model dropdown (when model list is long enough to render as select)
   const qtModelsBox = $('as-qt-models');
   if (qtModelsBox) {
@@ -5040,7 +5216,6 @@ function renderSchedulesMain() {
       if (contextSelect) setDropdownItems(contextSelect, automationContextEntries(_launchProfile, _launchModel, _launchContextMode));
     });
   }
-  $('as-qt-context')?.addEventListener('change', (event) => setLaunchContextMode(event.target.value));
 }
 
 function renderScheduleEditorMain() {

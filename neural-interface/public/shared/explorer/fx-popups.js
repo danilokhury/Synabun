@@ -361,9 +361,10 @@ export function openPreviewCard({ panel, row, label, name, detail, imageUrl = nu
  * @param {string} o.confirmLabel @param {string} o.cancelLabel
  * @param {string} [o.altLabel] a third answer between the two
  * @param {boolean} [o.danger] the confirm button removes something: it is not where the keyboard starts
+ * @param {boolean} [o.topmost] asked from a window that is above the explorer's questions (Settings)
  * @returns {Promise<'confirm' | 'alt' | null>} null: given up (also when another question took its place)
  */
-export function confirmDialog({ title, lines, confirmLabel, cancelLabel, altLabel = '', danger = false }) {
+export function confirmDialog({ title, lines, confirmLabel, cancelLabel, altLabel = '', danger = false, topmost = false }) {
   return new Promise((resolve) => {
     closeFlyout({ refocus: false });
     // A question that is still open is given up through its own way out: its listeners go and its caller hears
@@ -375,7 +376,7 @@ export function confirmDialog({ title, lines, confirmLabel, cancelLabel, altLabe
     const before = earlier?.before || document.activeElement;
     const overlay = document.createElement('div');
     overlay.id = 'fe-dialog';
-    overlay.className = 'fe-modal-overlay';
+    overlay.className = `fe-modal-overlay${topmost ? ' fe-modal-overlay--top' : ''}`;
     const modal = document.createElement('div');
     modal.className = `fe-modal${danger ? '' : ' fe-modal--plain'}`;
     modal.setAttribute('role', 'alertdialog');
@@ -441,6 +442,8 @@ export function confirmDialog({ title, lines, confirmLabel, cancelLabel, altLabe
     const handle = { before, giveUp: () => done(null, { replaced: true }) };
     _dialog = handle;
     overlay.addEventListener('pointerdown', (event) => { if (event.target === overlay) done(null); });
+    // That press would then take the keyboard from where it was just given back.
+    overlay.addEventListener('mousedown', (event) => { if (event.target === overlay) event.preventDefault(); });
     for (const type of KEY_EVENTS) window.addEventListener(type, keys, true);
     document.body.appendChild(overlay);
     requestAnimationFrame(() => overlay.classList.add('fe-modal-overlay--in'));

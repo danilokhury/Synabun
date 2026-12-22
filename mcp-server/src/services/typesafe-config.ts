@@ -70,7 +70,7 @@ export interface SurfaceMeta {
 /** What the Judgments tab shows beside each toggle. Fallbacks are the exact heuristics that run when a surface is off. */
 export const SURFACE_META: Record<SurfaceName, SurfaceMeta> = {
   'relations': { label: 'Relations', description: 'How each indexed memory relates to its nearest neighbours: duplicate, conflict, related or unrelated.', fallback: '0.92 cosine cutoff plus the negation-word regex' },
-  'importance-kind': { label: 'Importance & kind', description: 'Long-term importance band and record kind at index time. Importance is recorded, and applied only when the bench-gated toggle is on.', fallback: 'kind from the category-name regex; importance stays the writer\'s' },
+  'importance-kind': { label: 'Importance & kind', description: 'Long-term importance band and record kind at index time. Importance is recorded, and applied only when the bench-gated toggle is on; it never lowers a memory at 8 or higher.', fallback: 'kind from the category-name regex; importance stays the writer\'s' },
   'historical-query': { label: 'Historical query', description: 'Whether a recall asks about the past, so superseded memories are included. Asked only when a superseded memory is among the candidates.', fallback: '/history|previous|old|antes|anterior/i' },
   'rerank': { label: 'Rerank', description: 'Reorders a recall shortlist by judged relevance: recall with rerank:true (the greeting boot directive asks for it only when the greeting is on), the prompt auto-recall hook and the Assistant\'s per-turn recall, which also drop memories below the relevance floor.', fallback: 'fusion order; cosine ≥ 0.4 decides what is injected', budgetMs: 3000 },
   'prompt-urgency': { label: 'Prompt urgency', description: 'How much searching memory would change the reply to a new prompt (UserPromptSubmit hook and the Assistant\'s per-turn recall, which skips or trims the injected memories by it).', fallback: 'Tier 1/2/3 regex ladder plus the non-English check (the Assistant: its skip regex)', budgetMs: 3000 },
@@ -199,7 +199,7 @@ export interface TypeSafeConfig {
   defaultTimeoutMs: number;
   costPerMillionInput: number;
   costPerMillionOutput: number;
-  /** Default off; refused while benchRunAt is null. */
+  /** Default off; refused while benchRunAt is null. Never lowers a memory at PROTECTED_IMPORTANCE or above (importance-rule.ts). */
   applyJudgedImportance: boolean;
   applyMinConfidence: number;
   backfillConcurrency: number;

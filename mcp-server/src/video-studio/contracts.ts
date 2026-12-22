@@ -54,6 +54,7 @@ export const LOCAL_ID_PATTERNS = {
   coverage: /^cv_[0-9a-z]{1,32}$/,
   reference: /^ref_[0-9a-z_-]{1,48}$/,
   overlay: /^ov_[0-9a-z]{1,32}$/,
+  version: /^ver_[0-9a-z]{1,32}$/,
   sheet: /^sht_[0-9a-z]{1,32}$/,
 } as const;
 
@@ -93,6 +94,14 @@ export const STUDIO_CODES = [
   'FFMPEG_MISSING',
   'FFMPEG_LACKS',
   'revision_conflict',
+  'CHEAPER_FIX_AVAILABLE',
+  'FIX_NOT_APPROVED',
+  'EDIT_HAS_CHANGES',
+  'LAYER_INVALID',
+  'REPAIR_UNSUPPORTED',
+  'REPAIR_FAILED',
+  'REPAIR_OUT_OF_RANGE',
+  'VERSION_NOT_FOUND',
 ] as const;
 
 /** PLAN.md → The planner, P2, P4, Contracts → Manifest schema. */
@@ -507,7 +516,7 @@ export interface SurfaceMap {
 /** The `schema` value of a manifest. PLAN.md → Contracts → Manifest schema. */
 export const PROJECT_SCHEMA = 'synabun.video-studio.project';
 /** PLAN.md → Contracts → Manifest schema (`schemaVersion`). */
-export const PROJECT_SCHEMA_VERSION = 1;
+export const PROJECT_SCHEMA_VERSION = 2;
 
 /** PLAN.md → P4 (the three modes); D12, D21. */
 export type Mode = 'manual' | 'assisted' | 'auto';
@@ -523,6 +532,7 @@ export interface Budget {
   maxWindows: number;
   maxCredits: number;
   maxAttemptsPerClip: number;
+  maxFixAttemptsPerShot?: number;
 }
 
 /** D23's defaults. PLAN.md → Decision log D23. */
@@ -531,6 +541,7 @@ export const DEFAULT_BUDGET_MAX_WINDOWS = 2;
 export const DEFAULT_BUDGET_MAX_CREDITS = 200;
 /** PLAN.md → The planner, step 6 (`maxAttemptsPerClip`). */
 export const DEFAULT_MAX_ATTEMPTS_PER_CLIP = 3;
+export const DEFAULT_MAX_FIX_ATTEMPTS_PER_SHOT = 2;
 /** PLAN.md → Contracts → Manifest schema. */
 export const DEFAULT_BUDGET: Readonly<Budget> = Object.freeze({
   maxPercentOfWindow: 100,
@@ -604,6 +615,18 @@ export interface StyleBible {
   styleGuide?: { projectPath: string; font?: string; colors?: Record<string, string>; revision?: number } | null;
 }
 
+/** EDIT-FLOW-PLAN §3.3. Migration preserves the legacy font and colours. */
+export interface StyleGuideSnapshot {
+  projectPath: string;
+  revision: number;
+  takenAt: string;
+  font?: string;
+  fonts: Record<string, never>;
+  colors: Record<string, string>;
+  theme: 'light' | 'dark';
+  logos: never[];
+}
+
 /** The arc of a storyboard. PLAN.md → Transcript → plan mapping, row 7; P5 `storyboard.md`. */
 export const SCENE_KINDS = ['establishing', 'close-up-front', 'close-up-behind', 'product', 'action', 'reveal', 'other'] as const;
 /** PLAN.md → Contracts → Manifest schema (`scenes[].kind`). */
@@ -670,7 +693,7 @@ export interface StillMotion {
 
 /** What a shot shows. PLAN.md → Contracts → Manifest schema (`shots[].source`). */
 export type ShotSource =
-  | { kind: 'segment'; clipId: string; segmentId: string }
+  | { kind: 'segment'; clipId: string; segmentId: string; assetId?: AssetId }
   | { kind: 'still'; assetId: AssetId; motion?: StillMotion };
 
 /** PLAN.md → Contracts → Manifest schema (`shots[].status`). `fallback`: the still stands in until the segment is approved (P4 clips gate). */
@@ -749,6 +772,7 @@ export type OverlayPosition = 'center' | 'top' | 'bottom' | 'lower-third';
 
 /** PLAN.md → Contracts → Manifest schema (`overlays[]`). */
 export interface Overlay {
+  kind?: 'text';
   id: string;
   text: string;
   style: OverlayStyle;
@@ -887,9 +911,8 @@ export interface Render {
 }
 
 /** The manifest, `project.json`. PLAN.md → Contracts → Manifest schema. */
-export interface VideoProject {
+interface ProjectFields {
   schema: typeof PROJECT_SCHEMA;
-  schemaVersion: typeof PROJECT_SCHEMA_VERSION;
   id: ProjectId;
   revision: number;
   title: string;
@@ -911,6 +934,23 @@ export interface VideoProject {
   gates: Gate[];
   renders: Render[];
 }
+
+export interface VideoProjectV1 extends ProjectFields {
+  schemaVersion: 1;
+}
+
+/** Libraries and mirror fields. E1 only accepts empty repair and fix libraries. */
+export interface VideoProjectV2 extends ProjectFields {
+  schemaVersion: typeof PROJECT_SCHEMA_VERSION;
+  settings: ProjectSettings & { budget: Budget & { maxFixAttemptsPerShot: number } };
+  styleBible: StyleBible & { styleGuide?: StyleGuideSnapshot | null };
+  overlays: Array<Overlay & { kind: 'text' }>;
+  repairs: never[];
+  fixes: never[];
+  versions: EditVersion[];
+  editRevision?: number;
+}
+export type VideoProject = VideoProjectV1 | VideoProjectV2;
 
 // ─── Jobs and the ledger ─────────────────────────────────────────────────────
 
@@ -1056,7 +1096,36 @@ export interface PlannerOutput {
 // ─── The edit (EDL) ──────────────────────────────────────────────────────────
 
 /** PLAN.md → P2 (`edit/edl.ts`: tracks video, overlay, music, narration). */
-export type EdlTrackId = 'video' | 'overlay' | 'music' | 'narration';
+export type EdlTrackId = 'video' | 'overlay' | 'music' | 'narration' | 'caption';
+
+/** Whole-shot trims in [-1, 1]. Zero is neutral. */
+export interface ShotGrade {
+  exposure?: number;
+  contrast?: number;
+  saturation?: number;
+  warmth?: number;
+}
+
+export const FIX_RUNGS = ['edit', 'layer', 'repair', 'regenerate'] as const;
+export type FixRung = (typeof FIX_RUNGS)[number];
+
+export interface EdlChange {
+  rung: FixRung | 'build' | 'restore';
+  fixId?: string;
+  shotIds: string[];
+  summary: string;
+  by: 'owner' | 'agent';
+  from?: number;
+}
+
+export interface EditVersion {
+  id: string;
+  label: string;
+  edlRevision: number;
+  renderId?: string;
+  approved?: { at: string; by: GateDecidedBy } | null;
+  createdAt: string;
+}
 
 /** How a shot meets the next. PLAN.md → P2 → ffmpeg command shapes 4 and 5. */
 export type EdlTransition = { kind: 'cut' } | { kind: 'fade' | 'fadeblack'; frames: number };
@@ -1071,10 +1140,12 @@ export interface EdlVideoEvent {
   /** For a segment: the frame in the conformed clip where it starts. */
   sourceInFrame?: number;
   transitionOut?: EdlTransition;
+  grade?: ShotGrade;
 }
 
 /** A text overlay event, in frames. PLAN.md → P2 (`edit/edl.ts`, `edit/overlays.ts`). */
 export interface EdlOverlayEvent {
+  kind?: 'text';
   id: string;
   overlayId: string;
   startFrame: number;
@@ -1097,14 +1168,16 @@ export interface EdlAudioEvent {
 }
 
 /**
- * The edit: `edl.json` (the last 20 kept as `edl.<n>.json`). Every cut on a beat, no gap, no overlap.
+ * The edit: `edl.json`. Every cut on a beat, no gap, no overlap.
  * PLAN.md → Architecture → Where a project lives; P2 (`edit/edl.ts`).
  */
 export interface Edl {
   schema: 'synabun.video-studio.edl';
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   projectId: ProjectId;
   revision: number;
+  parent?: number | null;
+  change?: EdlChange;
   fps: number;
   width: number;
   height: number;
@@ -1115,9 +1188,20 @@ export interface Edl {
     overlay: EdlOverlayEvent[];
     music: EdlAudioEvent[];
     narration: EdlAudioEvent[];
+    caption?: never[];
   };
   endCard?: EndCard | null;
   createdAt: string;
+}
+
+export interface EdlV2 extends Edl {
+  schemaVersion: 2;
+  parent: number | null;
+  tracks: Pick<Edl['tracks'], 'music' | 'narration'> & {
+    video: Array<EdlVideoEvent & { source: ShotSource & { assetId: AssetId } }>;
+    overlay: Array<EdlOverlayEvent & { kind: 'text' }>;
+    caption: never[];
+  };
 }
 
 // ─── Limits that cross slices ────────────────────────────────────────────────
@@ -1141,7 +1225,7 @@ export const VIDEO_STUDIO_LIMITS = Object.freeze({
   pacingJitterSeconds: 10,
   /** P1 → Details → Pacing: failures in a row that stop a surface's queue. */
   failuresInARow: 3,
-  /** Architecture → Where a project lives: EDL revisions kept. */
+  /** Legacy v1 store counts archived files only. */
   edlHistory: 20,
   /** P2 → Notes on the render. */
   ffmpegMaxInputs: 8,
@@ -1149,3 +1233,6 @@ export const VIDEO_STUDIO_LIMITS = Object.freeze({
   loudnessLufs: -14,
   truePeakDb: -1,
 });
+
+/** EDIT-FLOW-PLAN §6.1. Includes the current revision, plus older named or rendered revisions. */
+export const VIDEO_STUDIO_LIMITS_V2 = Object.freeze({ ...VIDEO_STUDIO_LIMITS, edlHistory: 200 });

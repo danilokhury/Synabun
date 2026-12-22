@@ -126,10 +126,80 @@ export function codexTitleFailure(error) {
   return new Error(`codex exec failed (${status})${said}`);
 }
 
+/**
+ * Whether `codex exec` refused one of its arguments: an option its parser does not know ("unexpected argument"), a
+ * value it does not take, or a `-c` key that is not Codex's own ("unknown configuration field", Codex 0.179.0).
+ */
+export function codexArgumentRefused(error) {
+  return /unexpected argument|unrecognized (?:argument|option)|wasn't expected|unknown configuration field|unknown (?:option|flag)|invalid value (?:'[^']*' )?for '-/i
+    .test(String(error?.stderr || ''));
+}
+
+/** The answer of a title run: the agent message of `--json` / `--experimental-json`, else what it printed on stdout. */
+function codexTitleText(stdout, jsonOutput) {
+  const text = extractCodexText(stdout);
+  if (text || jsonOutput) return text;
+  return String(stdout || '').trim();
+}
+
+/**
+ * The argument list of a `codex exec` title run, chosen from what SynaBun's check of the installed Codex recorded
+ * (lib/cli-compat/probes.js CODEX_FLAGS / CODEX_CONFIG_KEYS, read through `deps.codexCapability(name)`: true, false,
+ * or null when nothing is known yet). An optional argument is passed unless the check found it refused; with no
+ * check on record that is every one of them, as before. `lean` leaves every optional argument out (the one retry
+ * after a refusal). `--ephemeral` and `--sandbox read-only` are never left out: without them a title run would be
+ * kept in the account's Codex history or could write, so a Codex that refuses either gets no title run at all.
+ *   → { args, jsonOutput } or { skip: '<why>' }
+ */
+export function codexTitleArgs(input = {}, deps = {}, { lean = false } = {}) {
+  const known = (name) => {
+    try {
+      const value = typeof deps.codexCapability === 'function' ? deps.codexCapability(name) : null;
+      return typeof value === 'boolean' ? value : null;
+    } catch { return null; }
+  };
+  const takes = (name) => !lean && known(name) !== false;
+  for (const guard of ['--ephemeral', '--sandbox']) {
+    if (known(`flag.exec.${guard}`) === false) return { skip: `this Codex does not take "codex exec ${guard}", which a title run needs` };
+  }
+  const args = ['exec', '--ephemeral'];
+  if (takes('flag.exec.--skip-git-repo-check')) args.push('--skip-git-repo-check');
+  if (takes('flag.exec.--ignore-rules')) args.push('--ignore-rules');
+  args.push('--sandbox', 'read-only');
+  if (takes('flag.exec.--color')) args.push('--color', 'never');
+  // The events on stdout: `--json`, or the name it had before (`--experimental-json`); else the plain answer.
+  let jsonOutput = false;
+  if (takes('flag.exec.--json')) { args.push('--json'); jsonOutput = true; } else if (!lean && known('flag.exec.--experimental-json') === true) { args.push('--experimental-json'); jsonOutput = true; }
+  // The Windows sandbox the Admin sandbox setting allows (lib/agent-sandbox-elevation.js): required on Windows, so
+  // kept by a lean run too (a Codex that refuses it fails SynaBun's check as a whole).
+  args.push(...(typeof deps.codexConfigArgs === 'function' ? deps.codexConfigArgs() : []));
+  if (input.cwd) args.push('-C', input.cwd);
+  if (input.model) args.push('-m', input.model);
+  const effort = codexReasoningEffort(input.effort);
+  if (effort && takes('config.model_reasoning_effort')) args.push('-c', `model_reasoning_effort="${effort}"`);
+  return { args, jsonOutput };
+}
+
 async function generateCodexTitle(input, deps) {
   if (typeof deps.execFile !== 'function' || typeof deps.getCodexBin !== 'function') {
     throw new Error('Codex title runner is unavailable');
   }
+  const full = codexTitleArgs(input, deps);
+  if (full.skip) throw new Error(full.skip);
+  try {
+    return codexTitleText(await runCodexTitle(full.args, input, deps), full.jsonOutput);
+  } catch (error) {
+    // An update of Codex that dropped an optional flag or key the check has not seen yet: asked once more with none
+    // of them; a second failure is the caller's deterministic title.
+    if (!error?.argumentRefused) throw error;
+    const lean = codexTitleArgs(input, deps, { lean: true });
+    if (lean.skip || lean.args.join('\0') === full.args.join('\0')) throw error;
+    deps.log?.(`[session-title] codex refused an optional argument (${error.message}); asking once more without the optional ones`);
+    return codexTitleText(await runCodexTitle(lean.args, input, deps), lean.jsonOutput);
+  }
+}
+
+async function runCodexTitle(args, input, deps) {
   // The prompt goes in on stdin, which is then ended, as the Codex SDK does,
   // never as an argument. `codex exec` reads stdin whenever it is not a
   // terminal: given a prompt argument it waits for stdin to end to add it to
@@ -137,16 +207,6 @@ async function generateCodexTitle(input, deps) {
   // every title request until its timeout, whose error message then carried
   // the whole command line (the person's prompt) into the server log. Windows
   // also limits a command line to 32,767 characters.
-  const args = [
-    'exec', '--ephemeral', '--skip-git-repo-check', '--ignore-rules',
-    '--sandbox', 'read-only', '--color', 'never', '--json',
-    // The Windows sandbox the Admin sandbox setting allows (lib/agent-sandbox-elevation.js).
-    ...(typeof deps.codexConfigArgs === 'function' ? deps.codexConfigArgs() : []),
-  ];
-  if (input.cwd) args.push('-C', input.cwd);
-  if (input.model) args.push('-m', input.model);
-  const effort = codexReasoningEffort(input.effort);
-  if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
   let env = {
     ...(deps.env || process.env),
     CODEX_HOME: deps.getCodexAccountHome?.(input.accountId || 'default'),
@@ -178,8 +238,8 @@ async function generateCodexTitle(input, deps) {
     throw new Error(`codex exec could not be given the prompt (${error?.code || 'stdin'})`);
   }
   const { result, error } = await settled;
-  if (error) throw codexTitleFailure(error);
-  return extractCodexText(result?.stdout);
+  if (error) throw Object.assign(codexTitleFailure(error), { argumentRefused: codexArgumentRefused(error) });
+  return String(result?.stdout || '');
 }
 
 async function generateOpenCodeTitle(input, deps) {

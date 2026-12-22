@@ -5,7 +5,7 @@
 // ids, so new models start enabled. The server (/api/opencode/hidden-models,
 // lib/opencode-hidden-models.js) is the source of truth, so every window and
 // origin and the Assistant's router agree. localStorage `ocp-hidden-models`
-// stays as the synchronous mirror the OpenCode pickers read; a mirror change
+// stays as the Settings mirror; a mirror change
 // fires the document event `ocp-hidden-models-changed`.
 //
 // A click is saved as a difference, never as this window's whole list: the
@@ -38,10 +38,13 @@ export const HIDDEN_MODELS_SAVE_FAILED_EVENT = 'ocp-hidden-models-save-failed';
 const ENDPOINT = '/api/opencode/hidden-models';
 /** The waits before a change that was not taken is sent again (ms). */
 export const SAVE_RETRY_WAITS_MS = Object.freeze([400, 1500]);
+/** How long a read of the list may take. Without an end, a request that never answers would hold back every later read. */
+export const HIDDEN_MODELS_TIMEOUT_MS = 10_000;
 
 let _chain = Promise.resolve();
 let _pending = 0;
 let _hydrating = null;
+let _migrationRefused = false; // the server refused the one-time import (403: a guest): never sent again by this page
 let _canPatch = null; // null: not asked yet
 let _serverList = null; // the list of the server's newest answer
 let _serverVersion = -1; // its version,
@@ -50,6 +53,55 @@ let _acceptedSeq = 0; //    which request of this window it answered: an older a
 let _seq = 0; // requests of this window, in the order they were sent
 let _failed = null; // the failure of a change in the current run of writes
 let _preEdit = null; // the copy as it was before the current run of writes began: put back when nothing is known of the server
+
+// A mirror can be stale, missing, or already updated by another window. Only
+// a server answer can open the pickers. Hide immediately, show on confirmation.
+let selectorHidden = null;
+let selectorFailed = false; // the last read brought no usable list, and this window never had one
+const pendingHides = new Set();
+const listeners = new Set();
+
+export function onOpencodeVisibilityChange(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function publishVisibility() {
+  if (!_serverList) return;
+  const next = new Set([..._serverList, ...pendingHides].map(id => id.toLowerCase()));
+  if (selectorHidden && next.size === selectorHidden.size && [...next].every(id => selectorHidden.has(id))) return;
+  selectorHidden = next;
+  tellPickers();
+}
+
+function tellPickers() {
+  for (const listener of [...listeners]) {
+    try { listener(); } catch { /* independent pickers */ }
+  }
+}
+
+export function opencodeVisibilityKnown() { return selectorHidden !== null; }
+/**
+ * 'known', 'loading' or 'unavailable' (it could not be read: a picker says so instead of loading for ever). Stays
+ * 'unavailable' until a read brings the list; a picker asks again when it is opened (hydrateHiddenModels).
+ */
+export function opencodeVisibilityState() { return selectorHidden ? 'known' : selectorFailed ? 'unavailable' : 'loading'; }
+export function opencodeModelEnabled(id) {
+  if (!selectorHidden) return false;
+  const key = String(id || '').trim().toLowerCase();
+  return key.includes('/') ? !selectorHidden.has(key) : !hiddenModelMatch(key, selectorHidden);
+}
+export function selectorHiddenModels() { return selectorHidden && new Set(selectorHidden); }
+
+// The Assistant catalog, PATCH and sync message carry the store's revision.
+// A catalog from before revisions may fill a cold window only.
+export function acceptOpencodeVisibility(data) {
+  const ids = data?.providers?.opencode ?? data?.hidden?.opencode ?? data?.opencodeHidden;
+  const meta = data?.opencodeVisibility;
+  if (data?.ok === false || data?.hiddenUnknown?.opencode || !Array.isArray(ids) || (meta?.initialized === false && readMirror().length)) return;
+  if (_serverGeneration !== null && (finite(meta?.generation) === null || finite(meta?.version) === null)) return;
+  applyHiddenModels(ids, meta?.version, 0, meta?.generation);
+}
 
 function readMirror() {
   try {
@@ -89,11 +141,17 @@ export function applyHiddenChange(list, { hide = [], show = [] } = {}) {
   return [...next];
 }
 
-/** One request → { ok, status, data, seq, error, code, retryable }. Never throws. */
-async function call(method, body) {
+/** One request → { ok, status, data, seq, error, code, retryable }. Never throws. `timeoutMs`: given up after that long. */
+async function call(method, body, { timeoutMs = 0 } = {}) {
   const seq = (_seq += 1);
+  const ctrl = timeoutMs ? new AbortController() : null;
+  const timer = ctrl && setTimeout(() => ctrl.abort(new Error('timeout')), timeoutMs);
   try {
-    const res = await fetch(ENDPOINT, body === undefined ? { method } : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const res = await fetch(ENDPOINT, {
+      method,
+      ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+      ...(ctrl ? { signal: ctrl.signal } : {}),
+    });
     const data = await res.json().catch(() => null);
     if (res.ok && data?.ok) return { ok: true, status: res.status, data, seq };
     // A busy or restarting server is worth another try; a refusal (403, a bad id, an unreadable file, a 503 that
@@ -102,7 +160,7 @@ async function call(method, body) {
     return { ok: false, status: res.status, data, seq, error: data?.error || `HTTP ${res.status}`, code: data?.code || null, retryable };
   } catch (error) {
     return { ok: false, status: 0, data: null, seq, error: error?.message || 'network error', code: 'NETWORK', retryable: true };
-  }
+  } finally { clearTimeout(timer); }
 }
 
 const finite = (value) => (value !== undefined && value !== null && value !== '' && Number.isFinite(Number(value)) ? Number(value) : null);
@@ -117,7 +175,7 @@ const finite = (value) => (value !== undefined && value !== null && value !== ''
  * (`seq`), or a higher version of the list; a message with neither is taken as it comes.
  */
 function noteServer(data, seq = 0) {
-  if (!Array.isArray(data?.models)) return false;
+  if (data?.unknown || !Array.isArray(data?.models) || data.models.some(id => typeof id !== 'string' || !id.includes('/'))) return false;
   const version = finite(data.version);
   const generation = finite(data.generation);
   if (generation !== null && version !== null) {
@@ -130,6 +188,7 @@ function noteServer(data, seq = 0) {
   if (seq > _acceptedSeq) _acceptedSeq = seq;
   if (version !== null) _serverVersion = version;
   _serverList = data.models.map(String);
+  publishVisibility();
   if (Array.isArray(data.capabilities)) _canPatch = data.capabilities.includes('patch');
   return true;
 }
@@ -159,7 +218,7 @@ export function hiddenModelMatch(id, hidden = getHiddenModels()) {
  */
 export function applyHiddenModels(models, version = null, seq = 0, generation = null) {
   if (!Array.isArray(models)) return false;
-  noteServer({ models, version, generation }, seq);
+  if (!noteServer({ models, version, generation }, seq)) return false;
   if (_pending > 0) return false;
   const next = (_serverList || models).map(String);
   if (sameList(readMirror(), next)) return false;
@@ -203,6 +262,8 @@ export function changeHiddenModels({ hide = [], show = [], source = null } = {})
   if (_preEdit === null) _preEdit = readMirror();
   writeMirror(applyHiddenChange(readMirror(), change));
   _pending += 1;
+  for (const id of change.hide) pendingHides.add(id);
+  publishVisibility();
   const run = _chain.catch(() => null).then(async () => {
     let res = await sendChange(change);
     for (const ms of SAVE_RETRY_WAITS_MS) {
@@ -228,6 +289,8 @@ export function changeHiddenModels({ hide = [], show = [], source = null } = {})
       // before this run of changes, when one of them failed.
       const settled = _serverList || (failed ? _preEdit : null);
       _preEdit = null;
+      pendingHides.clear();
+      publishVisibility();
       if (settled && !sameList(readMirror(), settled)) { writeMirror(settled); notify(); }
     }
     if (failed && typeof document !== 'undefined') document.dispatchEvent(new CustomEvent(HIDDEN_MODELS_SAVE_FAILED_EVENT, { detail: failed }));
@@ -263,21 +326,31 @@ export function hydrateHiddenModels() {
   if (_hydrating) return _hydrating;
   _hydrating = (async () => {
     try {
-      const seen = await call('GET');
+      const seen = await call('GET', undefined, { timeoutMs: HIDDEN_MODELS_TIMEOUT_MS });
       if (!seen.ok) return getHiddenModels();
       const data = seen.data;
+      if (data.unknown || !Array.isArray(data.models)) return getHiddenModels();
       const local = readMirror();
       if (data.initialized === false && local.length && _pending === 0) {
-        const migrated = await call('PUT', { models: local, migrate: true, source: 'migration' });
-        if (migrated.ok && migrated.data?.models) applyHiddenModels(migrated.data.models, migrated.data.version, migrated.seq, migrated.data.generation);
+        // A refusal is asked once: a 403 (a guest) stays one. A failure (5xx, the network) may pass later.
+        const migrated = _migrationRefused ? { ok: false, status: 403 } : await call('PUT', { models: local, migrate: true, source: 'migration' }, { timeoutMs: HIDDEN_MODELS_TIMEOUT_MS });
+        if (!migrated.ok && migrated.status === 403) _migrationRefused = true;
+        if (migrated.ok && !migrated.data.unknown && migrated.data?.models) applyHiddenModels(migrated.data.models, migrated.data.version, migrated.seq, migrated.data.generation);
+        // Not taken (a guest, an error): this window still knows what to hide, the server's list and its own
+        // ids, so the pickers open. Nothing more is written to the server.
+        else applyHiddenModels([...new Set([...data.models.map(String), ...local.filter(id => id.includes('/'))])], data.version, seen.seq, data.generation);
       } else {
         // What this server can do is read from every answer of its own: a restart may have changed it.
         _canPatch = Array.isArray(data.capabilities) && data.capabilities.includes('patch');
-        applyHiddenModels(data.models || [], data.version, seen.seq, data.generation);
+        applyHiddenModels(data.models, data.version, seen.seq, data.generation);
       }
     } catch {}
     return getHiddenModels();
-  })().finally(() => { _hydrating = null; });
+  })().finally(() => {
+    _hydrating = null;
+    // Said once: a picker that asks again on every such message would otherwise never stop asking.
+    if (!selectorHidden && !selectorFailed) { selectorFailed = true; tellPickers(); }
+  });
   return _hydrating;
 }
 

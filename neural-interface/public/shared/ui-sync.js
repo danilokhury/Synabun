@@ -85,6 +85,8 @@ const SYNC_HANDLERS = {
   // A provider lists other models than before (CLI update, account change, OpenCode
   // provider connected): the same menus reload.
   'assistant:catalog-changed': (msg) => emit('sync:assistant:catalog-changed', msg),
+  // SynaBun's check of an updated Codex or OpenCode ended (lib/cli-compat/): cli-compat-watch.js asks what it found
+  'assistant:cli-compat-changed': (msg) => emit('sync:assistant:cli-compat-changed', msg),
 
   // Settings → Automation behavior switched in another window: an open Settings follows.
   'assistant:user-context-changed': (msg) => emit('sync:assistant:user-context-changed', msg),
@@ -139,6 +141,8 @@ const SYNC_HANDLERS = {
   'assistant:routing-changed':     (msg) => emit('sync:assistant:routing-changed', msg),
   // Admin sandbox (lib/agent-sandbox-setting.js): the one global value changed in some window
   'agents:admin-sandbox-changed':  (msg) => emit('sync:agents:admin-sandbox-changed', msg),
+  // Worker sandbox / Protect workers (lib/worker-guard-setting.js): the same, for the mode every new worker gets
+  'agents:worker-guard-changed':   (msg) => emit('sync:agents:worker-guard-changed', msg),
   // Skills Service (lib/skills/service.js): a skill, a revision, a review or an installation changed (owner only) —
   // the Studio reads its library again, Settings its chips, the Codex panel its skill hints
   'skills:changed':                (msg) => emit('sync:skills:changed', msg),

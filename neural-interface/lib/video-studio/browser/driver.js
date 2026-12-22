@@ -53,6 +53,7 @@ export function createBrowserDriver(options) {
     ) {
       throw Object.assign(new Error('Browser operation failed: ' + action), {
         code: reply?.code ?? 'OPERATION_FAILED',
+        operation: action,
       });
     }
     return reply;

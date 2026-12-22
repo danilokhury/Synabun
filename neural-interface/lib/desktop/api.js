@@ -11,13 +11,14 @@
 // Mounted with `app.use('/api/desktop', createDesktopApi({ desktop, isGuestRequest }))`.
 
 import { Router } from 'express';
+import { isAgentCall } from '../owner-authority.js';
 
 function send(res, result, fallbackStatus = 200) {
   if (result?.forbidden) return res.status(403).json(result);
   return res.status(fallbackStatus).json(result);
 }
 
-export function createDesktopApi({ desktop, isGuestRequest = () => false, log = () => {} } = {}) {
+export function createDesktopApi({ desktop, pageSession = null, isGuestRequest = () => false, log = () => {} } = {}) {
   if (!desktop) throw new Error('createDesktopApi requires the desktop service');
   const router = Router();
 
@@ -26,9 +27,9 @@ export function createDesktopApi({ desktop, isGuestRequest = () => false, log = 
     if (req.get('cf-connecting-ip')) return res.status(403).json({ ok: false, code: 'REMOTE_FORBIDDEN', error: 'Computer use is local only' });
     next();
   });
-  const hasAgentHeaders = (req) => !!(req.get('x-synabun-desktop-grant') || req.get('x-synabun-terminal') || req.get('x-synabun-role'));
   function uiOnly(req, res, next) {
-    if (hasAgentHeaders(req)) return res.status(403).json({ ok: false, code: 'UI_ONLY', error: 'This desktop control is reserved for the user.' });
+    if (isAgentCall(req)) return res.status(403).json({ ok: false, code: 'UI_ONLY', error: 'This desktop control is reserved for the user.' });
+    if (pageSession) return pageSession.require(req, res, next);
     next();
   }
   const grantOf = (req) => String(req.get('x-synabun-desktop-grant') || '').trim();
@@ -47,7 +48,7 @@ export function createDesktopApi({ desktop, isGuestRequest = () => false, log = 
   router.post('/stop', async (req, res) => {
     try {
       const body = req.body || {};
-      const result = await desktop.stop({ scope: body.scope || 'all', assistantSessionId: body.assistantSessionId || null, runId: body.runId || null, reason: body.reason || (hasAgentHeaders(req) ? 'agent' : 'user'), interrupt: body.interrupt !== false });
+      const result = await desktop.stop({ scope: body.scope || 'all', assistantSessionId: body.assistantSessionId || null, runId: body.runId || null, reason: body.reason || (isAgentCall(req) ? 'agent' : 'user'), interrupt: body.interrupt !== false });
       res.json({ ok: true, stopped: result });
     } catch (error) { res.status(500).json({ ok: false, error: error?.message || String(error) }); }
   });

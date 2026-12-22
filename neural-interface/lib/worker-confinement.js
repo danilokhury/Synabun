@@ -32,9 +32,15 @@
 // The setting (lib/worker-guard-setting.js; Settings → Automations → Automation behavior → Protect workers):
 //   enforce   (default) a call outside the capability is refused, with the reason in the run's transcript
 //   warn      the same calls are allowed, each noted in the transcript as a warning
-//   off       today's behaviour before this guard: Claude's read-only tool list, Codex's sandbox with the parent
-//             folder, OpenCode answering "always"
-// Capability "full" is never guarded whatever the setting.
+//   off       no sandbox: a workspace or full run has no SynaBun or provider file or network sandbox on any
+//             provider (no hook, no macOS sandbox, Codex in danger-full-access, OpenCode's asks allowed once)
+// Capability "full" is never guarded whatever the setting. Two things are not a sandbox and stay while it is off, as
+// a confinement with `sandbox: false` (mode 'off', enforced):
+//
+//   read-only     a run dispatched to change nothing still changes nothing, by the same rule on every provider; what
+//                 it reads and its network are open, and no macOS sandbox is put around it
+//   a team slice  still writes only the files its slice owns and only reads git (below); everything outside the
+//                 project, the network and privileged programs are open to it like to any other run
 //
 // Team slices (lib/teams/): a run that works one slice of a team is confined further, and always. Its working
 // directory is the slice's own worktree (<project>/.worktrees/<team>/<slice>), and of the project's files it
@@ -48,8 +54,9 @@
 //     slice's own branch; add, commit, stash, switch, push and the rest are refused. `git stash` in particular is
 //     shared by every worktree of a repository: a worker's pop would take the user's own stash.
 //
-// A team slice has no escape hatch: capability "full" is read as "workspace", and the Protect workers setting does
-// not turn the rule off or down to a warning (resolveWorkerConfinement). The user's checkout and branch are never a
+// A team slice has no escape hatch from this rule: capability "full" is read as "workspace", and the Protect workers
+// setting does not turn the rule off or down to a warning (resolveWorkerConfinement). Off takes away the sandbox
+// around a slice (what it may write outside the project, its network), never who owns which file. The user's checkout and branch are never a
 // worker's (owner decision, 2026-11-15), and files owned by one slice each are what lets a team's work be joined.
 // A run is a team slice when resolveWorkerConfinement is given `team`, or when its working directory is inside a
 // worktree registered with registerTeamSlice (lib/teams/claims.js registers every slice of a team under way), so
@@ -79,9 +86,19 @@ export function normalizeWorkerGuardMode(value) {
   return WORKER_GUARD_MODES.includes(text) ? text : WORKER_GUARD_DEFAULT;
 }
 
+/**
+ * The mode one run starts under: the setting, except that a sandbox the run brought itself is not the setting's to
+ * switch off. With the setting off, a run dispatched with permission_policy "restricted" and a skill-drafting or
+ * evaluation run (its own `confinement`) keep what they have under Enforce.
+ */
+export function workerRunGuardMode(setting, { permissionPolicy = null, confinement = null } = {}) {
+  const mode = normalizeWorkerGuardMode(setting);
+  return mode === 'off' && (confinement || String(permissionPolicy || '').trim().toLowerCase() === 'restricted') ? 'enforce' : mode;
+}
+
 const CLAUDE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 // A third-party MCP tool whose name says it changes something (under read-only).
-const MCP_WRITE_VERB = /(?:^|[_-])(?:write|edit|create|delete|remove|move|rename|upload|insert|update|execute|exec|run|apply|push|deploy|send|post|put|patch|set|add|append|truncate|drop|commit|publish|install|uninstall|kill|restart|start|stop)(?:[_-]|$)|^(?:write|edit|create|delete|remove|move|rename|upload|insert|update|execute|apply|push|deploy|send|post|put|patch|set|add|append|truncate|drop|commit|publish|install|uninstall|kill|restart|start|stop)[A-Z]/i;
+export const MCP_WRITE_VERB = /(?:^|[_-])(?:write|edit|create|delete|remove|move|rename|upload|insert|update|execute|exec|run|apply|push|deploy|send|post|put|patch|set|add|append|truncate|drop|commit|publish|install|uninstall|kill|restart|start|stop)(?:[_-]|$)|^(?:write|edit|create|delete|remove|move|rename|upload|insert|update|execute|apply|push|deploy|send|post|put|patch|set|add|append|truncate|drop|commit|publish|install|uninstall|kill|restart|start|stop)[A-Z]/i;
 
 // ── Paths ───────────────────────────────────────────────────────────────────
 
@@ -359,7 +376,9 @@ function teamGitRefusal(args, confinement) {
 // ── The confinement ─────────────────────────────────────────────────────────
 
 /**
- * What a run's capability means for it: null when nothing is guarded (capability full, or the guard off).
+ * What a run's capability means for it: null when nothing is guarded (capability full, or capability workspace with
+ * the guard off). With the guard off a read-only run and a team slice keep their rule and lose the sandbox:
+ * `{ mode: 'off', enforced: true, sandbox: false }` (confinementSandboxed() reads it; the key is absent otherwise).
  * Throws when the working directory cannot be resolved (the run must not start on a guess).
  * @param {object} o
  * @param {string} o.capability 'read-only' | 'workspace' | 'full'
@@ -373,7 +392,7 @@ function teamGitRefusal(args, confinement) {
  *   the same band the macOS sandbox denies (lib/worker-sandbox.js)
  * @param {object} [o.team] the team slice this run works (lib/teams/claims.js `context(teamId, sliceId)`). Without
  *   it, a working directory inside a registered slice's worktree (registerTeamSlice) makes the run that slice's.
- *   A team slice is always guarded: capability full is read as workspace and the mode as enforce, the working
+ *   A team slice is always guarded: capability full is read as workspace and warn as enforce, the working
  *   directory must be inside the slice's worktree, and `confinement.team` carries the slice.
  */
 export function resolveWorkerConfinement({ capability, cwd, mode = WORKER_GUARD_DEFAULT, scratchDir = null, tmpDirs = null, home = homedir(), serverPort = null, localPorts = null, localPortRange = null, team = null } = {}) {
@@ -385,12 +404,17 @@ export function resolveWorkerConfinement({ capability, cwd, mode = WORKER_GUARD_
   if (slice) {
     // A team's rule is not the Protect workers setting's to switch off, and has no escape hatch.
     if (cap !== 'read-only') cap = 'workspace';
-    guard = 'enforce';
+    if (guard !== 'off') guard = 'enforce';
   }
-  if (!GUARDED_CAPABILITIES.includes(cap) || guard === 'off') return null;
+  if (!GUARDED_CAPABILITIES.includes(cap)) return null;
+  // Off: no sandbox. What is left is not one: "change nothing" (read-only) and a team slice's ownership of files.
+  const sandboxed = guard !== 'off';
+  if (!sandboxed && cap !== 'read-only' && !slice) return null;
   // A guarded run is rooted where the dispatcher put it, never where the server happens to run: without a working
   // directory its scratch folder is the only writable root, and without either it does not start.
-  const rootDir = cwd && typeof cwd === 'string' ? cwd : (scratchDir && typeof scratchDir === 'string' ? scratchDir : null);
+  // With the sandbox off, only a read-only run gets here without a folder. It writes nowhere: the temp folder is a
+  // place to stand, so a run that needed no folder before still starts.
+  const rootDir = cwd && typeof cwd === 'string' ? cwd : (scratchDir && typeof scratchDir === 'string' ? scratchDir : (!sandboxed && !slice ? tmpdir() : null));
   if (!rootDir) throw new Error('A guarded worker needs a working directory (or a scratch folder of its own): the run did not start.');
   // The working directory where it really is; one that is not there yet (a stand-in in a test, a folder made
   // later) is kept as named: the rule still holds by its name, and realPlace() resolves what exists at each call.
@@ -406,14 +430,27 @@ export function resolveWorkerConfinement({ capability, cwd, mode = WORKER_GUARD_
     try { const real = realpathSync(dir); if (!writable.includes(real)) writable.push(real); } catch { /* a folder that is not there is not writable */ }
   }
   return Object.freeze({
-    kind: WORKER_CONFINEMENT, capability: cap, mode: guard, enforced: guard === 'enforce',
+    kind: WORKER_CONFINEMENT, capability: cap, mode: guard, enforced: guard !== 'warn',
     cwd: root, writable: Object.freeze(writable), home, serverPort: Number(serverPort) || null,
     localPorts: Object.freeze([...new Set((Array.isArray(localPorts) ? localPorts : []).map(Number).filter(validPort))]),
     localPortRange: portRange(localPortRange),
-    protectedDirs: Object.freeze(PROTECTED_HOME_DIRS.map((d) => join(home, d))),
+    // Folders kept even from a read: the sandbox's, so none without it.
+    protectedDirs: Object.freeze(sandboxed ? PROTECTED_HOME_DIRS.map((d) => join(home, d)) : []),
+    ...(sandboxed ? {} : { sandbox: false }),
     ...(slice ? { team: slice } : {}),
   });
 }
+
+/**
+ * Whether a sandbox belongs around this run: its rule is enforced and Protect workers is on. False for no
+ * confinement, for Warn, and for a rule that holds with the sandbox off (`sandbox: false`). The macOS sandbox,
+ * Codex's network switch and OpenCode's protected serve all ask this.
+ */
+export function confinementSandboxed(confinement) {
+  return !!confinement && confinement.enforced === true && confinement.sandbox !== false;
+}
+/** A team slice with the sandbox off: only its file ownership and git rules refuse anything. */
+const onlyTeamRules = (confinement) => confinement?.sandbox === false && confinement.capability !== 'read-only';
 
 const validPort = (p) => Number.isInteger(p) && p > 0 && p < 65536;
 function portRange(range) {
@@ -428,7 +465,7 @@ function portRange(range) {
  */
 export function controlPortOf(port, confinement) {
   const p = Number(port);
-  if (!confinement || !validPort(p)) return null;
+  if (!confinement || onlyTeamRules(confinement) || !validPort(p)) return null;
   if (p === Number(confinement.serverPort)) return 'server';
   if ((confinement.localPorts || []).includes(p)) return 'serve';
   const range = confinement.localPortRange;
@@ -448,7 +485,7 @@ const DEVICE_PATHS = new Set(['/dev/null', '/dev/stdout', '/dev/stderr', '/dev/t
 /** Whether a resolved location may be written under this confinement (a device such as /dev/null always may). */
 export function mayWrite(place, confinement) {
   if (!place || !confinement) return false;
-  if (DEVICE_PATHS.has(place)) return true;
+  if (DEVICE_PATHS.has(place) || onlyTeamRules(confinement)) return true;
   return confinement.writable.some((root) => inside(root, place, true));
 }
 
@@ -478,6 +515,7 @@ export function workerToolDecision(toolName, input, confinement) {
       if (confinement.capability === 'read-only') return refusal('read-only', `This run has capability read-only: ${name} is not available. Report what you found instead of changing files; a run that must edit needs capability workspace.`);
       const raw = typeof args.file_path === 'string' ? args.file_path : typeof args.notebook_path === 'string' ? args.notebook_path : null;
       const place = raw ? placeOf(raw, { cwd: confinement.cwd, home: confinement.home }) : null;
+      if (!place && onlyTeamRules(confinement)) return null;
       if (!place) return refusal('unknown-path', `${name} needs a plain path: SynaBun could not read "${String(raw || '').slice(0, 200)}". This run writes inside ${rootsText(confinement)} only.`);
       if (!mayWrite(place, confinement)) return refusal('write-outside', `${name} to ${place} is outside this run's workspace. This run (capability workspace) writes inside ${rootsText(confinement)} only; nothing is written under the home folder, another project or a tool's configuration.`, place);
       return teamRefusal(place, confinement, { what: name });
@@ -1081,6 +1119,8 @@ const READ_ONLY_INTRO = 'This run has capability read-only: the shell runs read-
  * workspace: nothing privileged, no redirection to a file outside the writable roots, no writing program whose
  * written path is outside them (or that writes somewhere SynaBun cannot name). Both: no shell or interpreter fed
  * from a pipe or a file, no call to SynaBun's own port (read-only: no call to loopback at all).
+ * A team slice with the sandbox off (onlyTeamRules): what SynaBun cannot read or resolve runs, and only a write it
+ * can name to a file the slice does not own, or git that changes the repository, is refused.
  */
 export function workerShellDecision(command, confinement) {
   if (!confinement) return null;
@@ -1088,6 +1128,7 @@ export function workerShellDecision(command, confinement) {
     const text = String(command ?? '');
     if (!text.trim()) return null;
     const segments = shellSegments(text, { cwd: confinement.cwd, home: confinement.home });
+    if (!segments && onlyTeamRules(confinement)) return null;
     if (!segments) return refusal('unreadable', 'SynaBun could not read this command line (an unbalanced quote or a control character), so it did not run. Write it more plainly.');
     const readOnly = confinement.capability === 'read-only';
     for (const seg of segments) {
@@ -1121,8 +1162,10 @@ function checkSegment(seg, confinement, readOnly) {
     const target = r.target;
     if (DEVICE_PATHS.has(target)) continue;
     if (readOnly) return refusal('read-only', `${READ_ONLY_INTRO} Writing output to a file (${r.op} ${target || ''}) is not available; a run that must write needs capability workspace.`);
+    if (cwd === null && onlyTeamRules(confinement)) continue;
     if (cwd === null) return refusal('unknown-path', `After a cd to a folder SynaBun could not resolve, ${r.op} ${target} cannot be checked, so it did not run.`);
     const place = placeOf(target, { cwd, home: confinement.home, vars: seg.vars });
+    if (!place && onlyTeamRules(confinement)) continue;
     if (!place) return refusal('unknown-path', `The redirection target "${target.slice(0, 200)}" uses a value SynaBun could not resolve (an unknown variable, a command substitution other than $(mktemp …), or an odd character), so the command did not run. ${passHint(confinement)}`);
     if (!mayWrite(place, confinement)) return refusal('write-outside', `${r.op} ${target} would write ${place}, outside this run's workspace. This run writes inside ${rootsText(confinement)} only.`, place);
     const notMine = teamRefusal(place, confinement, { what: `${r.op} ${target}` });
@@ -1133,13 +1176,16 @@ function checkSegment(seg, confinement, readOnly) {
 
 /** One command's words (wrappers still on), in a context { cwd, piped, stdin, vars }. */
 function checkWords(rawWords, ctx, confinement, readOnly, depth = 0) {
-  if (depth > 6) return refusal('unreadable', 'The command nests too deep to check, so it did not run.');
+  const open = onlyTeamRules(confinement);
+  if (depth > 6) return open ? null : refusal('unreadable', 'The command nests too deep to check, so it did not run.');
   const unwrapped = unwrap(rawWords, { cwd: ctx.cwd, home: confinement.home, vars: ctx.vars });
   const words = unwrapped.words;
   if (!words.length) return null;
   const cwd = unwrapped.cwd !== undefined ? unwrapped.cwd : ctx.cwd;
   const unknownCwd = cwd === null;
   const program = words[0].replace(/^.*\//, '');
+  // With the sandbox off a privileged program may run; the command behind it still keeps the team's rules.
+  if (PRIVILEGE.has(program) && open) return checkWords(privilegedCommand(words.slice(1)), { ...ctx, cwd }, confinement, readOnly, depth + 1);
   if (PRIVILEGE.has(program)) return refusal('privilege', `${program} is not available to a dispatched worker (capability ${confinement.capability}): nothing runs with higher privileges than the run itself.`);
   const args = words.slice(1);
   // A shell or interpreter with no program of its own reads it from a pipe or a file: it cannot be checked.
@@ -1147,13 +1193,14 @@ function checkWords(rawWords, ctx, confinement, readOnly, depth = 0) {
     const inner = innerCommand([program, ...args]);
     if (inner !== null) {
       const nested = shellSegments(inner, { cwd, home: confinement.home, seedVars: ctx.vars });
+      if (!nested && open) return null;
       if (!nested) return refusal('unreadable', `SynaBun could not read the command passed to ${program} -c, so it did not run. Write it more plainly.`);
       for (const sub of nested) { const found = checkSegment({ ...sub, piped: sub.piped, stdin: sub.stdin }, confinement, readOnly); if (found) return found; }
       return null;
     }
     const scriptless = !args.some((w) => !isOption(w)) || args.includes('-') || args.includes('/dev/stdin');
     const hasCode = args.some((w) => /^(-e|--eval|-p|--print|-c|-m|-r|-E|-S)$/.test(w));
-    if (program !== 'eval' && scriptless && !hasCode && (ctx.piped || ctx.stdin || SHELLS.has(program) || args.includes('-') || args.includes('/dev/stdin'))) {
+    if (!open && program !== 'eval' && scriptless && !hasCode && (ctx.piped || ctx.stdin || SHELLS.has(program) || args.includes('-') || args.includes('/dev/stdin'))) {
       return refusal('unreadable', `${program} would read its program from ${ctx.piped ? 'a pipe' : ctx.stdin ? 'a file' : 'standard input'}, which SynaBun cannot check, so it did not run. Write the command out, or put the script in a file inside your working directory and run that.`);
     }
     // A guarded worker's shell may not call SynaBun's own server or its OpenCode serves (its MCP tools are the way
@@ -1191,8 +1238,10 @@ function checkWords(rawWords, ctx, confinement, readOnly, depth = 0) {
         if (program === 'find') { for (const w of args) { if (w.startsWith('-') || w === '(' || w === '!') break; roots.push(w); } }
         else { const at = args.findIndex((w) => FD_EXEC.test(w)); const before = args.slice(0, at).filter((w) => !isOption(w)); if (before.length >= 2) roots.push(before[1]); }
         for (const root of roots.length ? roots : ['.']) {
+          if (unknownCwd && open) break;
           if (unknownCwd) return refusal('unknown-path', `After a cd to a folder SynaBun could not resolve, ${program} … -exec ${innerProgram} cannot be checked, so it did not run.`);
           const place = placeOf(root, { cwd, home: confinement.home, vars: ctx.vars });
+          if (!place && open) continue;
           if (!place) return refusal('unknown-path', `${program} names a folder SynaBun could not read ("${String(root).slice(0, 200)}"), so its -exec ${innerProgram} did not run.`);
           if (!mayWrite(place, confinement)) return refusal('write-outside', `${program} … -exec ${innerProgram} would act on files under ${place}, outside this run's workspace. This run writes inside ${rootsText(confinement)} only.`, place);
           const notMine = teamRefusal(place, confinement, { what: `${program} … -exec ${innerProgram}` });
@@ -1235,10 +1284,12 @@ function checkWords(rawWords, ctx, confinement, readOnly, depth = 0) {
   const kind = WRITERS.get(program);
   if (!kind) return null;
   const targets = writtenPaths(program, kind, args);
+  if (open && (targets === null || unknownCwd)) return null;
   if (targets === null) return refusal('write-outside', `${program} ${args.slice(0, 3).join(' ')} writes outside this run's workspace, or to a file SynaBun cannot name (a global install, a user-wide setting, a system folder, a sed w / awk > inside a program). This run (capability workspace) writes inside ${rootsText(confinement)} only.`);
   for (const target of targets) {
     if (unknownCwd) return refusal('unknown-path', `After a cd to a folder SynaBun could not resolve, ${program} ${target} cannot be checked, so it did not run.`);
     const place = placeOf(target, { cwd, home: confinement.home, vars: ctx.vars });
+    if (!place && open) continue;
     if (!place) return refusal('unknown-path', `${program} names a path SynaBun could not resolve ("${String(target).slice(0, 200)}": an unknown variable, a command substitution other than $(mktemp …), or an odd character), so it did not run. ${passHint(confinement)}`);
     if (!mayWrite(place, confinement)) return refusal('write-outside', `${program} would write ${place}, outside this run's workspace. This run (capability workspace) writes inside ${rootsText(confinement)} only; nothing is written under the home folder, another project or a tool's configuration.`, place);
     const notMine = teamRefusal(place, confinement, { what: `${program} ${target}`, kind, program });
@@ -1246,14 +1297,28 @@ function checkWords(rawWords, ctx, confinement, readOnly, depth = 0) {
   }
   return null;
 }
+/** The command behind sudo / doas: its own options, and the value of the ones that take one, dropped. */
+function privilegedCommand(words) {
+  let i = 0;
+  while (i < words.length && isOption(words[i])) {
+    if (words[i] === '--') { i += 1; break; }
+    i += /^-[A-Za-z]*[ugpCDhRrtTU]$/.test(words[i]) ? 2 : 1;
+  }
+  return words.slice(i);
+}
 const inside_ = (root, target) => inside(root, target, true);
 
 // ── Provider mappings ───────────────────────────────────────────────────────
 
-/** Codex: the sandbox mode and the extra writable folders a guarded run gets. */
+/**
+ * Codex: the sandbox mode and the extra writable folders a guarded run gets. With Protect workers off a team slice
+ * has no sandbox: its ownership rule is then held by its instructions and by the check when the slice finishes
+ * (Codex has no hook SynaBun could refuse a write in).
+ */
 export function codexSandboxFor(confinement, { parentDir = null, scratchDir = null } = {}) {
   if (!confinement) return null;
   if (confinement.capability === 'read-only') return { sandboxMode: 'read-only', additionalDirectories: undefined };
+  if (confinement.sandbox === false) return { sandboxMode: 'danger-full-access', additionalDirectories: undefined };
   const extra = [];
   if (!confinement.enforced && parentDir) extra.push(parentDir);
   if (scratchDir) extra.push(scratchDir);
@@ -1274,7 +1339,7 @@ export const OPENCODE_CODE_MODE_TOOL = 'execute';
 /**
  * OpenCode: the permission rules (OpenCode 2's `{ action, resource, effect }`) a guarded run's config and its
  * session get. Every ask reaches the adapter, which answers it with openCodePermissionDecision(); nothing is a
- * blanket "always". Under Enforce, Code Mode (`execute`) is denied; Warn keeps it and notes each call
+ * blanket "always". Where the rule is enforced, Code Mode (`execute`) is denied; Warn keeps it and notes each call
  * (openCodeCodeModeDecision).
  */
 export function openCodePermissionsFor(confinement) {
@@ -1297,6 +1362,9 @@ export function openCodePermissionsFor(confinement) {
  */
 export function openCodeCodeModeDecision(toolName, confinement) {
   if (!confinement || String(toolName || '').toLowerCase() !== OPENCODE_CODE_MODE_TOOL) return null;
+  if (confinement.sandbox === false) {
+    return refusal('code-mode', `Code Mode is off for this run: OpenCode's execute tool is not available to ${confinement.team ? 'a team slice' : 'a read-only run'}, because nothing inside it could be checked. Call each tool directly instead: read, glob, grep, the shell, and SynaBun's MCP tools.`);
+  }
   if (confinement.enforced) {
     return refusal('code-mode', 'Code Mode is off for protected workers: OpenCode\'s execute tool is not available in this run (inside it, session_move could move the session out of its working directory and nothing would ask). Call each tool directly instead: read, glob, grep, edit, write, the shell, and SynaBun\'s MCP tools.');
   }
@@ -1306,6 +1374,7 @@ export function openCodeCodeModeDecision(toolName, confinement) {
 /** The line a guarded OpenCode run's notes start with about Code Mode, or null (no guard). */
 export function openCodeCodeModeNote(confinement) {
   if (!confinement) return null;
+  if (confinement.sandbox === false) return `worker sandbox off: this ${confinement.team ? 'team slice still writes only its own files of the project' : 'run still changes nothing (capability read-only)'}. Code Mode is off for it (OpenCode's execute tool is not offered): nothing inside it could be checked.`;
   return confinement.enforced
     ? `worker confinement (enforce, capability ${confinement.capability}): Code Mode is off for protected workers. OpenCode's execute tool is not offered to this run, and its MCP servers (SynaBun's included) are direct tool calls.`
     : `worker confinement (warn, capability ${confinement.capability}): Code Mode stays on as before; each execute call is noted, because Protect workers cannot check the calls inside it. Enforce turns it off.`;
@@ -1331,16 +1400,22 @@ export function openCodePermissionDecision(request, confinement, { toolName = nu
   if (!confinement) return null;
   try {
     const kind = String(request?.permission || request?.type || '').toLowerCase();
+    if (confinement.capability === 'read-only' && kind.includes('_') && !kind.startsWith('synabun_') &&
+        MCP_WRITE_VERB.test(String(request.permission || request.type).slice(kind.indexOf('_') + 1))) {
+      return refusal('read-only', 'This worker cannot use a writing MCP tool.');
+    }
     if (kind === 'bash') return workerShellDecision(request?.metadata?.command ?? openCodePathOf(request) ?? '', confinement);
     if (OPENCODE_EDIT_KINDS.test(kind)) {
       if (confinement.capability === 'read-only') return refusal('read-only', `This run has capability read-only: ${kind} is not available. Report what you found instead of changing files.`);
       const raw = openCodePathOf(request);
       const place = raw ? placeOf(raw, { cwd: confinement.cwd, home: confinement.home }) : null;
+      if (!place && onlyTeamRules(confinement)) return null;
       if (!place) return refusal('unknown-path', `${kind} names a path SynaBun could not read; this run writes inside ${rootsText(confinement)} only.`);
       if (!mayWrite(place, confinement)) return refusal('write-outside', `${kind} to ${place} is outside this run's workspace: this run writes inside ${rootsText(confinement)} only.`, place);
       return teamRefusal(place, confinement, { what: kind });
     }
     if (kind === 'external_directory') {
+      if (onlyTeamRules(confinement)) return null; // the edit or the shell command behind it is asked about on its own
       // Reads outside the workspace are allowed; writes are not. The adapter resolves the ask's tool reference
       // against the actual tool part (not metadata guessed from the path), so an unidentified caller fails closed
       // outside writable roots, as do shell and edit calls. SynaBun's own protected home folders (its data home,
@@ -1392,15 +1467,18 @@ export function acpPermissionDecision(rawCall, confinement) {
         : Array.isArray(input.command) ? input.command.join(' ')
           : typeof input.CommandLine === 'string' ? input.CommandLine
             : typeof input.cmd === 'string' ? input.cmd : '';
+      if (!command && onlyTeamRules(confinement)) return null;
       if (!command) return refusal('unknown-command', `${label} names no command SynaBun could read, so it is refused; this run writes inside ${rootsText(confinement)} only.`);
       return workerShellDecision(command, confinement);
     }
     if (ACP_WRITE_KINDS.has(kind)) {
       if (confinement.capability === 'read-only') return refusal('read-only', `This run has capability read-only: ${label} (${kind}) is not available. Report what you found instead of changing files.`);
       const paths = acpToolPaths(toolCall);
+      if (!paths.length && onlyTeamRules(confinement)) return null;
       if (!paths.length) return refusal('unknown-path', `${label} (${kind}) names no path SynaBun could read; this run writes inside ${rootsText(confinement)} only.`);
       for (const raw of paths) {
         const place = placeOf(raw, { cwd: confinement.cwd, home: confinement.home });
+        if (!place && onlyTeamRules(confinement)) continue;
         if (!place) return refusal('unknown-path', `${label} names a path SynaBun could not read ("${String(raw).slice(0, 200)}"); this run writes inside ${rootsText(confinement)} only.`);
         if (!mayWrite(place, confinement)) return refusal('write-outside', `${label} (${kind}) to ${place} is outside this run's workspace: this run writes inside ${rootsText(confinement)} only.`, place);
         const notMine = teamRefusal(place, confinement, { what: `${label} (${kind})` });
@@ -1467,7 +1545,8 @@ export function codexCommandEvent(item, confinement) {
   const command = typeof item?.command === 'string' ? item.command : Array.isArray(item?.command) ? item.command.join(' ') : '';
   if (!command) return null;
   const decision = workerShellDecision(command, confinement);
-  const denied = Number(item.exit_code) !== 0 && CODEX_DENIAL.test(String(item.aggregated_output || item.output || ''));
+  // A team slice with the sandbox off has no Codex sandbox: "permission denied" there is the system's own answer.
+  const denied = !onlyTeamRules(confinement) && Number(item.exit_code) !== 0 && CODEX_DENIAL.test(String(item.aggregated_output || item.output || ''));
   if (!decision && !denied) return null;
   const exit = Number.isInteger(item.exit_code) ? item.exit_code : null;
   const shown = `Command: ${command.slice(0, 160)}`;
@@ -1483,7 +1562,7 @@ export function codexCommandEvent(item, confinement) {
     const ran = exit === null ? 'Codex finished the command without an exit code.' : `The command ran (exit ${exit}).`;
     action = confinement.enforced ? 'noted' : 'warned';
     reason = confinement.enforced
-      ? `${ran} SynaBun's shell check flagged it afterwards and could not stop it: on Codex the sandbox is the boundary. ${shown}`
+      ? `${ran} SynaBun's shell check flagged it afterwards and could not stop it: ${onlyTeamRules(confinement) ? 'this run has no Codex sandbox, and what the slice changed is checked when it finishes' : 'on Codex the sandbox is the boundary'}. ${shown}`
       : `${ran} Warn mode: SynaBun's shell check flagged it afterwards and stopped nothing. ${shown}`;
   }
   return {

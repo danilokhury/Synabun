@@ -1,3 +1,37 @@
+# SynaBun v.2.6.0
+
+Long Assistant chats now carry on from a summary, the Assistant and its workers can find skills and external tools when they need them, and Codex and OpenCode updates no longer need a SynaBun restart. This release also tightens what agents and the automation browser are allowed to do on your behalf.
+
+## ✨ New
+
+- **Assistant chats go on from a summary.** SynaBun keeps a summary with each long Assistant chat. When you come back more than an hour later, or switch provider or account, the chat continues in a fresh session that starts from the summary, your latest messages word for word, and what is still open: running workers, cards, permission, plan and route mode. Your rules and decisions are kept as exact quotes. It works with Claude Code, Codex, OpenCode and Antigravity, and on WhatsApp.
+- **You can read and correct that summary.** A "Continued from a summary" line in the panel opens it, with a box for your corrections. They come first in every new session and are never overwritten. The Assistant can also search the chat's full history.
+- **Skills and MCP tools on demand.** The Assistant and its workers can search your installed skills and read one when a task needs it. They can also find and call tools from your other MCP servers through SynaBun, with each call checked against your permission rules and shown on the card. Settings → Skills → Skills for agents switches a skill off for agents.
+- **Video Studio keeps shots and versions.** An agent editing your video can change a single shot's source, motion, transition or grade, pick an earlier take, name a version of the cut and restore an earlier one.
+- **A warning for schedules on a switched-off model.** An active schedule that would still run on a model you have since switched off is now flagged in the Schedules list and in its editor.
+
+## 🛠 Fixed
+
+- **Video Studio works with Gemini's new layout.** Image and video generation failed after Gemini renamed its mode buttons and moved the original-size download into a menu. After a failed job, the next attempt can now start.
+- **Codex and OpenCode updates no longer need a restart.** After an update SynaBun checks the new version, replaces its own processes when they are idle and reads the model lists again. If the new version does not work with SynaBun, you are told why and how to go back. A Codex update could stop every Assistant worker before its first turn, and OpenCode models could disappear until a restart; both are fixed.
+- **Switched-off models stay out of the menus.** Model menus sometimes listed every OpenCode model instead of only the ones you enabled. A saved template or route that uses a switched-off model now keeps it, marked unavailable, instead of silently changing to another one. The Automation Studio template editor no longer offers switched-off models.
+- **Antigravity can use SynaBun's memory tools.** The Assistant running on Antigravity could end its turn before reading the tools it needed. Antigravity's web permission rules also use the right names now.
+- **Approvals behave as approvals.** Codex tool approvals are treated as permission requests even when they arrive as forms. OpenCode's mode restrictions and your denials stay in force for workers, subagents and resumed sessions.
+- **The importance judge no longer lowers important memories.** With "Apply judged importance to memories" on, a memory saved at 8 or higher could be lowered. The judge can still raise it.
+- **Memory tools accept either ID name.** Updating, forgetting and restoring a memory now work with `id` as well as `memory_id`.
+- **The memory sync check is much faster,** and it refuses a request it does not understand instead of checking every memory.
+- **Restarts no longer lose worker results.** A result that arrives while SynaBun restarts is delivered at the next start.
+- **Teams you merged yourself can be cleaned up.** A finished team whose branch you merged with git can now be removed, after you confirm.
+
+## ⚙️ Changed
+
+- **Some controls are yours only.** MCP credentials, plugin management, Assistant session settings, Style Guide proposal decisions, YouTube, IGDB and Steam credentials, and desktop controls can only be changed from your own browser or app, even when the automation browser has owner access. Agents can still stop computer use.
+- **Leaving plan mode asks for a new route.** The Assistant decides again where the work should run.
+- **The worker sandbox is a real switch.** With Protect workers set to Off, workspace and full workers run with no sandbox, including on Codex, and tasks that had to stay in the chat can be given to workers. Read-only, restricted and team workers stay limited.
+- **Smaller first requests for the Assistant.** Detailed instructions are now read only when a task needs them. The Assistant loads fewer extra tools and plugins by default, and Codex and OpenCode use SynaBun workers instead of their own subagents.
+
+---
+
 # SynaBun v.2.5.3
 
 Codex workers that cannot start now say why, instead of failing with a bare "write EPIPE". Agents Studio's Inbox and Skills Studio's Library open faster, and a few settings and menu glitches are fixed.

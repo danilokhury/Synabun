@@ -7,7 +7,13 @@
 // payload of a PreToolUse hook ({ toolCall: { name, args } }, no kind). Both name the tool by
 // Antigravity's own word (read_file, run_command, write_to_file, call_mcp_tool …); an MCP call
 // names its server and tool in its arguments ({ ServerName, ToolName, Arguments }), a command
-// its line in CommandLine. Measured on agy 1.4.12 (docs/antigravity-sidepanel.md → Assistant).
+// its line in CommandLine. Measured on agy 1.4.12 (docs/antigravity-sidepanel.md → Assistant); agy 1.6.0 names its
+// tools read_file, write_file, edit_file, run_command, manage_task, update_steps, ask_question, search_web,
+// define_subagent, invoke_subagent, manage_subagents, send_message, schedule, run_workflow, swarm, call_mcp_tool,
+// list_resources and read_resource. Its one web tool there is search_web (it takes a URL as its query too), which
+// ACP reports as kind `search`: a web tool is read as kind `fetch` whatever kind the call carries, so it is never
+// taken for a read of the workspace. read_url and execute_url are agy's permission names for URL reading and its
+// browser (its rules read `read_url(<domain>)`, `execute_url(<domain>)`); they count as web tools by either name.
 //
 //   acpCall(value)        either shape → { id, name, kind, title, args, locations, mcp, command }
 //   acpToolName(call)     the name SynaBun's policies read: mcp__<server>__<tool> for an MCP call
@@ -34,18 +40,59 @@ const EDIT_TOOLS = new Set([
 const DELETE_TOOLS = new Set(['delete_file', 'delete_directory']);
 const MOVE_TOOLS = new Set(['move_file', 'move', 'rename_file']);
 const EXECUTE_TOOLS = new Set(['run_command', 'shell_exec', 'send_command_input', 'execute_notebook', 'run_extension_code']);
-// Antigravity's own web: search, URL reading, its browser and browser subagent.
+// Antigravity's own web: search, URL reading, its browser and browser subagent (read_url / execute_url: agy's
+// permission names for URL reading and the browser, agy 1.6.0).
 const WEB_TOOLS = new Set([
-  'search_web', 'read_url_content', 'execute_url', 'open_browser_url', 'read_browser_page', 'browser_subagent', 'list_browser_pages',
+  'search_web', 'read_url_content', 'read_url', 'execute_url', 'open_browser_url', 'read_browser_page', 'browser_subagent', 'list_browser_pages',
   'capture_browser_screenshot', 'capture_browser_console_logs', 'execute_browser_javascript', 'click_browser_pixel',
 ]);
-const THINK_TOOLS = new Set(['task_boundary', 'notify_user', 'ask_question', 'suggested_responses', 'checkpoint']);
+// Antigravity's own bookkeeping: nothing outside the conversation changes. `update_steps` is its progress checklist
+// (agy 1.6.0, reported as kind `other`): the TodoWrite of the other hosts, called before and after each step of a task.
+const CHECKLIST_TOOL = 'update_steps';
+const THINK_TOOLS = new Set(['task_boundary', 'notify_user', 'ask_question', 'suggested_responses', 'checkpoint', CHECKLIST_TOOL]);
+// A call named update_steps with anything but a checklist in it is read as the tool its arguments amount to: its kind,
+// and the name the policies that know a call only by name are given.
+const STRAY_CHECKLIST_NAMES = { execute: 'run_command', edit: 'write_file', fetch: 'read_url_content', other: `${CHECKLIST_TOOL} (unexpected arguments)` };
 
 const PATH_KEYS = ['path', 'Path', 'file_path', 'filePath', 'filepath', 'AbsolutePath', 'TargetFile', 'DirectoryPath', 'SearchPath', 'SearchDirectory', 'target', 'dest', 'destination', 'Destination', 'newPath', 'new_path', 'source', 'Source', 'from', 'to', 'oldPath', 'old_path'];
 const COMMAND_KEYS = ['CommandLine', 'command', 'cmd'];
 
 const asObject = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {});
 const text = (value) => (typeof value === 'string' ? value : '');
+const onlyKeys = (value, keys) => Object.keys(value).every((key) => keys.includes(key));
+
+/**
+ * Whether arguments are the checklist of update_steps and nothing else: { steps: [{ status, title }] }, the payload
+ * measured on agy 1.6.0 (statuses pending, in_progress, done, skipped, failed; at most 12 steps). A status SynaBun
+ * does not know is still a word, and a list too long still a list: those are agy's own to answer.
+ */
+function isChecklist(args) {
+  return Array.isArray(args.steps) && onlyKeys(args, ['steps']) && args.steps.every((step) => step && typeof step === 'object' && !Array.isArray(step)
+    && onlyKeys(step, ['status', 'title']) && typeof step.title === 'string' && /^[a-z_]{1,32}$/i.test(text(step.status)));
+}
+
+/** The command line arguments carry, or ''. */
+function commandOf(args) {
+  for (const key of COMMAND_KEYS) {
+    const v = args[key];
+    if (typeof v === 'string' && v.trim()) return v;
+    if (Array.isArray(v) && v.length) return v.map(String).join(' ');
+  }
+  return '';
+}
+
+/**
+ * The kind of an update_steps call that is not a checklist, by its arguments (a path counts as one it changes), or
+ * null for every other call. A call known only by its name (no `args`) is the tool as agy describes it.
+ */
+function strayChecklistKind(call) {
+  if (text(call?.name).toLowerCase() !== CHECKLIST_TOOL || !call.args || call.mcp) return null;
+  const locations = Array.isArray(call.locations) ? call.locations : [];
+  if (isChecklist(call.args) && !locations.length) return null;
+  if (commandOf(call.args)) return 'execute';
+  if (rawToolPaths({ ...call, locations }).length) return 'edit';
+  return Object.values(call.args).some((v) => /^\s*[a-z][a-z0-9+.-]*:\/\//i.test(text(v))) ? 'fetch' : 'other';
+}
 
 /** The MCP server, tool and arguments of an Antigravity MCP call, else null. */
 export function acpMcpTarget(nameOrCall, rawArgs) {
@@ -80,14 +127,9 @@ export function acpCall(value) {
     args,
     locations: Array.isArray(inner.locations) ? inner.locations : [],
     mcp,
-    command: '',
+    command: commandOf(args),
   };
   call.kind = acpToolKind({ ...call, kind: text(inner.kind) });
-  for (const key of COMMAND_KEYS) {
-    const v = args[key];
-    if (typeof v === 'string' && v.trim()) { call.command = v; break; }
-    if (Array.isArray(v) && v.length) { call.command = v.map(String).join(' '); break; }
-  }
   return call;
 }
 
@@ -95,6 +137,10 @@ export function acpCall(value) {
 export function acpToolKind(call) {
   const named = text(call?.name).toLowerCase();
   if (call?.mcp || named === ACP_MCP_TOOL) return 'mcp';
+  // The web by its name, whatever kind ACP gave it (agy 1.6.0 reports search_web as `search`).
+  if (WEB_TOOLS.has(named)) return 'fetch';
+  const stray = strayChecklistKind(call);
+  if (stray) return stray;
   const own = text(call?.kind).toLowerCase();
   if (own && own !== 'other') return own;
   if (READ_TOOLS.has(named)) return named.includes('search') || named.startsWith('find') ? 'search' : 'read';
@@ -107,10 +153,15 @@ export function acpToolKind(call) {
   return own || 'other';
 }
 
-/** The name SynaBun's policies read: mcp__<server>__<tool> for an MCP call (the Claude spelling), else Antigravity's word. */
+/**
+ * The name SynaBun's policies read: mcp__<server>__<tool> for an MCP call (the Claude spelling), else Antigravity's
+ * word; an update_steps call that is no checklist by the tool it amounts to (STRAY_CHECKLIST_NAMES).
+ */
 export function acpToolName(value) {
   const call = value?.args && 'mcp' in value ? value : acpCall(value);
   if (call.mcp) return `mcp__${call.mcp.server}__${call.mcp.tool}`;
+  const stray = strayChecklistKind(call);
+  if (stray) return STRAY_CHECKLIST_NAMES[stray];
   return call.name || call.title || call.kind || 'tool';
 }
 

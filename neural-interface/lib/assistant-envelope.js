@@ -10,6 +10,7 @@
 // every brain looks the same to the panel. No I/O here.
 
 import { randomUUID } from 'node:crypto';
+import { codexMcpToolApproval } from '../public/shared/cdx/cdx-protocol.js';
 import { acpCall, acpToolPaths, acpUiToolName } from './antigravity/tool-call.js';
 
 export function synthesizeInit({ brain, sessionId = null, cwd = null, model = null, permissionMode = null } = {}) {
@@ -124,7 +125,16 @@ export function codexControlRequestFromServerRequest(packet = {}) {
   else if (method === 'item/fileChange/requestApproval') { toolName = 'Edit'; input = { grantRoot: params.grantRoot, itemId: params.itemId, reason: params.reason, changes: params.changes }; }
   else if (method === 'item/permissions/requestApproval') { toolName = 'Permissions'; input = { permissions: params.permissions, reason: params.reason }; }
   else if (method === 'item/tool/requestUserInput' || method === 'tool/requestUserInput') { toolName = 'AskUserQuestion'; kind = 'question'; input = { questions: params.questions || [] }; }
-  else if (method === 'mcpServer/elicitation/request') { toolName = 'AskUserQuestion'; kind = 'elicitation'; input = { message: params.message, requestedSchema: params.requestedSchema, serverName: params.serverName, mode: params.mode }; }
+  else if (method === 'mcpServer/elicitation/request') {
+    // Codex also uses form elicitations for MCP approvals, even without a tool name.
+    const approval = codexMcpToolApproval(params);
+    if (approval) toolName = approval.fullName || 'MCP';
+    else {
+      toolName = 'AskUserQuestion';
+      kind = 'elicitation';
+      input = { message: params.message, requestedSchema: params.requestedSchema, serverName: params.serverName, mode: params.mode };
+    }
+  }
   else if (method === 'item/tool/call') { toolName = params.tool || 'tool'; kind = 'tool_call'; input = params.arguments ?? params; }
   return {
     request_id: String(packet.requestId),

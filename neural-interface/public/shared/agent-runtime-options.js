@@ -1,6 +1,7 @@
 // Shared launch/runtime metadata for Automation Studio, Schedules Studio,
 // and agent sidepanels.
 import { normalizeAutomationSelection } from './automation-context.js';
+import { hydrateHiddenModels, onOpencodeVisibilityChange, opencodeModelEnabled, opencodeVisibilityKnown } from './ocp-hidden-models.js';
 import { fetchOpencodeProviders, opencodeProviders } from './opencode-providers.js';
 
 export const CLI_PROFILES = [
@@ -167,8 +168,8 @@ export const CODEX_EFFORT_VALUE_IDS = EFFORT_LEVELS_BY_PROFILE.codex.map(e => e.
 
 // The Claude and Codex lists are asked again once a copy is this old (the server
 // answers from its own discovery cache, so it is a local round trip): a page that
-// stays open for days must not keep the list it loaded with. OpenCode's copy is
-// dropped by its change events instead (`ocp-providers-changed`): its list is large.
+// stays open for days must not keep the list it loaded with. OpenCode uses
+// the shared provider cache's own lifetime and change events.
 const MODEL_LIST_MAX_AGE_MS = 60_000;
 const _modelListAt = new Map();
 function modelListIsFresh(key) { return Date.now() - (_modelListAt.get(key) || 0) < MODEL_LIST_MAX_AGE_MS; }
@@ -176,7 +177,7 @@ function modelListIsFresh(key) { return Date.now() - (_modelListAt.get(key) || 0
 const _codexModelsCache = new Map();
 const _codexModelsLoading = new Map();
 let _opencodeModelsCache = null;
-let _opencodeModelsLoading = null;
+
 let _claudeModelsCache = null;
 let _claudeModelsLoading = null;
 let _antigravityModelsCache = null;
@@ -208,16 +209,6 @@ function keptList(key) {
   const antigravity = keptList('antigravity');
   if (antigravity && !_antigravityModelsCache) _antigravityModelsCache = antigravity;
 })();
-
-function localJsonArray(key) {
-  try {
-    const value = localStorage.getItem(key);
-    const parsed = value ? JSON.parse(value) : [];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
 
 export function getCodexModelName(model) {
   const name = typeof model === 'string' ? model : (model?.id || model?.model || model?.name || '');
@@ -345,7 +336,15 @@ export async function fetchCodexModels(force = false, accountId = 'default') {
     try {
       const resp = await fetch(`/api/codex/models?accountId=${encodeURIComponent(account)}${force ? '&refresh=1' : ''}`);
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || data?.ok === false) throw new Error(data?.error || 'Codex model discovery failed');
+      if (!resp.ok || data?.ok === false) {
+        // Codex does not answer now (it was just updated, it does not start) and the server sent the last list it
+        // gave (`source: 'stale'`): a page that has none yet shows that one. Not marked fresh: the next open asks again.
+        if (data?.source === 'stale' && Array.isArray(data.models) && data.models.length && !(_codexModelsCache.get(account) || []).length) {
+          const stale = mergeCodexModelOptions(data.models, { fallback: false });
+          if (stale.length) { _codexModelsCache.set(account, stale); return stale; }
+        }
+        throw new Error(data?.error || 'Codex model discovery failed');
+      }
       const models = Array.isArray(data?.models) ? data.models : [];
       const normalized = mergeCodexModelOptions(models, { fallback: false });
       _codexModelsCache.set(account, normalized);
@@ -493,7 +492,6 @@ export function parseOpencodeProviderModels(raw) {
       if (provider?.id) connected.add(String(provider.id));
     }
   }
-  const hidden = new Set(localJsonArray('ocp-hidden-models'));
   const out = [];
   for (const provider of all) {
     if (!provider?.id) continue;
@@ -510,8 +508,8 @@ export function parseOpencodeProviderModels(raw) {
         ? model
         : (model.id || model.modelID || model.model || (!keyLooksLikeIndex ? key : model.name));
       if (!modelId) continue;
-      const fullId = String(modelId).includes('/') ? String(modelId) : `${providerId}/${modelId}`;
-      if (hidden.has(fullId)) continue;
+      // A model id may itself contain slashes (OpenRouter). Same id as the server catalog.
+      const fullId = `${providerId}/${modelId}`;
       out.push({
         id: fullId,
         label: (typeof model === 'object' && (model.name || model.label || model.title)) || modelId,
@@ -526,23 +524,18 @@ export function parseOpencodeProviderModels(raw) {
 }
 
 export async function fetchOpencodeModels(force = false) {
-  if (!force && _opencodeModelsCache && _opencodeModelsCache.length) return _opencodeModelsCache;
-  if (_opencodeModelsLoading) return _opencodeModelsLoading;
-  _opencodeModelsLoading = (async () => {
-    try {
-      // The connected providers, from the page's one kept read (opencode-providers.js).
-      const data = await fetchOpencodeProviders({ force }).catch(() => ({}));
-      if (!data || data.ok === false) return [];
-      const out = parseOpencodeProviderModels(data);
-      if (out.length) _opencodeModelsCache = out;
-      return out;
-    } catch {
-      return [];
-    } finally {
-      _opencodeModelsLoading = null;
-    }
-  })();
-  return _opencodeModelsLoading;
+  await Promise.allSettled([
+    fetchOpencodeProviders({ force }),
+    opencodeVisibilityKnown() ? null : hydrateHiddenModels(),
+  ]);
+  // An old request can finish after a provider change. Only read what the shared cache accepted.
+  return getModelsForProfile('opencode');
+}
+
+export function onOpencodeModelsChange(listener) {
+  const stopVisibility = onOpencodeVisibilityChange(listener);
+  const stopProviders = opencodeProviders.subscribe(() => listener());
+  return () => { stopVisibility(); stopProviders(); };
 }
 
 // Live model list from the installed Claude Code CLI. Falls back to the static
@@ -632,19 +625,20 @@ export async function ensureModelsForProfile(profileId, force = false, accountId
   return getModelsForProfile(profileId, accountId);
 }
 
-// OpenCode's list parsed from the provider list the page already holds (read at launch, kept across a reload,
-// or by another module): no request, and the hidden models of this window are applied as it is parsed.
+// Cache only parsing. Apply the current switches even on a cache hit and let
+// peek() revalidate expired provider data in the background.
 function keptOpencodeModels() {
   const kept = opencodeProviders.peek('');
-  if (!kept || kept.ok === false) return null;
-  const out = parseOpencodeProviderModels(kept);
-  if (out.length) _opencodeModelsCache = out;
-  return out;
+  if (!kept || !opencodeVisibilityKnown()) return [];
+  if (_opencodeModelsCache?.source !== kept) {
+    _opencodeModelsCache = { source: kept, rows: parseOpencodeProviderModels(kept) };
+  }
+  return _opencodeModelsCache.rows.filter(row => opencodeModelEnabled(row.id));
 }
 
 export function getModelsForProfile(profileId, accountId = 'default') {
   if (profileId === 'codex') return _codexModelsCache.get(String(accountId || 'default')) || [];
-  if (profileId === 'opencode') return _opencodeModelsCache || keptOpencodeModels() || [];
+  if (profileId === 'opencode') return keptOpencodeModels();
   if (profileId === 'claude-code') return _claudeModelsCache || [];
   if (profileId === 'antigravity') return _antigravityModelsCache || [];
   return [];
@@ -804,10 +798,3 @@ export function clearRuntimeOptionCaches() {
   _claudeAccountsCache = null;
   _opencodeAgentsCache = null;
 }
-
-if (typeof document !== 'undefined') {
-  document.addEventListener('ocp-hidden-models-changed', () => { _opencodeModelsCache = null; });
-  document.addEventListener('ocp-providers-changed', () => { _opencodeModelsCache = null; });
-}
-// A background read of the provider list brought another one: the parsed copy is made again from it.
-opencodeProviders.subscribe(() => { _opencodeModelsCache = null; });

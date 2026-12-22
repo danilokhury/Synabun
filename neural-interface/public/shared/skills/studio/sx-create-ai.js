@@ -208,7 +208,7 @@ export function draftingProviders(drafting) {
  * option with its reason, never selectable. The default (Claude Code's own model, when there is no route) is greyed
  * too when Claude Code cannot start here, so the first provider that can is what the list then shows chosen.
  */
-export function modelEntries({ defaultTarget = null, catalog = null, selected = '', words, providers = null }) {
+export function modelEntries({ defaultTarget = null, catalog = null, selected = '', words, providers = null, unavailable = null }) {
   const list_ = Array.isArray(providers) && providers.length ? providers : [{ provider: 'claude-code', available: true, reason: null }];
   const can = (p) => list_.some((x) => x.provider === p && x.available);
   const routed = defaultTarget?.provider && can(defaultTarget.provider) && defaultTarget.route === true;
@@ -226,11 +226,15 @@ export function modelEntries({ defaultTarget = null, catalog = null, selected = 
     entries.push({ group: words.provider(provider), options });
   }
   // A choice kept from before that the catalog no longer lists stays visible (and chosen), never silently swapped;
-  // one of a provider that cannot draft here now is shown greyed and the default is chosen instead.
+  // one of a provider that cannot draft here now is shown greyed and the default is chosen instead. A model the
+  // user switched off (`unavailable`) stays the choice, greyed and marked: the request names it, so it is refused
+  // until another is picked (sx-create-ai-view.js startDraft).
   if (selected && !entries.some((e) => (e.options || [e]).some((o) => o.value === selected))) {
     const t = targetOf(selected);
     const off = !can(t.provider);
-    entries.push({ value: selected, label: `${words.provider(t.provider)} · ${t.model || ''}`.trim(), selected: !off, disabled: off });
+    const gone = !off && typeof unavailable === 'function' && unavailable(selected) === true;
+    const label = `${words.provider(t.provider)} · ${t.model || ''}`.trim();
+    entries.push({ value: selected, label: gone && words.unavailable ? words.unavailable(label) : label, selected: !off, disabled: off || gone });
     if (off && !defaultOff) entries[0].selected = true;
   }
   return entries;

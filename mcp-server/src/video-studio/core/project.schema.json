@@ -2,16 +2,21 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://synabun.ai/schemas/video-studio/project.schema.json",
   "title": "Video Studio project manifest (project.json)",
-  "description": "The manifest of one Video Studio project, schemaVersion 1. Mirrors VideoProject in ../contracts.ts; docs/video-studio/PLAN.md → Contracts → Manifest schema. Written whole and atomically with expectedRevision; originals in assets/ are never replaced.",
+  "description": "Video Studio project manifest, schemaVersion 2. Mirrors VideoProjectV2 in ../contracts.ts and EDIT-FLOW-PLAN.md section 3.",
   "type": "object",
   "required": [
     "schema", "schemaVersion", "id", "revision", "title", "createdAt", "updatedAt", "home", "brief", "settings",
-    "styleBible", "scenes", "clips", "shots", "assets", "audio", "overlays", "reviews", "gates", "renders"
+    "styleBible", "scenes", "clips", "shots", "assets", "audio", "overlays", "reviews", "gates", "renders",
+    "versions", "repairs", "fixes"
   ],
   "additionalProperties": false,
   "properties": {
     "schema": { "const": "synabun.video-studio.project" },
-    "schemaVersion": { "const": 1 },
+    "schemaVersion": { "const": 2 },
+    "versions": { "type": "array", "items": { "$ref": "#/$defs/editVersion" } },
+    "editRevision": { "type": "integer", "minimum": 0 },
+    "repairs": { "type": "array", "items": false },
+    "fixes": { "type": "array", "items": false },
     "id": { "$ref": "#/$defs/projectId" },
     "revision": { "type": "integer", "minimum": 0 },
     "title": { "type": "string" },
@@ -107,7 +112,13 @@
         "ONBOARDING_REQUIRED", "NEEDS_TRUSTED_INPUT", "NOT_AVAILABLE", "NOT_IMPLEMENTED"
       ]
     },
-    "studioCode": { "enum": ["BUDGET_DOES_NOT_FIT", "GATE_OPEN", "FFMPEG_MISSING", "FFMPEG_LACKS", "revision_conflict"] },
+    "studioCode": {
+      "enum": [
+        "BUDGET_DOES_NOT_FIT", "GATE_OPEN", "FFMPEG_MISSING", "FFMPEG_LACKS", "revision_conflict",
+        "CHEAPER_FIX_AVAILABLE", "FIX_NOT_APPROVED", "EDIT_HAS_CHANGES", "LAYER_INVALID",
+        "REPAIR_UNSUPPORTED", "REPAIR_FAILED", "REPAIR_OUT_OF_RANGE", "VERSION_NOT_FOUND"
+      ]
+    },
     "anyCode": { "anyOf": [{ "$ref": "#/$defs/surfaceCode" }, { "$ref": "#/$defs/studioCode" }] },
     "quotaUnit": { "enum": ["percent", "credits", "count", "unknown"] },
     "costSource": { "enum": ["measured", "documented", "unknown"] },
@@ -136,13 +147,14 @@
     },
     "budget": {
       "type": "object",
-      "required": ["maxPercentOfWindow", "maxWindows", "maxCredits", "maxAttemptsPerClip"],
+      "required": ["maxPercentOfWindow", "maxWindows", "maxCredits", "maxAttemptsPerClip", "maxFixAttemptsPerShot"],
       "additionalProperties": false,
       "properties": {
         "maxPercentOfWindow": { "type": "number", "minimum": 0, "maximum": 100 },
         "maxWindows": { "type": "integer", "minimum": 0 },
         "maxCredits": { "type": "integer", "minimum": 0 },
-        "maxAttemptsPerClip": { "type": "integer", "minimum": 1 }
+        "maxAttemptsPerClip": { "type": "integer", "minimum": 1 },
+        "maxFixAttemptsPerShot": { "type": "integer", "minimum": 0 }
       }
     },
     "settings": {
@@ -204,10 +216,14 @@
             { "type": "null" },
             {
               "type": "object",
-              "required": ["projectPath"],
+              "required": ["projectPath", "revision", "takenAt", "theme", "fonts", "colors", "logos"],
               "additionalProperties": false,
               "properties": {
                 "projectPath": { "type": "string" },
+                "takenAt": { "$ref": "#/$defs/timestamp" },
+                "theme": { "enum": ["light", "dark"] },
+                "fonts": { "type": "object", "additionalProperties": false },
+                "logos": { "type": "array", "items": false },
                 "font": { "type": "string" },
                 "colors": { "type": "object", "additionalProperties": { "type": "string" } },
                 "revision": { "type": "integer", "minimum": 0 }
@@ -302,6 +318,7 @@
           "additionalProperties": false,
           "properties": {
             "kind": { "const": "segment" },
+            "assetId": { "$ref": "#/$defs/assetId" },
             "clipId": { "$ref": "#/$defs/clipId" },
             "segmentId": { "$ref": "#/$defs/segmentId" }
           }
@@ -389,10 +406,11 @@
     },
     "overlay": {
       "type": "object",
-      "required": ["id", "text", "style", "startBeat", "beats", "position"],
+      "required": ["id", "kind", "text", "style", "startBeat", "beats", "position"],
       "additionalProperties": false,
       "properties": {
         "id": { "$ref": "#/$defs/overlayId" },
+        "kind": { "const": "text" },
         "text": { "type": "string" },
         "style": { "enum": ["title", "lower-third", "caption", "end-card"] },
         "startBeat": { "type": "integer", "minimum": 0 },
@@ -513,6 +531,27 @@
             "proxyId": { "type": "string", "pattern": "^proxy-[0-9]+$" }
           }
         }
+      }
+    },
+    "editVersion": {
+      "type": "object",
+      "required": ["id", "label", "edlRevision", "createdAt"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^ver_[0-9a-z]{1,32}$" },
+        "label": { "type": "string", "pattern": "\\S" },
+        "edlRevision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "renderId": { "type": "string", "pattern": "^(proxy|final)-\\d+$" },
+        "approved": {
+          "type": ["object", "null"],
+          "required": ["at", "by"],
+          "additionalProperties": false,
+          "properties": {
+            "at": { "$ref": "#/$defs/timestamp" },
+            "by": { "enum": ["owner-page", "whatsapp", "agent-relayed", "auto-mode"] }
+          }
+        },
+        "createdAt": { "$ref": "#/$defs/timestamp" }
       }
     },
     "render": {

@@ -8,6 +8,7 @@
 // / `sm-*` prefix for backward compat with the rest of the app.
 // ═══════════════════════════════════════════
 
+import { fetchOpencodeModels, getModelsForProfile, onOpencodeModelsChange } from './agent-runtime-options.js';
 import { emit, on } from './state.js';
 import { getSynabunUpdateData, openSynabunUpdateModal, syncSynabunUpdateData, synabunUpdateMeta } from './ui-update.js';
 import { getToolUpdateData, runToolUpdate, TOOL_LABELS } from './ui-tool-updates.js';
@@ -1003,9 +1004,16 @@ async function cleanupOrphans() {
   } catch {}
 }
 
+onOpencodeModelsChange(() => {
+  if (_prPicker.open && _prPicker.provider === 'opencode') render();
+});
+
 function renderPendingRememberPicker() {
   const provider = _prPicker.provider;
-  const models = _prPicker.modelsByProvider[provider] || [];
+  const models = provider === 'opencode'
+    ? getModelsForProfile(provider).map(m => ({ id: m.id, label: m.provider + ' · ' + m.label }))
+    : _prPicker.modelsByProvider[provider] || [];
+  if (provider === 'opencode' && !models.some(m => m.id === _prPicker.model)) _prPicker.model = '';
   const loading = _prPicker.loading === provider;
 
   const providerBtns = PR_PROVIDERS.map(p => `
@@ -1038,6 +1046,7 @@ function renderPendingRememberPicker() {
 }
 
 async function loadProviderModels(provider) {
+  if (provider === 'opencode') return fetchOpencodeModels();
   if (_prPicker.modelsByProvider[provider]) return _prPicker.modelsByProvider[provider];
   _prPicker.loading = provider;
   render();
@@ -1046,23 +1055,6 @@ async function loadProviderModels(provider) {
     if (provider === 'claude') {
       const r = await fetch('/api/claude/config').then(r => r.json());
       models = (r?.models || []).map(m => ({ id: m.id, label: m.label || m.id }));
-    } else if (provider === 'opencode') {
-      // The connected providers (the compact view), not the whole models.dev catalog.
-      const r = await fetch('/api/opencode/providers/full?view=compact').then(r => r.json()).catch(() => null);
-      const provs = r?.providers || r?.data || r || [];
-      const flat = [];
-      for (const p of (Array.isArray(provs) ? provs : Object.values(provs || {}))) {
-        const pid = p?.id || p?.name || '';
-        const ms = p?.models || {};
-        const list = Array.isArray(ms) ? ms : Object.values(ms);
-        for (const m of list) {
-          const mid = m?.id || m?.name;
-          if (!mid) continue;
-          const id = pid ? `${pid}/${mid}` : mid;
-          flat.push({ id, label: `${pid ? pid + ' · ' : ''}${m?.name || mid}` });
-        }
-      }
-      models = flat;
     } else if (provider === 'antigravity') {
       // What an Antigravity session offers (lib/antigravity/catalog.js: one row per model, its thinking levels apart).
       const r = await fetch('/api/antigravity/models').then(r => r.json()).catch(() => null);

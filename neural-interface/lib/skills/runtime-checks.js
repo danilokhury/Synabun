@@ -25,6 +25,10 @@
 //                is never loosened). A JSON file is changed in one value only, byte for byte otherwise
 //                (lib/skills/json-edit.js): never reformatted. Nothing is changed silently.
 
+import { markdownAgentLayers } from '../opencode-agent-policy.js';
+import { claudeManagedDir } from './roots.js';
+import { realPathOf, sameResolvedPath } from '../path-confine.js';
+import { projectOpenCodeConfigs } from '../mcp-external-servers.js';
 import { spawn } from 'node:child_process';
 import { closeSync, constants, copyFileSync, fstatSync, mkdirSync, openSync, readSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
@@ -111,26 +115,27 @@ export function opencodeSkillPermission(config, name) {
  * @param {(accountId: string) => object} [o.codexEnv] the environment Codex runs under for that account
  * @param {() => object|null} [o.opencodeClient] SynaBun's running OpenCode serve client, when there is one
  */
-export function createSkillsRuntimeChecks({ codexHome, claudeHome, opencodeConfigDir, codexBin = () => null, codexEnv = () => process.env, opencodeClient = () => null, spawnImpl = spawn, timeoutMs = 20000, backupDir = null } = {}) {
+export function createSkillsRuntimeChecks({ platform = process.platform, managedDir = claudeManagedDir(), env = process.env, codexHome, claudeHome, opencodeConfigDir, codexBin = () => null, codexEnv = () => process.env, opencodeClient = () => null, spawnImpl = spawn, timeoutMs = 20000, backupDir = null } = {}) {
   /**
    * Whether the runtime's settings let the skill through, with the setting that does not: `{ state, reason }`.
    * `state` is 'enabled', 'disabled' or 'unknown'; `reason` names the file and the rule only when it is 'disabled'
    * (`kind`: codex-config, claude-override, claude-deny, opencode-permission), or why nothing could be read.
    */
-  function eligibilityDetail({ runtime, name, skillMd, accountId = 'default', projectPath = null }) {
+  function eligibilityDetail({ runtime, name, skillMd, broker = false, agent = null, accountId = 'default', projectPath = null }) {
     if (runtime === 'codex') {
-      const file = join(codexHome(accountId), 'config.toml');
-      const read = readSettingsFile(file);
-      if (read.state === 'absent') return { state: 'enabled', reason: null };   // no config.toml: nothing turns a skill off
-      if (read.state !== 'ok') return { state: 'unknown', reason: { kind: 'unreadable', file } };       // there, but not read whole: it may turn it off
-      const tables = codexSkillConfigs(read.text);
-      const hit = tables.filter((t) => (t.path && resolve(t.path) === resolve(skillMd)) || (t.name && t.name === name));
-      if (!hit.length) return { state: 'enabled', reason: null };
-      const last = hit[hit.length - 1];
-      return last.enabled === false ? { state: 'disabled', reason: { kind: 'codex-config', file, table: { path: last.path, name: last.name } } } : { state: 'enabled', reason: null };
+      const files = [join(codexHome(accountId), 'config.toml')];
+      if (projectPath) files.push(join(projectPath,'.codex','config.toml'));
+      for (const file of files) {
+        const read = readSettingsFile(file);
+        if (read.state === 'absent') continue;
+        if (read.state !== 'ok') return { state:'unknown', reason:{kind:'unreadable', file} };
+        const table = codexSkillConfigs(read.text).filter(t => (t.path && sameResolvedPath(realPathOf(t.path), realPathOf(skillMd), platform)) || (t.name && t.name === name)).at(-1);
+        if (table?.enabled === false) return { state:'disabled', reason:{kind:'codex-config',file,table:{path:table.path,name:table.name}} };
+      }
+      return {state:'enabled',reason:null};
     }
     if (runtime === 'claude') {
-      const files = [join(claudeHome(accountId), 'settings.json')];
+      const files = [join(managedDir,'managed-settings.json'), join(claudeHome(accountId), 'settings.json')];
       if (projectPath) files.push(join(projectPath, '.claude', 'settings.json'), join(projectPath, '.claude', 'settings.local.json'));
       let unknown = null;
       for (const file of files) {
@@ -140,8 +145,14 @@ export function createSkillsRuntimeChecks({ codexHome, claudeHome, opencodeConfi
         let data;
         try { data = JSON.parse(read.text); } catch { unknown = { kind: 'invalid-json', file }; continue; }
         if (data?.skillOverrides && data.skillOverrides[name] === 'off') return { state: 'disabled', reason: { kind: 'claude-override', file, key: name } };
-        const deny = Array.isArray(data?.permissions?.deny) ? data.permissions.deny : [];
-        const rule = deny.find((r) => r === 'Skill' || r === `Skill(${name})` || r === `Skill(${name} *)`);
+        const deny = data?.permissions?.deny ?? [];
+        const ask = broker ? data?.permissions?.ask ?? [] : [];
+        if (!Array.isArray(deny) || !Array.isArray(ask) || !data || typeof data !== 'object' || Array.isArray(data)) return {state:'unknown',reason:{kind:'unreadable',file}};
+        const rule = [...deny,...ask].find(r => {
+          if (r === 'Skill') return true;
+          const pattern = /^Skill\(([^ )]+)(?: .*)?\)$/.exec(r)?.[1];
+          return pattern && skillPatternMatches(pattern, name);
+        });
         if (rule) return { state: 'disabled', reason: { kind: 'claude-deny', file, rule } };
       }
       return unknown ? { state: 'unknown', reason: unknown } : { state: 'enabled', reason: null };
@@ -149,15 +160,36 @@ export function createSkillsRuntimeChecks({ codexHome, claudeHome, opencodeConfi
     if (runtime === 'opencode') {
       // OpenCode 2 reads opencode.json, then opencode.jsonc over it: the last matching rule of both decides.
       let decided = null;
-      for (const file of OPENCODE_CONFIG_FILES) {
-        const full = join(opencodeConfigDir(), file);
+      const files = OPENCODE_CONFIG_FILES.map(file => join(opencodeConfigDir(), file));
+      const extra = projectPath ? projectOpenCodeConfigs(projectPath) : [];
+      if (env.OPENCODE_CONFIG) extra.push(resolve(env.OPENCODE_CONFIG));
+      if (env.OPENCODE_CONFIG_CONTENT) return {state:'unknown',reason:{kind:'unreadable'}};
+      for (const full of [...files, ...extra]) {
+        const local = !files.includes(full);
         const read = readSettingsFile(full);
-        if (read.state === 'absent') continue;
+        if (read.state === 'absent' && !(env.OPENCODE_CONFIG && full === resolve(env.OPENCODE_CONFIG))) continue;
         if (read.state !== 'ok') return { state: 'unknown', reason: { kind: 'unreadable', file: full } };
         let data;
-        try { data = file.endsWith('.jsonc') ? parseJsonc(read.text) : JSON.parse(read.text); } catch { return { state: 'unknown', reason: { kind: 'invalid-json', file: full } }; }
-        const rule = opencodeSkillRule(data, name);
-        if (rule) decided = { ...rule, file: full };
+        try { data = full.endsWith('.jsonc') ? parseJsonc(read.text) : JSON.parse(read.text); } catch { return { state: 'unknown', reason: { kind: 'invalid-json', file: full } }; }
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return {state:'unknown',reason:{kind:'invalid-json',file:full}};
+        const layers = agent ? [data, data.agents?.[agent], data.agent?.[agent]] : [data];
+        for (const layer of layers.filter(Boolean)) {
+          const rule = opencodeSkillRule(layer, name);
+          if (!rule) continue;
+          if (broker && rule.effect === 'ask') return {state:'unknown',reason:{kind:'approval',file:full}};
+          if (!local || rule.effect === 'deny') decided = { ...rule, file: full };
+        }
+      }
+      if (broker && agent) {
+        try {
+          for (const {path:file,config} of markdownAgentLayers(opencodeConfigDir(),projectPath,agent)) {
+            const rule = opencodeSkillRule(config,name);
+            if (rule?.effect === 'ask') return {state:'unknown',reason:{kind:'approval',file}};
+            if (rule?.effect === 'deny' || config.tools?.skill === false) {
+              return {state:'disabled',reason:{kind:'opencode-permission',file,pattern:name,action:'deny'}};
+            }
+          }
+        } catch { return {state:'unknown',reason:{kind:'unreadable'}}; }
       }
       if (decided?.effect !== 'deny') return { state: 'enabled', reason: null };
       return { state: 'disabled', reason: { kind: 'opencode-permission', file: decided.file, pattern: decided.resource, action: 'deny' } };
@@ -182,6 +214,12 @@ export function createSkillsRuntimeChecks({ codexHome, claudeHome, opencodeConfi
     const detail = eligibilityDetail({ runtime, name, skillMd, accountId, projectPath });
     if (detail.state !== 'disabled') return { ok: true, changed: false, state: detail.state, file: detail.reason?.file || null };
     const { file } = detail.reason;
+    if (file === join(managedDir,'managed-settings.json') ||
+        (runtime === 'codex' && file !== join(codexHome(accountId),'config.toml')) ||
+        (runtime === 'opencode' && !OPENCODE_CONFIG_FILES.some(name => join(opencodeConfigDir(),name) === file)) ||
+        (detail.reason.rule?.includes('*') && detail.reason.rule !== 'Skill(' + name + ' *)')) {
+      throw new EnableError(409, 'This rule must be reviewed at its source.', 'settings_unchanged', { file });
+    }
     const read = readSettingsFile(file);
     if (read.state !== 'ok') throw new EnableError(409, `${file} could not be read whole: change it yourself.`, 'settings_unreadable', { file });
     let next;

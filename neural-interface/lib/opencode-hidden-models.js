@@ -103,7 +103,7 @@ export function createOpencodeHiddenModelsStore({
    * The list to go by while the file cannot be read: the last this process saw, else the copy of the last save,
    * else none, marked `unknown` (still a written store, so no window migrates over it): an unknown list is never
    * "nothing is off". The Assistant withholds OpenCode from routing and dispatch while it is unknown
-   * (lib/assistant-catalog.js hiddenListUnknown); the pickers show every model, as they did before any list.
+   * (lib/assistant-catalog.js hiddenListUnknown); selectors wait for a known list.
    */
   function lastGood(why) {
     let value = cached?.value?.initialized && !cached.value.unknown ? cached.value : null;
@@ -139,7 +139,7 @@ export function createOpencodeHiddenModelsStore({
   }
   function remember(found, stamp) {
     noteVersion(found.value.version);
-    cached = { stamp, value: found.value, set: new Set(found.value.models), readable: found.readable };
+    cached = { stamp, value: found.value, set: new Set(found.value.models.map(id => id.toLowerCase())), readable: found.readable };
     return cached.value;
   }
   // The generation of the count of versions: a page orders the answers and broadcasts it gets by (generation,
@@ -160,9 +160,12 @@ export function createOpencodeHiddenModelsStore({
     if (cached && seen.state !== 'unknown' && cached.stamp === seen.stamp) return cached.value;
     return remember(load(), seen.state === 'unknown' ? null : seen.stamp);
   }
+  // Read the ids and their revision together, even if another process writes the file.
+  function snapshot() { return { ...read(), generation: currentGeneration }; }
   function list() { return read().models; }
   function hiddenSet() { read(); return cached.set; }
-  function has(id) { return hiddenSet().has(String(id || '').trim()); }
+  // The completion picker asks one id at a time. An unknown list withholds every id.
+  function has(id) { return hiddenSet().has(String(id || '').trim().toLowerCase()) || !!cached.value.unknown; }
   /** Whether the file, when there is one, could be read at the last look. */
   function readable() { read(); return cached.readable !== false; }
   /** False while the file cannot be read and neither this process nor the copy of the last save knows the list. */
@@ -273,7 +276,7 @@ export function createOpencodeHiddenModelsStore({
 
   function onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); }
 
-  return { read, list, hiddenSet, has, readable, known, unknownReason, generation, set, migrate, update, change, onChange, path, lockPath };
+  return { read, snapshot, list, hiddenSet, has, readable, known, unknownReason, generation, set, migrate, update, change, onChange, path, lockPath };
 }
 
 /** 409 HIDDEN_RELOAD_REQUIRED: a whole list made on another version than the one on disk. */

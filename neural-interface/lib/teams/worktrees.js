@@ -598,6 +598,22 @@ export function createTeamWorktrees({ state, git, locks, setup: defaultSetup = n
   }
 
   /**
+   * Is `live`, the integration branch's head, the commit SynaBun joined every slice on and tested last? What `land`
+   * asks of a landing that is not the owner's, asked of one somebody made by hand.
+   * → { ok, code, detail }
+   */
+  function testedCheck(record, live) {
+    const branch = integrationBranchName(record.teamId);
+    const head = record.integration.head;
+    const open = record.plan.slices.filter((slice) => sliceState(record, slice.id) !== 'integrated');
+    if (open.length) return { ok: false, code: 'TEAM_NOT_READY', detail: `Not every slice is joined: ${open.map((slice) => `${slice.id} is ${sliceState(record, slice.id)}`).join(', ')}.` };
+    if (live !== head) return { ok: false, code: 'INTEGRATION_MOVED', detail: `${branch} is at ${live || 'no commit'}, not at the commit SynaBun left it on (${head}): somebody moved it.` };
+    const tests = record.integration.tests;
+    if (tests?.ok !== true || tests.commit !== head) return { ok: false, code: 'TESTS_NOT_PASSED', detail: `${branch} (${head.slice(0, 12)}) has not passed the team's tests, so SynaBun cannot vouch for what was merged.` };
+    return { ok: true, code: null, detail: `Every slice is joined and the tests passed on ${head.slice(0, 12)}.` };
+  }
+
+  /**
    * A `ready` code team whose joined work is on its base branch already (merged outside `land`, its worktrees and
    * branches still there): where, and whether its worktrees and branches could go now with nothing lost (`clean`:
    * every guarded check passes). Read only and without a lock: a list asks it. Null for any other team, and when git
@@ -630,11 +646,13 @@ export function createTeamWorktrees({ state, git, locks, setup: defaultSetup = n
    * uncommitted changes and a branch whose commits are nowhere else are kept and reported, unless `force: true`.
    * `guarded: true` removes all or nothing, after every check passed (guardedChecks); with `mergedOutside: true` it
    * takes a `ready` team whose work is on its base branch already, records that landing (`landed.external`) and
-   * removes its worktrees and branches the same way.
+   * removes its worktrees and branches the same way. `tested: true` (with `mergedOutside`; the Assistant's cleanup)
+   * also asks for what its own landing would need (testedCheck), and a refusal after the landing was recorded takes
+   * that record back: the team is `ready` as before.
    *
    * @returns {Promise<{ ok: true, complete: boolean, removed: object[], kept: object[] } | { ok: false, code: string }>}
    */
-  async function remove(teamId, { discard = false, force = false, guarded = false, checkOnly = false, mergedOutside = false } = {}) {
+  async function remove(teamId, { discard = false, force = false, guarded = false, checkOnly = false, mergedOutside = false, tested = false } = {}) {
     const record = await get(teamId);
     if (!record) return refuse('TEAM_NOT_FOUND', `No team named "${teamId}" is recorded.`);
     if (guarded && record.plan.readOnly) return refuse('TEAM_NOT_LANDED', 'Read-only teams cannot land.', { checks: [{ name: 'landed', ok: false, detail: 'Read-only team' }] });
@@ -670,9 +688,10 @@ export function createTeamWorktrees({ state, git, locks, setup: defaultSetup = n
           if (!on.ok) return refuse('NOT_ON_TARGET', on.detail, { checks });
         }
         const { targetHead, items, checks: guardedList } = await guardedChecks(subject, target);
+        if (mergedOutside && tested) checks.push({ name: 'tested', ...testedCheck(subject, items.find((item) => item.sliceId === INTEGRATION_SLICE_ID).head) });
         checks.push(...guardedList);
         const failed = checks.find(c => !c.ok);
-        if (failed) return refuse(failed.name === 'merged' ? 'BRANCH_NOT_MERGED' : 'WORKTREE_DIRTY', failed.detail, { checks });
+        if (failed) return refuse(failed.name === 'tested' ? failed.code : failed.name === 'merged' ? 'BRANCH_NOT_MERGED' : 'WORKTREE_DIRTY', failed.detail, { checks });
         if (checkOnly) return { ok: true, checks };
         // The team's work is on its base branch: that is a landing, made by somebody else. It is written before
         // anything is removed, so a stop half-way leaves a team that says where its work is.
@@ -686,6 +705,7 @@ export function createTeamWorktrees({ state, git, locks, setup: defaultSetup = n
           };
           await state.writeTeam(teamId, 'merged', { landing: null, landed: landedOutside });
         }
+        const takeBack = async () => { if (landedOutside && tested) await state.writeTeam(teamId, 'ready', { landed: null }); };
         // Detach each verified worktree at its checked commit. The transaction below deletes the team's refs
         // together only if they and the landing target still match the commits used in the merge checks.
         const cwd = record.projectPath;
@@ -703,6 +723,7 @@ export function createTeamWorktrees({ state, git, locks, setup: defaultSetup = n
           if (!detach.ok) {
             const failures = await reattach();
             if (failures.length) throw new Error(`Cleanup interrupted: ${failures.join('; ')}`);
+            await takeBack();
             return refuse('WORKTREE_DIRTY', `${item.path}: could not be detached for the branch deletion (${gitSaid(detach)}). Nothing was removed.`, { checks });
           }
           detached.push(item);
@@ -715,6 +736,7 @@ export function createTeamWorktrees({ state, git, locks, setup: defaultSetup = n
         if (!settled.ok) {
           const failures = await reattach();
           if (failures.length) throw new Error(`Cleanup interrupted: ${gitSaid(settled)}; ${failures.join('; ')}`);
+          await takeBack();
           const moved = [];
           for (const item of [{ branch: target, head: targetHead }, ...items]) {
             const current = await commitOf(git, cwd, `refs/heads/${item.branch}`);

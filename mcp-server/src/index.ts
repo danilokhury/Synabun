@@ -39,7 +39,8 @@ import { registerSkillTools } from './tools/skill.js';
 import { registerAgentDefinitionTools } from './tools/agent-definition.js'; // agents-p6
 import { registerWhatsAppSendFileTool } from './tools/whatsapp-send-file.js';
 import { registerComputerTools } from './tools/computer.js';
-import { toolGroupsSchema, toolGroupsDescription, handleToolGroups } from './tools/tool-groups.js';
+import { compactTransport } from './services/compact-tools.js';
+import { brokerHelp, brokerSchema, toolGroupsSchema, toolGroupsDescription, handleToolGroups } from './tools/tool-groups.js';
 import { choiceSchema, choiceDescription, handleChoice } from './tools/choice.js';
 import { crashLogSchema, crashLogDescription, handleCrashLog } from './tools/crash-log.js';
 import { fatalHandler, startMcpCrashGuard } from './services/crash-guard.js';
@@ -51,7 +52,7 @@ import {
 import { invalidateCategoryCache, setOnExternalChange, startWatchingCategories, stopWatchingCategories, initCategoryCache } from './services/categories.js';
 import { healCodexConfig } from './services/codex-config-heal.js';
 import type { CallerRole } from './services/identity.js';
-import { sanitizePin } from './services/identity.js'; // agents-p4
+import { isHttpMode, sanitizePin } from './services/identity.js'; // agents-p4
 import type { RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getEnvPath, config } from './config.js';
 import { SERVER_VERSION } from './version.js';
@@ -162,12 +163,15 @@ export function registerTools(server: McpServer, runtime: ToolRuntime = new Tool
   const restoreTool = server.tool('restore', restoreDescription, restoreSchema, whenStoreReady(handleRestore));
   const reflectTool = server.tool('reflect', reflectDescription, buildReflectSchema(), whenStoreReady(handleReflect));
   const memoriesTool = server.tool('memories', memoriesDescription, buildMemoriesSchema(), whenStoreReady(handleMemories));
+  const groupsTool = server.tool('tool_groups', toolGroupsDescription, toolGroupsSchema, (args, extra) => handleToolGroups(runtime, args, extra.signal));
+  if (!isHttpMode() && (process.env.SYNABUN_RUN_MODE === 'task' || runtime.getRole() === 'assistant')) enableBroker(groupsTool);
   const ungrouped = [
     rememberTool, recallTool, forgetTool, restoreTool, reflectTool, memoriesTool,
     server.tool('category', categoryDescription, categorySchema, whenStoreReady(handleCategory)),
-    server.tool('sync', syncDescription, syncSchema, whenStoreReady(handleSync)),
+    // registerTool, not tool(): the schema is a strict object, so an argument sync does not have is refused.
+    server.registerTool('sync', { description: syncDescription, inputSchema: syncSchema }, whenStoreReady(handleSync)),
     server.tool('loop', loopDescription, loopSchema, handleLoop),
-    server.tool('tool_groups', toolGroupsDescription, toolGroupsSchema, (args) => handleToolGroups(runtime, args)),
+    groupsTool,
     server.tool('choice', choiceDescription, choiceSchema, (args) => handleChoice(server, args)),
     // Reads files only (the crash reports in the data home): it answers whatever the memory store is doing.
     server.tool('crash_log', crashLogDescription, crashLogSchema, (args) => handleCrashLog(args)),
@@ -201,7 +205,15 @@ export function registerTools(server: McpServer, runtime: ToolRuntime = new Tool
     previousOnClose?.();
   };
 
-  return { rememberTool, recallTool, reflectTool, memoriesTool, runtime };
+  return { rememberTool, recallTool, reflectTool, memoriesTool, runtime, groupsTool };
+}
+
+function enableBroker(tool: RegisteredTool) {
+  tool.update({ description: toolGroupsDescription + brokerHelp, paramsSchema: brokerSchema });
+}
+export function enableSessionBroker(target: McpServer) {
+  const tool = serverToolRefs.get(target)?.groupsTool;
+  if (tool) enableBroker(tool);
 }
 
 // ── Tool Usage Tracking ──────────────────────────────────────────────
@@ -617,6 +629,10 @@ async function main() {
   await bindTeamContext(server);
 
   const transport = new StdioServerTransport();
+  if (process.env.SYNABUN_COMPACT_TOOLS === 'opencode' &&
+      (mainToolRuntime.getRole() === 'assistant' || process.env.SYNABUN_RUN_MODE === 'task')) {
+    compactTransport(transport, mainToolRuntime);
+  }
   await server.connect(transport);
   // connect() owns transport.onclose and forwards it here; chain after it so
   // a closed transport also ends the process.

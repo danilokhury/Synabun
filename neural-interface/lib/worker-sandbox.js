@@ -363,7 +363,8 @@ export function writeWorkerSandbox({ dir, profile, realExecutable = null, nodeRu
  */
 export function workerSandboxPlan({ confinement, serverPort = null, reservedPortRange = null, extraDenyPorts = [], denyPaths = [], allowPaths = [], allowReadFiles = [], strictLocal = null, platform = process.platform } = {}) {
   if (!sandboxSupported(platform)) return null;
-  if (!confinement || !confinement.enforced) return null; // only an enforced guard (read-only / workspace) is wrapped
+  // Only an enforced guard (read-only / workspace) is wrapped, and never while the sandbox is off (`sandbox: false`).
+  if (!confinement || !confinement.enforced || confinement.sandbox === false) return null;
   const denyPorts = [];
   const denyLocalPorts = [];
   const own = Number(serverPort || confinement.serverPort) || null;

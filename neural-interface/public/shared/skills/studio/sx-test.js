@@ -55,7 +55,7 @@ export function testErrorText(t, error) {
     ASSISTANT_CREDENTIAL_REQUIRED: 'owner', OWNER_REQUIRED: 'owner',
     runtime_unavailable: 'unavailable', grader_unavailable: 'unavailable',
     model_unavailable: 'unavailable', MODEL_UNKNOWN: 'unavailable', MODEL_DISABLED: 'unavailable',
-    runtime_model_required: 'runtimeModelRequired',
+    runtime_model_required: 'runtimeModelRequired', model_switched_off: 'modelSwitchedOff',
     grader_codex_not_allowed: 'graderCodexNotAllowed',
     codex_not_confirmed: 'codex', not_found: 'missing', revision_not_found: 'missing',
     queue_full: 'queueFull', evals_unavailable: 'notReady', suite_invalid: 'suite',
@@ -388,7 +388,7 @@ export function requestOf(form, { revisionId, purpose = 'evals', caseIds = null 
  * is one disabled line. `words`: { provider(p), providerOff(p, reason), model?(p, m), loadingModels?(p), noModels?(p),
  * catalogError?(p) }.
  */
-export function runtimeEntries({ options, catalog = null, selected = '', words, allowNone = false, noneLabel = '', noneDisabled = false, catalogError = false }) {
+export function runtimeEntries({ options, catalog = null, selected = '', words, allowNone = false, noneLabel = '', noneDisabled = false, catalogError = false, unavailable = null }) {
   const activeSelected = isExplicitRuntime(selected) ? selected : '';
   const entries = allowNone ? [{ value: '', label: noneLabel, selected: !activeSelected, ...(noneDisabled ? { disabled: true } : {}) }] : [];
   const labelForModel = (p, m) => (typeof words.model === 'function' ? words.model(p, m) : `${words.provider(p)} · ${String(m.label || m.id)}`);
@@ -401,6 +401,8 @@ export function runtimeEntries({ options, catalog = null, selected = '', words, 
       const id = String(m.id).trim();
       if (!id || id.toLowerCase() === 'auto') continue;
       const value = `${p}|${id}`;
+      // A model the user switched off (`unavailable`) is never offered; when it is the pick it is shown below.
+      if (typeof unavailable === 'function' && unavailable(value) === true) continue;
       options_.push({ value, label: labelForModel(p, m), selected: activeSelected === value });
     }
     if (!options_.length) {
@@ -415,7 +417,11 @@ export function runtimeEntries({ options, catalog = null, selected = '', words, 
   }
   if (activeSelected && !entries.some((e) => (e.options || [e]).some((o) => o.value === activeSelected))) {
     const r = runtimeOf(activeSelected);
-    if (r) entries.push({ value: activeSelected, label: `${words.provider(r.provider)} · ${r.model}`, selected: true });
+    // A pick of a model that is switched off stays the choice, greyed and marked, so what is shown is what a run
+    // names: the start is refused until another is picked (sx-test-view.js start).
+    const gone = !!r && typeof unavailable === 'function' && unavailable(activeSelected) === true;
+    const label = r ? `${words.provider(r.provider)} · ${r.model}` : '';
+    if (r) entries.push({ value: activeSelected, label: gone && typeof words.unavailable === 'function' ? words.unavailable(label) : label, selected: true, ...(gone ? { disabled: true } : {}) });
   }
   return entries;
 }

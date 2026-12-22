@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os';
 import { dirname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CODEX_PROBE_SANDBOX_ARGS } from './agent-sandbox-elevation.js';
+import { binaryFileKey, binaryIdentity } from './opencode-turn-release.js';
 
 export const CODEX_GATE_HOOK_PATH = resolve(dirname(fileURLToPath(import.meta.url)), 'assistant-brains', 'codex-route-gate-hook.mjs');
 export const CODEX_BROWSER_POLICY_HOOK_PATH = resolve(dirname(fileURLToPath(import.meta.url)), 'assistant-brains', 'codex-browser-policy-hook.mjs');
@@ -123,12 +124,21 @@ function probe({ codexBin, command, timeoutMs, spawnImpl }) {
 }
 
 const trustCache = new Map();
+const TRUST_CACHE_MAX = 12;
 
-/** { key, hash } for the gate hook on this Codex binary, or null (probe failed). Cached per binary + command. */
-export function codexGateTrust({ codexBin = 'codex', command = codexGateHookCommand(), timeoutMs = 12_000, spawnImpl = spawn } = {}) {
-  const cacheKey = `${codexBin}\n${command}`;
+/**
+ * { key, hash } for the gate hook on this Codex binary, or null (probe failed). Cached per binary + command, where
+ * "binary" is the file as it is now (its real path, size and times: lib/opencode-turn-release.js binaryIdentity),
+ * not only its path: an update of Codex in place is another program, whose hook hash is asked again without a
+ * restart of SynaBun. A bare command name has no file to read and is keyed by its name, as before.
+ */
+export function codexGateTrust({ codexBin = 'codex', command = codexGateHookCommand(), timeoutMs = 12_000, spawnImpl = spawn, identityOf = binaryIdentity } = {}) {
+  let file = null;
+  try { file = binaryFileKey(identityOf(codexBin)); } catch { file = null; }
+  const cacheKey = `${file || codexBin}\n${command}`;
   if (!trustCache.has(cacheKey)) {
     trustCache.set(cacheKey, probe({ codexBin, command, timeoutMs, spawnImpl }).then((trust) => { if (!trust) trustCache.delete(cacheKey); return trust; }));
+    while (trustCache.size > TRUST_CACHE_MAX) trustCache.delete(trustCache.keys().next().value);
   }
   return trustCache.get(cacheKey);
 }

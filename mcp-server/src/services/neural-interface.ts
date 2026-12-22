@@ -315,6 +315,10 @@ export function isMissingRoute(result: NiResponse | null | undefined): boolean {
  * caller that must prepare a page before it runs something there (a Bluesky script needs a bsky.app document, a
  * replacement tab is about:blank) and recovers by itself (refreshSession).
  */
+export function brokerRequest(body: Record<string, unknown>, signal?: AbortSignal): Promise<NiResponse> {
+  return runWithBrowserCancellation(signal, () => requestOnce('POST', '/api/assistant/broker', body, 90_000, {}, true));
+}
+
 async function request(
   method: string,
   path: string,
@@ -2143,6 +2147,7 @@ export async function agentsStudio(method: 'GET' | 'POST' | 'PATCH', path: strin
 export type AssistantProvider = 'claude-code' | 'codex' | 'opencode' | 'antigravity';
 
 export type AssistantDispatchBody = {
+  skills?: string[];
   /** Optional when routeId names an approved route (the server applies it). */
   provider?: AssistantProvider;
   task: string;
@@ -2201,8 +2206,8 @@ function queryString(params: Record<string, string | number | boolean | undefine
   return rendered ? `?${rendered}` : '';
 }
 
-export async function assistantCatalog(opts: { provider?: string; search?: string } = {}): Promise<NiResponse> {
-  return request('GET', `/api/assistant/catalog${queryString({ view: 'brain', provider: opts.provider, q: opts.search })}`, undefined, LONG_TIMEOUT);
+export async function assistantCatalog(opts: { provider?: string; search?: string; guide?: string } = {}): Promise<NiResponse> {
+  return request('GET', `/api/assistant/catalog${queryString({ view: 'brain', provider: opts.provider, q: opts.search, guide: opts.guide })}`, undefined, LONG_TIMEOUT);
 }
 
 // agent_models: the Models list as the user's manager shows it (every row, on or off), a switch the user asked the
@@ -2297,6 +2302,11 @@ export async function assistantResult(runId: string): Promise<NiResponse> {
 
 export async function assistantTranscript(runId: string, opts: { format?: string; tail?: number; maxChars?: number; offset?: number } = {}): Promise<NiResponse> {
   return request('GET', assistantRunPath(runId, `/transcript${queryString({ format: opts.format, tail: opts.tail, maxChars: opts.maxChars, offset: opts.offset })}`), undefined, LONG_TIMEOUT);
+}
+
+/** The calling Assistant conversation's own messages. Which one: the server reads it from the brain's launch credential. */
+export async function assistantChatHistory(opts: { query?: string; from?: string; maxChars?: number } = {}): Promise<NiResponse> {
+  return request('GET', `/api/assistant/chat-history${queryString({ query: opts.query, from: opts.from, maxChars: opts.maxChars })}`, undefined, LONG_TIMEOUT);
 }
 
 export async function assistantSend(runId: string, body: { text: string; queue?: boolean }): Promise<NiResponse> {

@@ -18,7 +18,8 @@
 //             carries `landing.preview`, what a landing sent now would be told, and a landing that names the
 //             heads it was confirmed for is refused when they are elsewhere (LANDING_PREVIEW_STALE)
 //   cleanup   after a landing, the team's worktrees and branches, once every one is merged and clean (the owner's
-//             word: from Agents Studio, or the Assistant after the owner said yes in its session)
+//             word: from Agents Studio, or the Assistant after the owner said yes in its session); the Assistant's
+//             also after a merge somebody made by hand, once git proves it
 //   discard   stop the workers, give the work up (what holds work is kept unless the owner says `force`); the
 //             owner's Discard & remove forgets the team in the same step when nothing of it is left
 //   remove    forget a closed team (its record here), only once nothing of it is left on disk or in git
@@ -43,6 +44,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync
 import { dirname, join } from 'node:path';
 import { AGENT_DENSITY_LABELS, DEFAULT_AGENT_DENSITY, maxWorkers, normalizeAgentDensity } from '../agents/density.js';
 import { splitTitle } from '../agents/split.js';
+import { HOST_SANDBOX_ON_CODE, HOST_SANDBOX_ON_TEXT } from '../assistant-router.js';
 import { sessionRecipient } from '../coordination/store.js';
 import {
   PEER_NOTICE, TEAM_ACTION_KINDS, TEAM_MESSAGE_KINDS, conflictFollowUp, peerMessagesText, reopenFollowUp, teamBrief, testsFailedFollowUp,
@@ -221,6 +223,8 @@ export function createTeamScheduler({
   teams, coordination, dispatcher: givenDispatcher, density = null, router: givenRouter = null, session: sessionInfo = null,
   git = null, dataDir, broadcast = () => {}, limits: limitOverrides = {}, now = Date.now, log = () => {},
   lastOwnerTurnAt = null,
+  // Protect workers now ('enforce' | 'warn' | 'off'): a route that needs the host starts a team only with it off.
+  workerGuard = null,
   newRunId = () => randomBytes(16).toString('hex'),
 } = {}) {
   if (!teams || typeof teams.create !== 'function') throw new Error('createTeamScheduler needs { teams } (lib/teams/index.js createTeams)');
@@ -253,6 +257,7 @@ export function createTeamScheduler({
 
   const dispatcherOf = () => { try { return (typeof givenDispatcher === 'function' ? givenDispatcher() : givenDispatcher) || null; } catch { return null; } };
   const routerOf = () => { try { return (typeof givenRouter === 'function' ? givenRouter() : givenRouter) || null; } catch { return null; } };
+  const sandboxMode = () => { try { return workerGuard?.() || 'enforce'; } catch { return 'enforce'; } };
   const say = (tag, detail) => { try { log(tag, detail); } catch { /* a log never stops a team */ } };
 
   // ── the scheduler's own record ─────────────────────────────────────────────
@@ -265,9 +270,9 @@ export function createTeamScheduler({
       if (typeof router?.forgetTeamRoute === 'function') router.forgetTeamRoute({ routeId, sessionId, teamId });
     } catch (error) { say('teams:route-cleanup-failed', { teamId, routeId, error: error?.message || String(error) }); }
   }
-  function save(record) {
+  function save(record, { touch = true } = {}) {
     if (removedTeams.has(record.teamId)) return record;
-    record.updatedAt = iso(now());
+    if (touch) record.updatedAt = iso(now());
     records.set(record.teamId, record);
     try {
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
@@ -629,6 +634,9 @@ export function createTeamScheduler({
     if (currentTask && found.taskId && currentTask !== found.taskId) return refuse('TEAM_ROUTE_TASK_CHANGED', 'This route belongs to an earlier user task.', { status: 409 });
     if (found.status !== 'approved') return refuse('TEAM_ROUTE_NOT_APPROVED', `Route ${routeId} is ${found.status}: a team starts once its route is approved.`, { status: 409, routeStatus: found.status });
     if (found.target?.kind === 'direct') return refuse('TEAM_ROUTE_IS_DIRECT', `Route ${routeId} was decided to run here, in this conversation: a team's slices run on workers. Route the task again for a worker model.`, { status: 409 });
+    // The route needs the host and the worker sandbox is on again: refused before any worktree is made (the router
+    // refuses each slice's dispatch the same way).
+    if (found.hostAccess && sandboxMode() !== 'off') return refuse(HOST_SANDBOX_ON_CODE, HOST_SANDBOX_ON_TEXT, { status: 409 });
     return { ok: true, route: found };
   }
 
@@ -670,7 +678,7 @@ export function createTeamScheduler({
     const at = iso(now());
     const record = {
       v: 1, teamId: checked.plan.teamId, title: checked.title, projectPath: checked.plan.projectPath, sessionId: session,
-      density: checked.density.level, workflowId: `team:${checked.plan.teamId}`, routeId: routeId ? String(routeId) : null, taskClass,
+      density: checked.density.level, workflowId: `team:${checked.plan.teamId}`, routeId: routeId ? String(routed.route?.routeId || routeId) : null, taskClass,
       dispatch: defaults, plan: checked.plan, status: 'running', attention: null, eventSeq: 0,
       slices: Object.fromEntries(checked.plan.slices.map((slice) => [slice.id, { phase: 'waiting', runId: null, runIds: [], attempts: {}, deferrals: 0, lastReport: null }])),
       landing: null, cleanup: null, createdAt: at, updatedAt: at,
@@ -1890,6 +1898,11 @@ export function createTeamScheduler({
    * the owner's own page (Agents Studio, whose route only the owner reaches): its confirmation is the owner's
    * word. Anybody else (the Assistant's agent_team) needs, besides `userConfirmed`, an owner UI turn in the team's
    * session after the landing, so a worktree is never deleted on the model's word alone.
+   *
+   * The Assistant's cleanup also takes a `ready` team somebody merged into its base branch by hand, when git proves
+   * it (onTargetOf) and the merged head is the one SynaBun tested last (`tested`). There is no landing time then: the
+   * owner's turn must come after SynaBun first saw the work there (`record.onTargetSeen`). The owner's page has
+   * cleanupMerged for such a team.
    */
   function cleanup(teamId, { sessionId = null, userConfirmed = false, by = null, previewOnly = false } = {}) {
     const record = records.get(String(teamId || ''));
@@ -1902,9 +1915,18 @@ export function createTeamScheduler({
       let ownerAt = null;
       if (verified) { try { ownerAt = await lastOwnerTurnAt(record.sessionId); } catch {} }
       const timestamp = value => typeof value === 'number' ? value : Date.parse(value);
-      const confirmed = userConfirmed === true && (owner || !verified || timestamp(ownerAt) > timestamp(record.landing?.at));
-      const checks = [{ name: 'confirmed', ok: confirmed, detail: owner ? 'Requires the owner\'s explicit confirmation from SynaBun\'s own page.' : verified ? 'Requires explicit confirmation and an owner UI turn after landing.' : 'Owner-turn timing unverified; explicit confirmation required.' },
-        { name: 'landed', ok: record.status === 'landed', detail: `Team status: ${record.status}` }];
+      // Merged by hand: asked of git before anything else, because the owner's yes is measured against what it says.
+      const byHand = !owner && record.status === 'ready' && !record.plan.readOnly;
+      const outside = byHand ? await onTargetOf(record, { full: true }) : null;
+      const handCheck = byHand ? await teams.modules.worktrees.remove(record.teamId, { guarded: true, mergedOutside: true, tested: true, checkOnly: true }) : null;
+      const onTarget = handCheck?.checks?.find((check) => check.name === 'on-target');
+      const landed = record.status === 'landed' || !!(outside && onTarget?.ok);
+      const since = byHand ? record.onTargetSeen?.at : record.landing?.at;
+      const confirmed = userConfirmed === true && (owner || !verified || timestamp(ownerAt) > timestamp(since));
+      const checks = [{ name: 'confirmed', ok: confirmed, detail: owner ? 'Requires the owner\'s explicit confirmation from SynaBun\'s own page.' : !verified ? 'Owner-turn timing unverified; explicit confirmation required.' : outside ? `Requires explicit confirmation and an owner UI turn after SynaBun first saw the work on ${outside.branch} (${since}). Ask the user now, then call cleanup again after their yes.` : 'Requires explicit confirmation and an owner UI turn after landing.' },
+        { name: 'landed', ok: landed, detail: !byHand ? `Team status: ${record.status}` : landed ? `Not landed by SynaBun: ${onTarget.detail}` : `Team status: ready, not landed. ${onTarget?.detail || handCheck?.message || 'Git could not be asked whether its work is on its base branch.'}` }];
+      // Nothing of an open team can be confirmed away: where its work is comes first.
+      if (!owner && !landed && OPEN_STATUSES.has(record.status)) checks.reverse();
       const dispatcher = dispatcherOf();
       const finalIds = new Set();
       const ids = new Set();
@@ -1927,7 +1949,6 @@ export function createTeamScheduler({
       // dropped: active runs are always kept and the registry loads when the dispatcher is made) cannot be running:
       // once the team is landed it is reported as gone and does not block. A lookup that fails is never "gone".
       const gone = [];
-      const landed = record.status === 'landed';
       if (Array.isArray(listed)) {
         for (const run of listed) ids.add(run.runId);
         for (const id of ids) {
@@ -1946,19 +1967,27 @@ export function createTeamScheduler({
         detail: !Array.isArray(listed) ? 'Complete team run inventory unavailable.'
           : pending.length ? [pending.join(', '), goneNote].filter(Boolean).join('; ')
             : ['All team runs ended and final workers reported done.', goneNote].filter(Boolean).join(' ') });
-      const preflight = await teams.modules.worktrees.remove(record.teamId, { guarded: true, checkOnly: true });
+      const preflight = handCheck || await teams.modules.worktrees.remove(record.teamId, { guarded: true, checkOnly: true });
       checks.push(...(preflight.checks || []));
       // A preview runs exactly the same worker and Git checks, and never reaches remove.
       const failed = checks.find(c => !c.ok && !(previewOnly && c.name === 'confirmed'));
-      if (failed) return refuse({ confirmed: 'CLEANUP_NOT_CONFIRMED', landed: 'TEAM_NOT_LANDED', 'runs ended': 'TEAM_RUNS_ACTIVE', merged: 'BRANCH_NOT_MERGED', clean: 'WORKTREE_DIRTY' }[failed.name], failed.detail, { checks });
+      if (failed) return refuse({ confirmed: 'CLEANUP_NOT_CONFIRMED', landed: 'TEAM_NOT_LANDED', 'runs ended': 'TEAM_RUNS_ACTIVE', merged: 'BRANCH_NOT_MERGED', clean: 'WORKTREE_DIRTY', tested: preflight.code }[failed.name], failed.detail, { checks });
       if (!preflight.ok) return { ...preflight, checks };
       if (previewOnly) return { ok: true };
+      const evidence = { ...(gone.length ? { goneRuns: gone } : {}), ...(!owner && !verified ? { confirmation: 'unverified' } : {}) };
+      if (byHand) {
+        const { out, landed: merged } = await removeMergedOutside(record, { by: 'assistant', tested: true, targetHead: outside.targetHead });
+        if (!out.ok) return { ...out, checks: [...checks, ...(out.checks || [])] };
+        const where = { targetBranch: merged.targetBranch, commit: merged.to, external: true };
+        await emit(record, 'team_cleaned', { text: `Merged into ${merged.targetBranch} outside SynaBun (commit ${merged.to}), not landed by it. Confirmed cleanup removed the team worktrees and branches.`, by: 'assistant', ...where });
+        return { ok: true, teamId: record.teamId, mergedOutside: true, targetBranch: where.targetBranch, commit: where.commit, removed: out.removed, ...evidence };
+      }
       const out = await teams.remove(record.teamId, { guarded: true });
       if (!out.ok) return { ...out, checks: [...checks, ...(out.checks || [])] };
       record.cleanedAt = iso(now());
       record.cleanup = { complete: true, removed: out.removed, by: owner ? 'owner' : 'assistant' };
       await emit(record, 'team_cleaned', { text: owner ? 'The owner cleaned up the team\'s worktrees and branches from Agents Studio.' : 'Confirmed cleanup removed the team worktrees and branches.', by: owner ? 'owner' : 'assistant' });
-      return { ok: true, teamId: record.teamId, removed: out.removed, ...(gone.length ? { goneRuns: gone } : {}), ...(!owner && !verified ? { confirmation: 'unverified' } : {}) };
+      return { ok: true, teamId: record.teamId, removed: out.removed, ...evidence };
     });
   }
 
@@ -2178,12 +2207,18 @@ export function createTeamScheduler({
    * A `ready` code team whose joined work reached its base branch outside `land` (somebody merged the integration
    * branch by hand), its worktrees and branches still there: where, and whether they could go now (`clean`: every
    * worktree clean, every branch merged into the base branch, no worker alive). Asked of git (teams.onTarget), never
-   * of the records; null for every other team. `full`: also what keeps it from being clean.
+   * of the records; null for every other team. `full`: also what keeps it from being clean. When SynaBun first saw
+   * that head there is kept (`record.onTargetSeen`): an Assistant's cleanup needs an owner's turn after it.
    */
   async function onTargetOf(record, { full = false } = {}) {
     if (record.status !== 'ready' || record.plan?.readOnly === true || typeof teams.onTarget !== 'function') return null;
     let found = null;
     try { found = await teams.onTarget(record.teamId); } catch (error) { say('teams:on-target-failed', { teamId: record.teamId, error: error?.message || String(error) }); return null; }
+    const seen = record.onTargetSeen;
+    if (record.status === 'ready' && (found ? seen?.branch !== found.branch || seen?.head !== found.head : seen)) {
+      record.onTargetSeen = found ? { branch: found.branch, head: found.head, at: iso(now()) } : null;
+      save(record, { touch: false });
+    }
     if (!found) return null;
     const live = liveRunsOf(record);
     const runs = live === null ? null : live.length;
@@ -2213,6 +2248,36 @@ export function createTeamScheduler({
   }
 
   /**
+   * The removal of a team whose work somebody merged into its base branch, and what the team's record says of it: a
+   * landing made outside SynaBun (`landing.external`), then the clean-up. Refused after that landing was recorded,
+   * the team keeps its worktrees and says where its work is. The caller checked who asks, and emits `team_cleaned`.
+   */
+  async function removeMergedOutside(record, { by, tested = false, targetHead = null }) {
+    let out;
+    try {
+      out = await teams.remove(record.teamId, { guarded: true, mergedOutside: true, ...(tested ? { tested } : {}) });
+    } catch (error) {
+      out = refuse('CLEANUP_INTERRUPTED', `${error?.message || String(error)}. Look at the team's worktrees before trying again.`, { status: 500 });
+    }
+    // The landing is recorded before anything is removed: whatever came of the removal, the journal may say so now.
+    const journal = await journalOf(record.teamId);
+    const landed = journal?.state === 'merged' ? (out.landed || journal.landed || null) : null;
+    if (landed) {
+      record.status = 'landed';
+      record.attention = null;
+      record.landing = { landed, at: iso(now()), by: by === 'owner' ? by : 'outside', external: true, ...(targetHead ? { targetHead } : {}) };
+    }
+    if (out.ok) {
+      record.cleanedAt = iso(now());
+      record.cleanup = { complete: true, removed: out.removed, by, external: true };
+    } else if (landed) {
+      record.cleanup = { available: true, next: 'The team\'s work is on its base branch; its worktrees and branches are kept until a clean-up can remove them.' };
+      await emit(record, 'landed', { targetBranch: landed.targetBranch, mode: null, to: landed.to || null, text: `Found on ${landed.targetBranch} already (merged outside SynaBun); its worktrees and branches were kept: ${clip(out.message, 300)}`, by }, { quiet: by !== 'owner' });
+    }
+    return { out, landed, journal };
+  }
+
+  /**
    * The owner's Clean up & remove of a team whose work is on its base branch already: everything is asked again of
    * git as it runs (on the base branch, every worktree clean, every branch merged, no worker alive); refused, nothing
    * is removed and the answer says why. Then the landing somebody else made is recorded (`landed.external`), the
@@ -2230,30 +2295,9 @@ export function createTeamScheduler({
       const live = liveRunsOf(record);
       if (live === null) return refuse('DISPATCH_UNAVAILABLE', 'The Assistant\'s dispatcher is not running, so SynaBun cannot check that no worker of the team is still alive.', { status: 503 });
       if (live.length) return refuse('TEAM_RUNS_ACTIVE', `A worker of team "${record.teamId}" is still alive (${live.join(', ')}): nothing was removed.`, { runs: live });
-      let out;
-      try {
-        out = await teams.remove(record.teamId, { guarded: true, mergedOutside: true });
-      } catch (error) {
-        out = refuse('CLEANUP_INTERRUPTED', `${error?.message || String(error)}. Look at the team's worktrees before trying again.`, { status: 500 });
-      }
-      // The landing is recorded before anything is removed: whatever came of the removal, the journal may say so now.
-      const journal = await journalOf(record.teamId);
-      const landed = journal?.state === 'merged' ? (out.landed || journal.landed || null) : null;
-      if (landed) {
-        record.status = 'landed';
-        record.attention = null;
-        record.landing = { landed, at: iso(now()), by: 'owner', external: true };
-      }
-      if (!out.ok) {
-        if (landed) {
-          record.cleanup = { available: true, next: 'The team\'s work is on its base branch; its worktrees and branches are kept until a clean-up can remove them.' };
-          await emit(record, 'landed', { targetBranch: landed.targetBranch, mode: null, to: landed.to || null, text: `Found on ${landed.targetBranch} already (merged outside SynaBun); its worktrees and branches were kept: ${clip(out.message, 300)}`, by: 'owner' });
-        }
-        return out; // nothing was removed (the library's refusal, unchanged)
-      }
+      const { out, landed, journal } = await removeMergedOutside(record, { by: 'owner' });
+      if (!out.ok) return out; // nothing was removed (the library's refusal, unchanged)
       const branch = landed?.targetBranch || journal?.baseBranch || null;
-      record.cleanedAt = iso(now());
-      record.cleanup = { complete: true, removed: out.removed, by: 'owner', external: true };
       await emit(record, 'team_cleaned', { text: `Already on ${branch}: the owner cleaned up the team's worktrees and branches from Agents Studio and removed the team.`, by: 'owner', targetBranch: branch });
       const check = await removalOf(record, journal);
       if (!check.ok) return { ok: true, teamId: record.teamId, branch, removed: out.removed, teamRemoved: false, removal: removalView(check) };
@@ -2528,6 +2572,8 @@ export function createTeamScheduler({
           if (!journal) { record.status = 'failed'; record.attention = { code: 'TEAM_RECORD_MISSING', sliceId: null, message: 'The team has no record in the journal any more.', at: iso(now()) }; save(record); return { teamId: record.teamId, status: record.status }; }
           if (journal.state === 'merged') {
             record.status = 'landed';
+            // Merged outside SynaBun, and the stop came before the team's record said so.
+            if (journal.landed?.external === true && !record.landing?.landed) record.landing = { landed: journal.landed, at: iso(Number(journal.landed.at) || now()), by: 'outside', external: true };
             // Closed by the library's recovery with no branch or worktree of it left (merged outside land and tidied
             // by hand): there is nothing for a confirmed cleanup to remove.
             if (journal.removed && !record.cleanedAt) { record.cleanedAt = iso(now()); record.cleanup = { complete: true, removed: [] }; }

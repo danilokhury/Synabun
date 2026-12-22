@@ -1,3 +1,4 @@
+import { validateEditAction } from './edit.js';
 import { GATE_IDS, isJobId, isProjectId } from '../../video-studio/contracts.js';
 
 export interface StudioArgs {
@@ -24,6 +25,7 @@ export function studioRoute(tool: string, args: StudioArgs): [string, string] {
   }
   if (!isProjectId(projectId)) throw Error('Expected projectId');
   const path = '/projects/' + projectId;
+  if (tool === 'edit') validateEditAction(args);
   if (tool === 'review' && ['gate_open', 'gate_status', 'gate_answer'].includes(action)) {
     const gates = path + '/gates';
     if (action === 'gate_status' && args.gate === undefined) return ['GET', gates];
@@ -38,7 +40,7 @@ export function studioRoute(tool: string, args: StudioArgs): [string, string] {
   if (tool === 'review' && action === 'sheet' && Array.isArray(args.rows) && !args.rows.every(Array.isArray)) {
     throw Error('Expected rows of cells for sheet');
   }
-  if (['get', 'show', 'list', 'ledger', 'job'].includes(action)) return ['GET', path];
+  if (['get', 'show', 'list', 'ledger', 'job', 'history'].includes(action)) return ['GET', path];
   if (tool === 'storyboard' && ['plan', 'replan'].includes(action)) return ['POST', path + '/plan'];
   if (['generate', 'regenerate', 'proxy', 'final', 'analyze', 'filmstrip', 'sheet'].includes(action)) return ['POST', path + '/jobs'];
   return ['PATCH', path];

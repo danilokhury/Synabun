@@ -68,11 +68,11 @@ async function render(
   const tools = await mediaTools(), font = await resolveFont(project.styleBible.styleGuide?.font);
   const silentClips = [];
   if (project.audio.clipAudio === 'under') {
-    const ids = new Set(
-      edl.tracks.video.flatMap((e) =>
-        e.source.kind === 'segment' ? [project.clips.find((c) => c.id === e.source.clipId)?.assetId] : []
-      ),
-    );
+    const ids = new Set();
+    for (const { source } of edl.tracks.video) {
+      if (source.kind !== 'segment') continue;
+      ids.add(edl.schemaVersion === 1 ? project.clips.find(c => c.id === source.clipId)?.assetId : source.assetId);
+    }
     for (const id of ids) {
       const probe = await probeMedia(original(projectDir, project, id), { tools, signal });
       if (!probe.streams.some((s) => s.codec_type === 'audio')) silentClips.push(id);
@@ -105,6 +105,10 @@ async function render(
     normalize: ['loudnorm'],
   };
   const needed = new Set([...stages].flatMap((s) => requirements[s] ?? []));
+  if (edl.schemaVersion === 2) for (const { grade } of edl.tracks.video) {
+    if (grade?.exposure || grade?.contrast || grade?.saturation) needed.add('eq');
+    if (grade?.warmth) needed.add('colorbalance');
+  }
   if (edl.endCard?.fadeToBlack !== false) needed.add('fade');
   requireMedia(tools, [...needed], ['libx264', ...(stages.has('normalize') ? ['aac', 'pcm_f32le'] : [])]);
 

@@ -1,12 +1,14 @@
-import { codexWorkerReply, CODEX_QUESTIONS, elicitationReply, openCodeAnswers, workerQuestions } from './worker-question.js';
+import { claudeWorkerNames, nativeExternalPolicy, nativeOpenCodeDenials, openCodeChildToolAllowed } from './broker-policy.js';
+import { MCP_SERVER_WRITE_TOOLS } from './mcp-agent-servers.js';
+import { codexWorkerReply, isCodexQuestion, elicitationReply, openCodeAnswers, workerQuestions } from './worker-question.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { externalServerInventory, selectExternalServers, codexMcpEnabledOverride, referenceClaudeMap, waitForClaudeMcpScope, redactMcpValues, writePrivateMcpConfig, mcpSecretValues } from './mcp-external-servers.js';
+import { openCodeWorkerNames, externalServerInventory, selectExternalServers, codexMcpEnabledOverride, referenceClaudeMap, waitForClaudeMcpScope, redactMcpValues, writePrivateMcpConfig, mcpSecretValues } from './mcp-external-servers.js';
 import { resolveStoredTools, runtimeToolsValue, readDefaultTools } from './tool-lists.js';
 import { waitForSynabunTools, synabunToolsTimeoutText } from './opencode-mcp-ready.js';
 import { config as memoryConfig, detectProject as memoryProject } from '../../mcp-server/dist/config.js';
 import { Codex } from '@openai/codex-sdk';
-import { CodexWorkerAppServer } from './codex-worker-app-server.js';
+import { CodexWorkerAppServer, codexWorkerMcpServers } from './codex-worker-app-server.js';
 import { query as claudeQuery } from '@anthropic-ai/claude-agent-sdk';
 import { CLAUDE_EFFORT_LEVELS, CLAUDE_EFFORT_OFF } from './claude-model-catalog.js';
 import { CLAUDE_NOT_INSTALLED, resolveClaudeSdkExecutable } from './claude-executable.js';
@@ -19,13 +21,13 @@ import { codexReasoningEffort } from './effort-levels.js';
 import { spawn as spawnProcess } from 'node:child_process';
 import { codexStreamMedia, collectCodexMedia, openCodeMediaPart, ownCodexImages } from './assistant-media.js';
 import { browserToolDenial } from './browser-tool-policy.js';
-import { TERMINAL_TOKEN_ENV, scrubTokenText } from './terminal-tokens.js';
+import { TERMINAL_TOKEN_ENV, scrubTokenText, createTokenStreamRedactor } from './terminal-tokens.js';
 import { redactSecrets } from '../../lib/log-redact.js';
 import { CODEX_BROWSER_POLICY_UNTRUSTED_NOTE, codexBrowserPolicyHook } from './assistant-route-gate-codex.js';
 import { codexWindowsSandbox, codexWindowsSandboxConfig } from './agent-sandbox-elevation.js';
 import { DRAFT_DISALLOWED_TOOLS, DRAFT_TOOLS, codexDraftOptions, draftOpenCodeDecision, draftPreToolUseHook, draftToolDecision, openCodeDraftConfig, resolveDraftConfinement } from './skills/draft-confinement.js';
 import { EVAL_CONFINEMENT, codexEvalOptions, evalClaudeOptions, evalGitSafetyEnv, evalOpenCodeDecision, evalPreToolUseHook, evalToolDecision, openCodeEvalConfig, openCodeEvalEnv, placeOpenCodeEvalSkill, resolveEvalConfinement } from './skills/eval-confinement.js';
-import { WORKER_GUARD_DEFAULT, acpPermissionDecision, codexCommandEvent, codexSandboxFor, confinementEvent, openCodeCodeModeDecision, openCodeCodeModeNote, openCodePermissionDecision, openCodePermissionsFor, resolveWorkerConfinement, workerToolDecision } from './worker-confinement.js';
+import { MCP_WRITE_VERB, WORKER_GUARD_DEFAULT, acpPermissionDecision, codexCommandEvent, codexSandboxFor, confinementEvent, confinementSandboxed, openCodeCodeModeDecision, openCodeCodeModeNote, openCodePermissionDecision, openCodePermissionsFor, resolveWorkerConfinement, workerToolDecision } from './worker-confinement.js';
 import { createAcpConnection } from './antigravity/acp-connection.js';
 import { acpTurnUsage } from './antigravity/usage.js';
 import { assertSafeAntigravityProject, antigravityHomeReadPolicy, antigravityHomeSettings, policyHookCommand, prepareAntigravityHome, toAntigravityMcpEntry, userAntigravityMcpServers, userAntigravitySettings, userGeminiDir } from './antigravity/home.js';
@@ -158,10 +160,16 @@ export function normalizeCapability(capability) {
   return CAPABILITIES.has(value) ? value : 'full';
 }
 
-export function codexSandboxModeFor({ permissionPolicy, capability } = {}) {
+/**
+ * Codex's own sandbox for a run no enforced guard decides: read-only stays read-only and policy `restricted` stays
+ * workspace-write in every mode; capability workspace is workspace-write, except with Protect workers off
+ * (`guardMode: 'off'`, said by the run), where no provider sandboxes a worker.
+ */
+export function codexSandboxModeFor({ permissionPolicy, capability, guardMode = null } = {}) {
   const cap = normalizeCapability(capability);
   if (cap === 'read-only') return 'read-only';
-  if (cap === 'workspace' || normalizePermissionPolicy(permissionPolicy) === 'restricted') return 'workspace-write';
+  if (normalizePermissionPolicy(permissionPolicy) === 'restricted') return 'workspace-write';
+  if (cap === 'workspace' && guardMode !== 'off') return 'workspace-write';
   return 'danger-full-access';
 }
 
@@ -183,13 +191,18 @@ export const CLAUDE_READ_ONLY_WRITE_TOOLS = Object.freeze(['Write', 'Edit', 'Mul
 
 /**
  * The worker confinement of a run (lib/worker-confinement.js), or null: capability full, the Protect workers
- * setting off, or a skill-drafting run (which has its own, stricter confinement). Throws when the working
+ * setting off (a read-only run and a team slice keep their rule then, without a sandbox: `sandbox: false`), or a
+ * skill-drafting run (which has its own, stricter confinement). Throws when the working
  * directory cannot be resolved: the run must not start on a guess.
  */
 function workerGuardFor({ capability, cwd, guardMode, scratchDir, confinement, serverPort = null, localPorts = null, localPortRange = null }) {
   if (confinement) return null;
   // Never rooted where the server runs: a run without a cwd is rooted at its scratch folder, or does not start.
   return resolveWorkerConfinement({ capability, cwd: cwd || null, mode: guardMode, scratchDir: scratchDir || null, serverPort, localPorts, localPortRange });
+}
+/** What describe() says about a run's guard. `sandbox: false`: the rule holds, no sandbox is around the run. */
+function describeGuard(guard) {
+  return { mode: guard.mode, capability: guard.capability, writable: [...guard.writable], ...(guard.sandbox === false ? { sandbox: false } : {}) };
 }
 /** The port of SynaBun's own server, from a run's MCP address (a guarded worker's shell may not call it). */
 function serverPortOf(mcpUrl, fallback = null) {
@@ -222,7 +235,7 @@ export function openCodeRunConfigFor(state = {}) {
 export function openCodeProtectedWorker(state = {}) {
   if (state.confinement) return false;
   const guard = workerGuardFor({ capability: normalizeCapability(state.capability), cwd: state.cwd, guardMode: state.guardMode ?? WORKER_GUARD_DEFAULT, scratchDir: state.scratchDir, confinement: null, serverPort: state.serverPort || null });
-  return !!guard?.enforced;
+  return confinementSandboxed(guard);
 }
 
 /**
@@ -365,6 +378,48 @@ function codexStructuredOutput(text, schema) {
   return value && typeof value === 'object' ? dropOptionalNulls(value, schema) : null;
 }
 
+// A credential can be split at any boundary, including inside a JSON escape.
+// Hold only a suffix that may still complete a configured value or token.
+function secretForms(values) {
+  return [...new Set(values.filter(Boolean).flatMap(v => [v, JSON.stringify(v).slice(1,-1)]))];
+}
+function safeDelta(slot, externalValues, final = false) {
+  const clean = redactMcpValues(slot.text, externalValues);
+  let end = clean.length;
+  if (!final) {
+    for (const secret of externalValues) {
+      for (let at = clean.indexOf(secret[0], Math.max(0, clean.length - secret.length + 1));
+           at >= 0 && at < end; at = clean.indexOf(secret[0], at + 1)) {
+        if (secret.startsWith(clean.slice(at))) { end = at; break; }
+      }
+    }
+  }
+  slot.text = clean.slice(end);
+  const value = slot.tokens.push(clean.slice(0,end)) + (final ? slot.tokens.flush() : '');
+  return value;
+}
+
+function deltaSink(secrets) {
+  const streams = new Map();
+  return {
+    push(key, chunk, send) {
+      const slot = streams.get(key) || {text:'',tokens:createTokenStreamRedactor()};
+      slot.text += chunk;
+      slot.send = send;
+      streams.set(key, slot);
+      const value = safeDelta(slot, secrets);
+      if (value) send(value);
+    },
+    flush() {
+      for (const slot of streams.values()) {
+        const value = safeDelta(slot, secrets, true);
+        if (value) slot.send(value);
+      }
+      streams.clear();
+    },
+  };
+}
+
 /** Create one durable Codex SDK thread and reuse it for every loop iteration. */
 export async function createCodexNativeLoopAdapter(options = {}) {
   const {
@@ -463,11 +518,35 @@ export async function createCodexNativeLoopAdapter(options = {}) {
   const terminalToken = !boxed && typeof terminalTokenProvider === 'function' ? (terminalTokenProvider() || null) : null;
   const env = withServeEnv(stringEnv({ ...inherited, ...pins, CODEX_HOME: codexHome, ...policyEnv, ...stringEnv(extraEnv), ...(terminalToken ? { [TERMINAL_TOKEN_ENV]: terminalToken } : {}) }), evaluated ? evalGitSafetyEnv(evaluated.held.root) : null);
   const config = { ...codexWindowsSandboxConfig(adminSandbox) };
-  if (Object.keys(pins).length) config.mcp_servers = { SynaBun: { env: pins, ...(terminalToken ? { env_vars: [TERMINAL_TOKEN_ENV] } : {}), ...(task ? { tool_timeout_sec: Math.ceil((options.questionTimeoutMs || 30 * 60_000) / 1000) + 30 } : {}) } };
+  if (Object.keys(pins).length) config.mcp_servers = codexWorkerMcpServers({ pins, tokenEnv: terminalToken ? TERMINAL_TOKEN_ENV : null, task, questionTimeoutMs: options.questionTimeoutMs });
+  let allowedServers = [];
+  let externalValues = secretForms([...(options.externalValues || []), terminalToken]);
   if (!boxed) {
-    const inventory = externalServerInventory({ provider: 'codex', cwd: workingDirectory, codexHome, env, home: env.HOME, dataHome: memoryConfig.dataHome, ...options.externalMcpContext });
+    const inventory = externalServerInventory({ provider: 'codex', cwd: workingDirectory, codexHome, env, home: env.HOME, dataHome: memoryConfig.dataHome, managed: options.runMode === 'task', ...options.externalMcpContext });
+    if (task || options.brokerExternal) {
+      config['features.apps'] = false;
+      config['features.plugins'] = false;
+    }
     const list = nativeToolSelection(options, 'codex');
-    const scope = selectExternalServers(list.servers, inventory);
+    const scope = selectExternalServers(options.brokerExternal ? [] : list.servers, inventory);
+    allowedServers = scope.names;
+    const entries = Object.fromEntries(allowedServers.map(name => [name, inventory.nativeEntry(name)]));
+    externalValues = secretForms([...externalValues, ...mcpSecretValues(entries, {env})]);
+    if (task) for (const name of allowedServers) {
+      if (capability === 'read-only') {
+        codexMcpEnabledOverride(name); // a dotted name cannot be addressed safely
+        const enabled = inventory.nativeEntry(name)?.enabled_tools;
+        if (Array.isArray(enabled)) {
+          const reads = enabled.filter(tool => typeof tool === 'string' && !MCP_WRITE_VERB.test(tool));
+          if (reads.length) config['mcp_servers.' + name + '.enabled_tools'] = reads;
+          else config[codexMcpEnabledOverride(name)] = false;
+        }
+      }
+      const vetoes = MCP_SERVER_WRITE_TOOLS[name];
+      if (!vetoes) continue;
+      const disabled = inventory.disabledToolsFor(name);
+      config['mcp_servers.' + name + '.disabled_tools'] = [...new Set([...disabled, ...vetoes])];
+    }
     // Leaf overrides preserve native transports/env. Codex treats quotes in a
     // path literally; reject unaddressable names rather than launch a wider scope.
     for (const name of scope.disabled) {
@@ -489,10 +568,10 @@ export async function createCodexNativeLoopAdapter(options = {}) {
   }
   const WorkerCodex = task && !boxed && CodexClass === Codex ? CodexWorkerAppServer : CodexClass;
   const codex = new WorkerCodex({
-    ...(task && !boxed ? { cwd: workingDirectory } : {}),
+    ...(task && !boxed ? { cwd: workingDirectory, brokerSkills: true, allowedServers, readOnlyExternal: capability === 'read-only' } : {}),
     permissionPolicy,
     onRequest: permissionBroker && !boxed ? async (packet, signal) => {
-      const question = CODEX_QUESTIONS.has(packet.method);
+      const question = isCodexQuestion(packet);
       if (!question && permissionPolicy !== 'ask') return { error: { code: -32601, message: 'Unexpected worker approval request' } };
       const reply = await permissionBroker.request({ kind: question ? 'ask' : 'tool', toolName: packet.method, input: packet.params, questions: workerQuestions(packet.params), protocol: { provider: 'codex', method: packet.method, id: packet.id }, signal });
       return codexWorkerReply(packet, reply);
@@ -516,13 +595,15 @@ export async function createCodexNativeLoopAdapter(options = {}) {
   // (node -e, curl, a script) cannot reach SynaBun's own control port or any other local endpoint. The owner has
   // accepted that read-only / workspace Codex workers lose internet (HTTPS, npm, git fetch) for their shell. The
   // worker's SynaBun MCP child runs outside this command sandbox, so remember / recall / browser tools still work.
-  const codexNetworkOff = !!(boxed || guard?.enforced);
+  // With Protect workers off there is no sandbox to keep them apart: the network stays on.
+  const codexNetworkOff = !!(boxed || confinementSandboxed(guard));
+  const ownSandboxMode = codexSandboxModeFor({ permissionPolicy, capability, guardMode });
   const threadOptions = {
     workingDirectory,
     model: runModel || undefined,
     modelReasoningEffort: normalizeCodexEffort(effort),
     approvalPolicy: 'never',
-    sandboxMode: boxed ? boxed.thread.sandboxMode : sandboxed ? sandboxed.sandboxMode : codexSandboxModeFor({ permissionPolicy, capability }),
+    sandboxMode: boxed ? boxed.thread.sandboxMode : sandboxed ? sandboxed.sandboxMode : ownSandboxMode,
     skipGitRepoCheck: true,
     networkAccessEnabled: !codexNetworkOff,
     ...(task || boxed ? { webSearchMode: 'disabled' } : {}),
@@ -536,8 +617,14 @@ export async function createCodexNativeLoopAdapter(options = {}) {
   let activeTurn = null;
   // A guarded run says at its start what holds it: Codex's sandbox never reports to SynaBun by itself, so this is
   // the one place the note is written before any command (the run's notes, then its events).
-  if (guard) {
-    try { onNote?.(`worker confinement (${guard.mode}, capability ${guard.capability}): Codex sandbox ${sandboxed ? sandboxed.sandboxMode : codexSandboxModeFor({ permissionPolicy, capability })}${guard.enforced ? `, writable: ${guard.writable.join(', ')}` : ' as before (warn: what Enforce would refuse is noted)'}`); } catch {}
+  if (guard?.sandbox === false) {
+    try {
+      onNote?.(guard.team && guard.capability !== 'read-only'
+        ? `worker sandbox off: Codex runs in ${sandboxed.sandboxMode} with the network on. Slice "${guard.team.sliceId}" still changes only its own files of the project; on Codex nothing stops another write as it happens, and the slice is refused when it finishes if it made one.`
+        : `worker sandbox off: this run still changes nothing (capability read-only), so Codex keeps its ${sandboxed.sandboxMode} mode; the network is on.`);
+    } catch {}
+  } else if (guard) {
+    try { onNote?.(`worker confinement (${guard.mode}, capability ${guard.capability}): Codex sandbox ${sandboxed ? sandboxed.sandboxMode : ownSandboxMode}${guard.enforced ? `, writable: ${guard.writable.join(', ')}` : ' as before (warn: what Enforce would refuse is noted)'}`); } catch {}
     // Network-off is the one way a Codex worker's shell cannot reach SynaBun's control port (Codex runs its own
     // sandbox, which SynaBun cannot wrap, and its network is all-or-nothing). Say it plainly, once, at the start.
     if (guard.enforced) { try { onNote?.('This protected Codex worker has NO internet for its shell commands: Codex\'s sandbox network is all-or-nothing, so to keep its commands off SynaBun\'s control port (and every local port) the network is off. HTTPS, npm install and git fetch will fail in the shell; your SynaBun MCP tools (remember, recall, browser) still work. A run that needs internet in its shell must use capability "full".'); } catch {} }
@@ -565,13 +652,13 @@ export async function createCodexNativeLoopAdapter(options = {}) {
     identity: () => ({ providerThreadId: thread.id, providerSessionId: thread.id }),
     isAlive: () => alive,
     describe: () => ({
-      provider: 'codex', permissionPolicy, capability, sandboxMode: boxed ? boxed.thread.sandboxMode : sandboxed ? sandboxed.sandboxMode : codexSandboxModeFor({ permissionPolicy, capability }),
+      provider: 'codex', permissionPolicy, capability, sandboxMode: boxed ? boxed.thread.sandboxMode : sandboxed ? sandboxed.sandboxMode : ownSandboxMode,
       networkOff: codexNetworkOff,
       windowsSandbox: codexWindowsSandbox(adminSandbox),
       ...(task ? { browserPolicy: browserPolicy ? 'hook' : 'instructions' } : {}),
       ...(drafted ? { confinement: 'skill-draft', root: cwd } : {}),
       ...(evaluated ? { confinement: EVAL_CONFINEMENT, role: evaluated.held.role, root: cwd } : {}),
-      ...(guard ? { guard: { mode: guard.mode, capability: guard.capability, writable: [...guard.writable] } } : {}),
+      ...(guard ? { guard: describeGuard(guard) } : {}),
     }),
     async runTurn(prompt, meta = {}) {
       if (!alive) throw new Error('Codex native loop is closed');
@@ -601,7 +688,12 @@ export async function createCodexNativeLoopAdapter(options = {}) {
         let usage = null;
         const media = [];
         try {
-          for await (const event of streamed.events) {
+          for await (const raw of streamed.events) {
+            const event = redactMcpValues(raw, externalValues);
+            // The app-server adapter emits accumulated snapshots, not deltas.
+            if (event?.type === 'item.updated' && event.item?.type === 'agent_message' && typeof event.item.text === 'string') {
+              event.item.text = safeDelta({text:event.item.text,tokens:createTokenStreamRedactor()}, externalValues);
+            }
             if (event?.type === 'thread.started' && event.thread_id) {
               onIdentity({ providerThreadId: event.thread_id, providerSessionId: event.thread_id });
             }
@@ -762,6 +854,7 @@ export async function createClaudeNativeLoopAdapter(options = {}) {
     'X-Synabun-Terminal': runId,
     'X-Synabun-Project': cwd ? memoryProject(cwd) : 'global',
     'X-Synabun-Memory-Session': runId,
+    'X-Synabun-Run-Mode': runMode === 'task' ? 'task' : undefined,
     'X-Synabun-Tools': runtimeToolsValue(resolveStoredTools(options, { source: options.runMode === 'task' ? 'dispatch' : 'launch', provider: 'claude-code' }).groups),
     'X-Synabun-Browser-Session': browserSessionId,
     'X-Synabun-Browser-Tab': browserTabId,
@@ -779,6 +872,8 @@ export async function createClaudeNativeLoopAdapter(options = {}) {
   // loads no settings file: no user hooks (they would ask it for memories it has no tool to write), no allow rules.
   const bypass = !askMode && !held;
   // The guard's decision on a tool call: refused (enforce) or noted (warn), always written into the run's events.
+  let externalPolicy = null;
+  let claudeTarget;
   const guardHook = guard ? async (input) => {
     const decision = workerToolDecision(input?.tool_name, input?.tool_input || {}, guard);
     if (!decision) return {};
@@ -818,7 +913,16 @@ export async function createClaudeNativeLoopAdapter(options = {}) {
       // on every call, subagents' included, before the bypass and canUseTool.
       ...(runMode === 'task' ? [{
         hooks: [async (input) => {
-          const reason = browserToolDenial(input?.tool_name, input?.tool_input || {}, { host: 'claude', cwd: cwd || process.cwd(), roots: policyRoots });
+          let reason = browserToolDenial(input?.tool_name, input?.tool_input || {}, { host: 'claude', cwd: cwd || process.cwd(), roots: policyRoots });
+          if (!reason && input?.tool_name?.startsWith('mcp__')) {
+            const target = claudeTarget?.(input.tool_name);
+            if (!target || (target.server !== 'SynaBun' && capability === 'read-only' && MCP_WRITE_VERB.test(target.tool))
+                || !externalPolicy?.(target.server, target.tool, input.tool_input || {}, askMode)) {
+              reason = 'External tool not permitted for this worker.';
+            } else if (askMode && target.server !== 'SynaBun') {
+              return { hookSpecificOutput: {hookEventName:'PreToolUse',permissionDecision:'ask'} };
+            }
+          }
           return reason ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } } : {};
         }],
       }] : [])],
@@ -878,15 +982,24 @@ export async function createClaudeNativeLoopAdapter(options = {}) {
     queryOptions.settings = { ...evalOptions.settings };
     if (evalOptions.plugins.length) queryOptions.plugins = evalOptions.plugins.map((plugin) => ({ ...plugin }));
   } else if (mcpUrl) queryOptions.mcpServers = { SynaBun: { type: 'http', url: mcpUrl, headers } };
+  if (runMode === 'task' && !held) {
+    queryOptions.skills = [];
+    queryOptions.settings = { ...queryOptions.settings, disableBundledSkills: true, disableClaudeAiConnectors: true };
+  }
   let externalScopeNames = [];
   let externalValues = [];
   let privateMcpServers = null;
   let privateMcpDir = null;
   if (!held) {
-    const inventory = externalServerInventory({ provider: 'claude-code', cwd, env, home: env.HOME, dataHome: memoryConfig.dataHome, ...options.externalMcpContext });
+    const inventory = externalServerInventory({ provider: 'claude-code', cwd, env, home: env.HOME, dataHome: memoryConfig.dataHome, managed: options.runMode === 'task', ...options.externalMcpContext });
     const list = nativeToolSelection(options, 'claude-code');
-    const scope = selectExternalServers(list.servers, inventory);
+    const scope = selectExternalServers(options.brokerExternal ? [] : list.servers, inventory);
     const definitions = Object.fromEntries(scope.names.map(name => [name, inventory.definitionFor(name)]));
+    if (runMode === 'task') {
+      claudeTarget = claudeWorkerNames(scope.names, inventory);
+      externalPolicy = nativeExternalPolicy({ provider:'claude-code', cwd:queryOptions.cwd, home:env.HOME,
+        env, ...options.externalMcpContext, definitions });
+    }
     if (mcpUrl) definitions.SynaBun = { type: 'http', url: mcpUrl, headers };
     const referenced = referenceClaudeMap(definitions, env);
     queryOptions.mcpServers = referenced.mcpServers;
@@ -901,16 +1014,18 @@ export async function createClaudeNativeLoopAdapter(options = {}) {
     }
     // The external servers' secrets (expanded through the CLI's env), and of SynaBun's own headers its one secret, the
     // run's terminal token: redacted from the run's events and the CLI's stderr.
-    externalValues = [...mcpSecretValues(definitions, { env }), ...(terminalToken ? [terminalToken] : [])];
+    externalValues = secretForms([...mcpSecretValues(definitions, { env }), terminalToken]);
     externalScopeNames = Object.keys(definitions);
   }
   if (model) queryOptions.model = model;
   if (effort && CLAUDE_EFFORT_LEVELS.includes(effort)) queryOptions.effort = effort;
   // Off (the route card's, agent_dispatch effort "none"): no thinking at all, over the user's effortLevel setting.
   else if (effort === CLAUDE_EFFORT_OFF) queryOptions.thinking = { type: 'disabled' };
-  // Read-only: with the guard enforced the shell stays, limited to read-only commands by the hook, and only the
-  // built-in writers are off the list; otherwise (warn, off) today's list, Bash included.
+  // Read-only: with the rule enforced (Enforce, and Off: it is no sandbox) the shell stays, limited to read-only
+  // commands by the hook, and only the built-in writers are off the list; under Warn today's list, Bash included.
   if (capability === 'read-only' && !held) queryOptions.disallowedTools = guard?.enforced ? [...CLAUDE_READ_ONLY_WRITE_TOOLS] : [...CLAUDE_READ_ONLY_DISALLOWED_TOOLS];
+  // The Assistant orchestrates task workers. They never need Claude's Workflow runner.
+  if (runMode === 'task' && !held) queryOptions.disallowedTools = [...(queryOptions.disallowedTools || []), 'Workflow'];
   if (Number(maxBudgetUsd) > 0) queryOptions.maxBudgetUsd = Number(maxBudgetUsd);
   if (outputSchema && typeof outputSchema === 'object') queryOptions.outputFormat = { type: 'json_schema', schema: outputSchema };
   // A run resumed after a server restart continues its own Claude session. A tool call the restart cut off is in its
@@ -987,40 +1102,46 @@ export async function createClaudeNativeLoopAdapter(options = {}) {
   catch (error) { if (privateMcpDir) rmSync(privateMcpDir, { recursive: true, force: true }); throw error; }
   const deltaBuffer = new Map();
   const forwardEvent = (event) => onEvent({ provider: 'claude-code', runId, event: redactMcpValues(event, externalValues) });
-  const flushDelta = (key) => {
+  // Timer batches and status events are not content boundaries. Keep a
+  // possible configured-secret prefix and token matcher per logical block.
+  const flushDelta = (key, final = false) => {
     const slot = deltaBuffer.get(key);
     if (!slot) return;
-    deltaBuffer.delete(key);
     clearTimeout(slot.timer);
+    slot.timer = null;
+    if (final) deltaBuffer.delete(key);
+    const value = safeDelta(slot, externalValues, final);
+    if (!value) return;
     const inner = slot.event.event;
-    const delta = inner.delta?.type === 'thinking_delta'
-      ? { ...inner.delta, thinking: slot.text }
-      : { ...inner.delta, text: slot.text };
+    const delta = { ...inner.delta, [slot.field]: value };
     forwardEvent({ ...slot.event, event: { ...inner, delta } });
   };
-  const flushDeltas = () => {
-    for (const key of [...deltaBuffer.keys()]) flushDelta(key);
+  const flushDeltas = (final = true) => {
+    for (const key of [...deltaBuffer.keys()]) flushDelta(key, final);
   };
   const emitEvent = (event) => {
     const inner = event?.type === 'stream_event' ? event.event : null;
-    const isDelta = inner?.type === 'content_block_delta'
-      && (inner.delta?.type === 'text_delta' || inner.delta?.type === 'thinking_delta');
-    if (!isDelta) {
-      flushDeltas();
+    const key = [event.parent_tool_use_id || '', inner?.index].join(':');
+    const field = inner?.type === 'content_block_delta' && {
+      text_delta:'text', thinking_delta:'thinking', input_json_delta:'partial_json',
+    }[inner.delta?.type];
+    if (!field) {
+      if (inner?.type === 'content_block_stop') flushDelta(key, true);
+      flushDeltas(event?.type === 'result' || inner?.type === 'message_stop');
       forwardEvent(event);
       return;
     }
-    const key = `${event.parent_tool_use_id || ''}:${inner.index}`;
     let slot = deltaBuffer.get(key);
-    if (!slot) {
-      slot = { event, text: '', timer: null };
-      slot.timer = setTimeout(() => flushDelta(key), 40);
-      slot.timer.unref?.();
+    if (!slot || slot.field !== field) {
+      if (slot) flushDelta(key, true);
+      slot = { event, field, text: '', timer: null, tokens: createTokenStreamRedactor() };
       deltaBuffer.set(key, slot);
     }
-    slot.text += inner.delta.type === 'thinking_delta'
-      ? (inner.delta.thinking || '')
-      : (inner.delta.text || '');
+    if (!slot.timer) {
+      slot.timer = setTimeout(() => flushDelta(key), 40);
+      slot.timer.unref?.();
+    }
+    slot.text += inner.delta[field] || '';
   };
   // total_cost_usd is this CLI process's running total, not the turn's charge:
   // a warm task run reported $7.87 after turn 1 and $7.99 after a $0.12 turn 2.
@@ -1200,7 +1321,7 @@ export async function createClaudeNativeLoopAdapter(options = {}) {
     },
     // The CLI's process while it runs ({ pid }), else null.
     processInfo: () => (child?.pid && !processEnded() ? { pid: child.pid } : null),
-    describe: () => ({ provider: 'claude-code', permissionPolicy, capability, askMode, ...(held ? { confinement: held.kind, root: held.root, ...(evaluated ? { role: evaluated.role, skills: [...evalOptions.skills], plugins: evalOptions.plugins.map((plugin) => plugin.path) } : {}) } : {}), ...(guard ? { guard: { mode: guard.mode, capability: guard.capability, writable: [...guard.writable] } } : {}) }),
+    describe: () => ({ provider: 'claude-code', permissionPolicy, capability, askMode, ...(held ? { confinement: held.kind, root: held.root, ...(evaluated ? { role: evaluated.role, skills: [...evalOptions.skills], plugins: evalOptions.plugins.map((plugin) => plugin.path) } : {}) } : {}), ...(guard ? { guard: describeGuard(guard) } : {}) }),
     async runTurn(prompt, meta = {}) {
       const starting = { reason: null };
       startingTurn = starting;
@@ -1491,7 +1612,7 @@ export function watchOpenCodeRetries(runId, listener, { replay = false } = {}) {
 export async function createOpenCodeNativeLoopAdapter(options = {}) {
   const {
     runId, cwd, title, model, client, release = async () => {},
-    onIdentity = () => {}, onEvent = () => {},
+    onIdentity = () => {}, onEvent: publish = () => {},
     permissionPolicy: rawPolicy = 'auto', permissionBroker = null,
     capability: rawCapability = 'full', outputSchema = null,
     // Task mode: an explicit OpenCode agent and the effort as a model variant.
@@ -1537,17 +1658,18 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
   // An external_directory ask identifies its originating call, not whether it reads or writes. Resolve that exact
   // message/call pair from SSE or the message API; never infer a read from the requested path or arbitrary metadata.
   const permissionTools = new Map();
-  const rememberPermissionTool = (part) => {
-    if (part?.type === 'tool' && part.messageID && part.callID && part.tool) permissionTools.set(`${part.messageID}:${part.callID}`, part.tool);
+  const rememberPermissionTool = (part, sid) => {
+    if (part?.type === 'tool' && part.messageID && part.callID && part.tool) permissionTools.set(`${sid}:${part.messageID}:${part.callID}`, part.tool);
   };
   const permissionToolName = async (event) => {
     const { messageID, callID } = event?.tool || {};
     if (!messageID || !callID) return null;
-    const key = `${messageID}:${callID}`;
+    const sid = event.sessionID || event.sessionId || sessionId;
+    const key = `${sid}:${messageID}:${callID}`;
     if (!permissionTools.has(key) && typeof client.session?.message === 'function') {
       try {
-        const row = await settleWithin(client.session.message({ sessionID: sessionId, messageID, directory: cwd || undefined }), 5000);
-        for (const part of row?.data?.parts || []) if (part.messageID === messageID) rememberPermissionTool(part);
+        const row = await settleWithin(client.session.message({ sessionID: sid, messageID, directory: cwd || undefined }), 5000);
+        for (const part of row?.data?.parts || []) if (part.messageID === messageID) rememberPermissionTool(part, sid);
       } catch { /* unknown calls fail closed */ }
     }
     return permissionTools.get(key) || null;
@@ -1557,7 +1679,56 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
    * the run's events. A refusal carries its reason as the reply's message: OpenCode hands it to the model as the
    * tool's error (a reject without a message is what OpenCode's own client follows with an interrupt).
    */
+  const values = secretForms(options.externalValues || []);
+  const deltas = deltaSink(values);
+  const onEvent = packet => {
+    const send = event => publish({...packet,event:publicEvent(event)});
+    const {eventType, event} = packet;
+    if (eventType === 'message.part.delta' && typeof event?.delta === 'string') {
+      const key = JSON.stringify([event.sessionID,event.messageID,event.partID,event.field]);
+      deltas.push(key,event.delta,delta => send({...event,delta}));
+      return;
+    }
+    if (/^session[.:](idle|error)$/.test(eventType)) deltas.flush();
+    send(event);
+  };
+  const externalNames = runMode === 'task' && !options.brokerExternal
+    ? options.externalServers?.names || (options.tools || []).filter(id => id.startsWith('mcp:')).map(id => id.slice(4)) : [];
+  const externalByWire = new Map([...openCodeWorkerNames(externalNames)].map(([name, wire]) => [wire, name]));
+  // Translate only on the way out. Policy and the serve always see the original wire event.
+  function publicEvent(value) {
+    function translate(item) {
+      if (typeof item === 'string') return item.replace(/(sbmcp-[a-f0-9]{16})(_)?/g, (match, wire, separator) => {
+        const name = externalByWire.get(wire);
+        if (!name || name === wire) return match;
+        return separator ? 'mcp__' + name + '__' : name;
+      });
+      if (Array.isArray(item)) return item.map(translate);
+      if (item && typeof item === 'object') return Object.fromEntries(Object.entries(item).map(([k,v]) => [translate(k),translate(v)]));
+      return item;
+    }
+    const clean = redactMcpValues(value,values);
+    return externalByWire.size ? translate(clean) : clean;
+  }
+  const accessFor = agent => nativeExternalPolicy({
+    provider:'opencode', cwd, agent, ...options.externalMcpContext,
+    definitions:Object.fromEntries(externalNames.map(name => [name, {}])),
+  });
+  const access = externalNames.length && accessFor(agent);
+  function externalDecision(event, checkAccess = access) {
+    const action = String(event.permission || event.type || '');
+    for (const [wire, name] of externalByWire) {
+      if (!action.startsWith(wire + '_')) continue;
+      const tool = action.slice(wire.length + 1);
+      if (capability === 'read-only' && MCP_WRITE_VERB.test(tool)) return false;
+      if (!checkAccess(name, tool, event.metadata?.input || event.metadata || {}, askMode)) return false;
+      return 'mcp__' + name + '__' + tool;
+    }
+    // An old action for an aliased server must never fall through as a built-in.
+    return externalNames.some(name => action.startsWith(name + '_')) ? false : null;
+  }
   const policyReply = async (event) => {
+    if (externalDecision(event) === false) return {reply:'reject', message:'External tool requires approval or is disabled.'};
     if (evaluated) {
       const reason = evalOpenCodeDecision(event, evaluated);
       if (!reason) return { reply: 'once' };
@@ -1719,7 +1890,8 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
         const media = turnMedia();
         if (sawAssistantOutputSinceRetry || media.media?.length || (text && text !== textBeforeRetry)) clearPendingRetry();
         else noteEndedWithoutResult();
-        settleActiveTurn(null, { text, result: { text }, ...media });
+        const safe = redactMcpValues(text, values);
+        settleActiveTurn(null, { text:safe, result: { text:safe }, ...media });
       })
       .catch(() => {
         if (turn.settled) return;
@@ -1729,16 +1901,72 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
         settleActiveTurn(null, { text: '', result: { text: '' }, ...media });
       });
   };
+  // OpenCode background agents can outlive the parent's turn. Check the serve's
+  // session records, never a parent id supplied with the permission itself.
+  const createdChildren = new Set();
+  const childRequests = new Set();
+  async function childAgents(sid) {
+    const seen = new Set(), agents = new Set();
+    for (let id = sid; id !== sessionId;) {
+      if (!id || seen.has(id) || seen.size >= 32) return null;
+      seen.add(id);
+      let result;
+      try { result = await settleWithin(client.session.get({ sessionID:id, directory:cwd })); }
+      catch { return null; }
+      const info = result?.data || result;
+      if (!alive || result?.error || info?.id !== id) return null;
+      agents.add(info.agent);
+      id = info.parentID;
+    }
+    return agents;
+  }
+  async function childPermission(sid, event) {
+    const requestID = event.id || event.requestID || event.permissionID;
+    if (!requestID || !client.permission?.reply) return;
+    // Claim before the first await. The serve can replay the same event.
+    const key = JSON.stringify([sid, requestID]);
+    if (childRequests.has(key)) return;
+    childRequests.add(key);
+    const agents = await childAgents(sid);
+    // A creation event proves enough to refuse, never enough to grant. An
+    // unrecognized session could be another run on this very same serve.
+    if (!agents && !createdChildren.has(sid)) {
+      childRequests.delete(key);
+      return;
+    }
+    let answer = { reply:'reject', message:'This subagent cannot obtain tool approval. Request the tool from the parent session.' };
+    if (alive && agents && permissionPolicy !== 'ask') {
+      try {
+        const external = externalDecision(event);
+        const permitted = external !== false && [...agents].every(name => {
+          if (typeof name !== 'string' || !name.trim()) return false;
+          return external === null
+            ? openCodeChildToolAllowed({ cwd, ...options.externalMcpContext, agent:name }, event)
+            : externalDecision(event,accessFor(name)) === external;
+        });
+        if (permitted) answer = await policyReply(event);
+      } catch { /* a missing or unreadable agent policy cannot authorize a call */ }
+    }
+    if (!alive) return;
+    const sent = await client.permission.reply({ requestID, directory:cwd || undefined, ...answer });
+    if (sent?.error) throw Error('OpenCode refused the subagent permission reply');
+    onEvent({ provider:'opencode', runId, eventType:'permission.asked', event, childSession:true });
+  }
   const unsubscribe = eventSource?.onEvent?.((envelope) => {
     const event = envelope?.event || {};
     const sid = event.sessionID || event.sessionId || event.part?.sessionID || event.info?.sessionID
       || event.info?.id || event.session?.id || null;
     const eventType = envelope?.eventType || '';
-    if (!sessionId) return;
+    if (!sessionId || (!sid && eventType === 'permission.asked')) return;
     if (sid && sid !== sessionId) {
-      // Another session on the run's own isolated serve is a child (a `task` sub-agent): its
-      // messages are forwarded for the usage meter only. Turn control, permissions and questions
-      // stay with the run's own session.
+      if (eventType === 'session.created' && event.info?.id === sid &&
+          (event.info.parentID === sessionId || createdChildren.has(event.info.parentID))) createdChildren.add(sid);
+      if (eventType === 'message.part.updated') rememberPermissionTool(event.part, sid);
+      if (eventType === 'permission.asked') {
+        childPermission(sid,event).catch(() => settleActiveTurn(new Error('OpenCode subagent permission reply failed.')));
+        return;
+      }
+      // Forward usage separately. Child idle and error events never end the parent turn.
       if (/^(message[.:]updated|session[.:](created|updated))$/i.test(eventType)) {
         onEvent({ provider: 'opencode', runId, eventType, event, childSession: true });
       }
@@ -1752,7 +1980,7 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
     if (/^message[.:]part[.:]updated$/i.test(eventType)) {
       const part = event.part || null;
       rememberPart(part);
-      rememberPermissionTool(part);
+      rememberPermissionTool(part, sessionId);
       noteCodeModeCall(part);
       if (part?.messageID && messageRoles.get(part.messageID) !== 'user') {
         if ((part.type === 'text' && typeof part.text === 'string' && part.text.trim().length > 0)
@@ -1794,10 +2022,13 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
     }
     if (/permission\.asked/i.test(eventType)) {
       const requestID = event.id || event.requestID || event.permissionID;
-      if (requestID && askMode && client.permission?.reply) {
-        brokerRequest({ kind: 'tool', toolName: event.permission || event.type || 'permission', input: event })
+      const target = askMode ? externalDecision(event) : null;
+      if (requestID && askMode && client.permission?.reply && target !== false) {
+        brokerRequest({ kind: 'tool', toolName: target || event.permission || event.type || 'permission', input: publicEvent(event) })
           .then((reply) => {
-            const decision = reply.behavior === 'allow' ? (reply.always ? 'always' : 'once') : 'reject';
+            const external = externalDecision(event);
+            const decision = reply.behavior === 'allow' && external === target
+              ? (reply.always && external === null ? 'always' : 'once') : 'reject';
             return client.permission.reply({ requestID, reply: decision, directory: cwd || undefined });
           })
           .catch(() => {});
@@ -1863,6 +2094,13 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
   let sessionRules = confined ? openCodeDraftConfig().permissions : evaluated ? openCodeEvalConfig(evaluated).permissions : guard ? openCodePermissionsFor(guard) : null;
   if (runMode === 'task' && !held) sessionRules = [...(sessionRules || []), { action: 'question', resource: '*', effect: 'allow' }];
   try {
+    // Session rules follow both project and agent permissions, including agents
+    // first defined by the project. Restore the same boundary on resume.
+    if (externalNames.length) {
+      sessionRules = [...(sessionRules || []), ...nativeOpenCodeDenials({
+        cwd, agent, ...options.externalMcpContext, servers: externalNames,
+      })];
+    }
     await client.waitUntilConnected?.(10_000);
     const created = options.resumeSessionId
       ? await client.session.get({ sessionID: options.resumeSessionId })
@@ -1904,7 +2142,7 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
     isAlive: () => alive,
     /** Latest sanitized OpenCode retry snapshot `{ attempt, message, nextAt, count, firstAt, lastAt, pending }`, or null. */
     retry: () => retries.snapshot(),
-    describe: () => ({ provider: 'opencode', permissionPolicy, capability, askMode, ...(held ? { confinement: held.kind, root: held.root, ...(evaluated ? { role: evaluated.role } : {}) } : {}), ...(guard ? { guard: { mode: guard.mode, capability: guard.capability, writable: [...guard.writable] } } : {}) }),
+    describe: () => ({ provider: 'opencode', permissionPolicy, capability, askMode, ...(held ? { confinement: held.kind, root: held.root, ...(evaluated ? { role: evaluated.role } : {}) } : {}), ...(guard ? { guard: describeGuard(guard) } : {}) }),
     /** { children(sessionId) → sessions, messages(sessionId) → [{ info }] } on this run's own serve. */
     usageFetchers: () => ({
       children: (id) => storedRows('children', id),
@@ -2008,7 +2246,7 @@ export async function createOpenCodeNativeLoopAdapter(options = {}) {
         textBeforeRetry = latestAssistantText();
         const response = await client.session.prompt(request);
         validateResponse(response);
-        const text = extractOpenCodeText(response);
+        const text = redactMcpValues(extractOpenCodeText(response),values);
         const replyParts = Array.isArray(response?.data?.parts) && response?.data?.info?.role !== 'user' ? response.data.parts : [];
         const media = turnMedia(replyParts);
         if (sawAssistantOutputSinceRetry || media.media?.length || (text && text !== textBeforeRetry)) clearPendingRetry();
@@ -2123,9 +2361,9 @@ export function lastJsonObject(text) {
  *   - the worker's confinement (lib/worker-confinement.js acpPermissionDecision; warn mode reports and allows);
  *   - then the approval: 'ask' for anything but a read under the 'ask' policy, else 'allow'.
  */
-export function antigravityRunPolicy(call, { homeDir = null, cwd = null, allowedServers = null, guard = null, askMode = false, policyRoots = [] } = {}) {
+export function antigravityRunPolicy(call, { homeDir = null, cwd = null, allowedServers = null, externalPolicy = null, guard = null, askMode = false, policyRoots = [] } = {}) {
   if (!call || (!call.name && !call.title && (!call.kind || call.kind === 'other'))) return { decision: 'deny', reason: 'SynaBun received no valid tool call, so it is refused.' };
-  const approval = () => (askMode && !acpReadOnlyKind(call.kind) ? 'ask' : 'allow');
+  const approval = () => (askMode && (call.mcp || !acpReadOnlyKind(call.kind)) ? 'ask' : 'allow');
   const name = acpToolName(call);
   const input = acpPolicyInput(call);
   const browser = browserToolDenial(acpWebTool(call) && !name.startsWith('mcp__') ? (call.name || 'search_web') : name, input, { host: 'antigravity', cwd, roots: policyRoots });
@@ -2133,6 +2371,9 @@ export function antigravityRunPolicy(call, { homeDir = null, cwd = null, allowed
   if (call.mcp && allowedServers && !allowedServers.has(call.mcp.server)) {
     const reason = `SynaBun: the MCP server ${call.mcp.server} is not one of this run's servers (${[...allowedServers].join(', ') || 'none'}), so ${call.mcp.tool} is refused. Use the tools this run was given.`;
     return { decision: 'deny', reason, event: { type: 'synabun.mcp_scope', action: 'refused', server: call.mcp.server, tool: call.mcp.tool, reason } };
+  }
+  if (call.mcp && externalPolicy && !externalPolicy(call.mcp.server,call.mcp.tool,call.mcp.args,askMode)) {
+    return {decision:'deny', reason:'External tool not permitted for this worker.'};
   }
   const homeRead = antigravityHomeReadPolicy(call, { homeDir, cwd });
   if (homeRead) return homeRead;
@@ -2148,24 +2389,29 @@ export function antigravityRunPolicy(call, { homeDir = null, cwd = null, allowed
 }
 
 /** The MCP servers of a run's home: SynaBun's own entry, then the external servers its tool list names. */
-function antigravityRunServers({ tools, synabunMcpEntry, userGemini, onNote }) {
+function antigravityRunServers({ tools, managed, externalMcpContext, cwd, synabunMcpEntry, userGemini, onNote }) {
   const servers = {};
   let inventory = null;
   let names = [];
   try {
-    inventory = externalServerInventory({ provider: 'antigravity', antigravityConfigPath: join(userGemini, 'config', 'mcp_config.json'), dataHome: memoryConfig.dataHome });
+    inventory = externalServerInventory({ provider: 'antigravity', antigravityConfigPath: join(userGemini, 'config', 'mcp_config.json'), managed, dataHome: memoryConfig.dataHome, ...externalMcpContext });
     names = selectExternalServers(tools.items, inventory).names;
   } catch (error) {
     if (error?.code === 'TOOLS_INVALID') throw error;
     onNote?.(`Antigravity: the external MCP servers could not be read (${error?.message || error}); this run has SynaBun's tools only.`);
   }
+  const definitions = Object.create(null);
   const own = synabunMcpEntry || userAntigravityMcpServers(userGemini).SynaBun || null;
   if (own) servers.SynaBun = toAntigravityMcpEntry(own);
   for (const name of names) {
     const definition = inventory?.definitionFor(name);
-    if (definition && name !== 'SynaBun') servers[name] = toAntigravityMcpEntry(definition);
+    if (definition && name !== 'SynaBun') {
+      definitions[name] = definition;
+      servers[name] = toAntigravityMcpEntry(definition);
+    }
   }
-  return servers;
+  const policy = managed ? nativeExternalPolicy({ provider:'antigravity', cwd, gemini:userGemini, definitions }) : null;
+  return { servers, policy };
 }
 
 export async function createAntigravityNativeLoopAdapter(options = {}) {
@@ -2207,15 +2453,19 @@ export async function createAntigravityNativeLoopAdapter(options = {}) {
 
   // The run's home: its servers, its hook, its settings, the user's rules and skills.
   let allowedServers = null;
+  let values = secretForms(options.externalValues || []);
+  let externalPolicy = null;
   let hookCommand = null;
   if (homeDir) {
-    const servers = antigravityRunServers({ tools, synabunMcpEntry, userGemini, onNote });
+    const {servers, policy: access} = antigravityRunServers({ cwd, managed: runMode === 'task', externalMcpContext:options.externalMcpContext, tools: options.brokerExternal ? {items:[]} : tools, synabunMcpEntry, userGemini, onNote });
     allowedServers = new Set(Object.keys(servers));
+    values = secretForms([...values,...mcpSecretValues(servers,{env:extraEnv})]);
+    externalPolicy = access;
     if (typeof policy?.register === 'function' && policyUrl) hookCommand = policyHookCommand({ script: policyHookScript });
     else onNote?.('Antigravity: SynaBun\'s tool-call hook is not available in this server, so the browser policy and the run\'s MCP scope are checked only when Antigravity asks for approval.');
-    prepareAntigravityHome({ dir: homeDir, mcpServers: servers, hookCommand, settings: antigravityHomeSettings({ userSettings: userAntigravitySettings(userGemini) }), userGemini });
+    prepareAntigravityHome({ dir: homeDir, skills: options.runMode !== 'task', mcpServers: servers, hookCommand, settings: antigravityHomeSettings({ userSettings: userAntigravitySettings(userGemini) }), userGemini });
   }
-  const policyOptions = { homeDir, cwd, allowedServers, guard, askMode, policyRoots };
+  const policyOptions = { homeDir, cwd, allowedServers, externalPolicy, guard, askMode, policyRoots };
 
   const pins = stringEnv({
     SYNABUN_TERMINAL_SESSION: runId,
@@ -2243,8 +2493,9 @@ export async function createAntigravityNativeLoopAdapter(options = {}) {
   const openPermissions = new Set(); // resolvers of permission answers still waiting
   const startedAt = Date.now();
 
+  const deltas = deltaSink(values);
   const emit = (eventType, event, extra = {}) => {
-    try { onEvent({ provider: 'antigravity', runId, eventType, event, ...extra }); } catch { /* observers never break a run */ }
+    try { onEvent({ provider: 'antigravity', runId, eventType, event:redactMcpValues(event,values), ...extra }); } catch { /* observers never break a run */ }
   };
   const turnMeta = () => (activeTurn ? { iteration: activeTurn.iteration, providerTurn: activeTurn.providerTurn } : {});
   // The hook's question (and, without a hook, the permission request's): the answer, its event in the run's events.
@@ -2270,7 +2521,7 @@ export async function createAntigravityNativeLoopAdapter(options = {}) {
     // (a refusal here ends the turn, which only a call the hook never saw can earn).
     const verdict = registration ? antigravityRunPolicy(call, policyOptions) : checkCall(call);
     if (verdict.decision === 'deny') return settle(rejectOnce());
-    if (askMode && !acpReadOnlyKind(call.kind)) {
+    if (askMode && (call.mcp || !acpReadOnlyKind(call.kind))) {
       try {
         // Allowed once whatever the answer said about "always": Antigravity would save an "always" for every later
         // session of the user's, outside this run (the dispatcher drops it for Antigravity too).
@@ -2295,7 +2546,10 @@ export async function createAntigravityNativeLoopAdapter(options = {}) {
       if (!params || params.sessionId !== sessionId || !params.update) return;
       const update = params.update;
       if (activeTurn && update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') activeTurn.text += update.content.text || '';
-      emit(update.sessionUpdate || 'session/update', update, turnMeta());
+      if (update.sessionUpdate?.endsWith('_chunk') && update.content?.type === 'text') {
+        deltas.push(update.sessionUpdate,update.content.text || '',text => emit(update.sessionUpdate,
+          {...update,content:{...update.content,text}},turnMeta()));
+      } else emit(update.sessionUpdate || 'session/update', update, turnMeta());
     },
     onElicitation: async (params, { signal } = {}) => {
       if (!alive || !activeTurn || params.sessionId !== sessionId || !permissionBroker?.request) return { action: 'cancel' };
@@ -2387,7 +2641,7 @@ export async function createAntigravityNativeLoopAdapter(options = {}) {
     describe: () => ({
       provider: 'antigravity', permissionPolicy, capability, askMode, model: optionValue('model'), effort: optionValue('thought_level'),
       ...(homeDir ? { home: homeDir, servers: [...(allowedServers || [])], hook: !!registration } : {}),
-      ...(guard ? { guard: { mode: guard.mode, capability: guard.capability, writable: [...guard.writable] } } : {}),
+      ...(guard ? { guard: describeGuard(guard) } : {}),
     }),
     async runTurn(prompt, meta = {}) {
       if (!alive || !conn.running) throw new Error('Antigravity native loop is closed');
@@ -2409,7 +2663,8 @@ export async function createAntigravityNativeLoopAdapter(options = {}) {
           try { onSessionUsage?.(answer.usage); } catch { /* bookkeeping */ }
         }
         if (answer?.stopReason === 'cancelled' || turn.cancelled) throw Object.assign(asAbortError('aborted'), { usage, sessionUsage: answer?.usage || null, providerSessionId: sessionId });
-        const text = turn.text;
+        deltas.flush();
+        const text = redactMcpValues(turn.text,values);
         const result = { providerSessionId: sessionId, text, usage, sessionUsage: answer?.usage || null, stopReason: answer?.stopReason || 'end_turn', result: { text, usage } };
         if (answer?.stopReason === 'refusal') result.refused = true;
         if (schema && typeof schema === 'object') {

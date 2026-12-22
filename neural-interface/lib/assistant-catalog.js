@@ -622,6 +622,20 @@ export function openCodeConnectedKnown(data) {
   return Array.isArray(unwrapOpenCode(data).connected);
 }
 
+/**
+ * Whether an OpenCode answer is its serve's own list. A serve answers before it has loaded its catalog, and until
+ * then lists nothing at all (lib/opencode-provider-view.js providerCatalogLoaded): the compact view of such an
+ * answer says `total: 0` (the whole catalog's size) with no provider. That is "not loaded yet", never "nothing
+ * connected", which is a loaded catalog (`total` > 0, or no `total` given) with an empty `connected`.
+ */
+export function openCodeListLoaded(data) {
+  if (!data || typeof data !== 'object') return false;
+  const body = data.data && typeof data.data === 'object' && !Array.isArray(data.data) ? data.data : data;
+  const { all } = unwrapOpenCode(data);
+  if (all.length) return true;
+  return !(typeof body.total === 'number' && body.total === 0);
+}
+
 /** The provider answered authoritatively and has no model at all (OpenCode with nothing connected). */
 export function providerEmpty(catalog, provider) {
   return catalog?.known?.[provider] === true && !arr(catalog?.models?.[provider]).length && !arr(catalog?.hiddenRows?.[provider]).length;
@@ -803,6 +817,7 @@ export function createAssistantCatalog({
   listAccounts = () => ({}),
   readFilter = () => ({}),
   readHidden = () => [],
+  readOpencodeVisibility = null, // versioned store snapshot, independent of provider discovery
   // → { [provider]: reason } for the providers whose hidden list is unknown (lib/assistant-hidden-models.js unknown()).
   readHiddenUnknown = () => ({}),
   reconcileHidden = null,
@@ -887,6 +902,20 @@ export function createAssistantCatalog({
     return list.length ? { list, state: 'fallback' } : { list: [], state: 'unavailable' };
   }
 
+  /**
+   * OpenCode's answer → the payload to build rows from and how it was obtained. 'live': its serve answered with a
+   * loaded list (also one with nothing connected). Anything else (no serve, an error, a list the serve had not
+   * loaded yet: openCodeListLoaded) is its last verified list, 'stale', or 'unavailable' when there never was one.
+   */
+  function openCodeList(payload) {
+    if (payload && payload.ok !== false && openCodeListLoaded(payload)) {
+      lastLive.opencode = payload;
+      return { payload, state: payload.stale ? 'stale' : 'live' };
+    }
+    if (lastLive.opencode) return { payload: lastLive.opencode, state: 'stale' };
+    return { payload: null, state: 'unavailable' };
+  }
+
   function listedSignature(rows) {
     return JSON.stringify(arr(rows).map((row) => [row.id, row.label, row.upstream || '', row.status || '', row.contextWindow || 0, arr(row.efforts).join(',')]));
   }
@@ -932,11 +961,15 @@ export function createAssistantCatalog({
     const claude = settle('claude-code', claudeModels);
     const codex = settle('codex', codexModels);
     const antigravity = antigravityList(antigravityModels);
-    // OpenCode is read from its serve on every build; while it is down its models are unknown, not remembered.
+    // OpenCode is read from its serve on every build. While the serve does not answer (it is restarting after an
+    // update of OpenCode, it has not loaded its list yet) its last verified list stands, marked stale: its models
+    // never vanish from the pickers and the route cards for a serve that is away for a moment.
+    const opencodeSettled = openCodeList(opencodeProviders);
+    const opencodeAnswer = opencodeSettled.payload;
     const sources = {
       'claude-code': claude.state,
       codex: codex.state,
-      opencode: opencodeProviders && opencodeProviders.ok !== false ? 'live' : 'unavailable',
+      opencode: opencodeSettled.state,
       antigravity: antigravity.state,
       // Maritaca: 'live' when its API listed the models, 'table' when the shipped table answered, else unavailable.
       maritaca: maritacaModels && maritacaModels.ok !== false ? (maritacaModels.source === 'live' ? 'live' : 'fallback') : 'unavailable',
@@ -946,7 +979,7 @@ export function createAssistantCatalog({
     const all = {
       'claude-code': withClaudeContextVariants(normalizeClaudeRows(claude.list, { pricing: claudePricing })),
       codex: normalizeCodexRows(codex.list, { priceOf: codexPrice }),
-      opencode: parseOpenCodeProviders(opencodeProviders, { filter: filter.opencode || null }),
+      opencode: parseOpenCodeProviders(opencodeAnswer, { filter: filter.opencode || null }),
       antigravity: normalizeAntigravityRows(antigravity.list, { via: antigravity.via }),
     };
     // A hidden alias hides the model it named when it was hidden. With the rows at hand the
@@ -990,6 +1023,7 @@ export function createAssistantCatalog({
       externalServerErrors: external.errors,
       // Providers whose listed models differ from the build before (not part of the value's meaning: full() reports it).
       changedProviders: changed,
+      opencodeRows: all.opencode, // kept only in the cache, in provider order
       models,
       // Chat-only providers (CHAT_PROVIDERS): listed, never routed to. `chat.maritaca` rows carry BRL prices.
       chat,
@@ -1006,8 +1040,9 @@ export function createAssistantCatalog({
       // How each provider's list was obtained: live | stale | fallback | unavailable.
       sources,
       listed: listedCounts,
-      // The provider answered with an authoritative list, even an empty one (OpenCode's `connected`).
-      known: { opencode: openCodeConnectedKnown(opencodeProviders) },
+      // The provider answered with an authoritative list, even an empty one (OpenCode's `connected`). Only its own
+      // answer of this build says so: a list kept from before (stale) or one not loaded yet never means "no models".
+      known: { opencode: opencodeSettled.state === 'live' && openCodeConnectedKnown(opencodeAnswer) },
       opencodeTotal: opencode.length,
       opencodeListed: listedCounts.opencode,
       opencodeHidden: hidden.opencode,
@@ -1037,12 +1072,12 @@ export function createAssistantCatalog({
    * those endpoints ask the CLI / app-server again as well.
    */
   async function full({ force = false, deep = false } = {}) {
-    if (!force && !deep && cache && now() - cache.at < cache.ttl) return cache.value;
+    if (!force && !deep && cache && now() - cache.at < cache.ttl) return peek();
     // Past its lifetime: with staleWhileRevalidate the old build is the answer while the next one is made
     // (never a build that began before an invalidate(): `current` says it was made for the lists as they are).
     if (staleWhileRevalidate && !force && !deep && cache?.current) {
       if (!inflight) startBuild({ deep: false }).catch((error) => log('catalog:background-error', error?.message || String(error)));
-      return cache.value;
+      return peek();
     }
     if (inflight) return inflight;
     return startBuild({ deep });
@@ -1051,20 +1086,22 @@ export function createAssistantCatalog({
   function startBuild({ deep = false } = {}) {
     const started = epoch;
     inflight = build({ deep }).then((built) => {
-      const { changedProviders, ...value } = built;
+      const { changedProviders, opencodeRows, ...value } = built;
       // No verified list from Claude Code or Codex: ask again soon, backing off to the
       // normal lifetime (a provider that is not installed must not be spawned every few seconds).
-      const degraded = ['claude-code', 'codex'].some((p) => value.sources[p] !== 'live');
+      // OpenCode counts while it stands on its last list (its serve is away for a moment), never while it has none
+      // (not installed, never started: nothing to ask again for).
+      const degraded = ['claude-code', 'codex'].some((p) => value.sources[p] !== 'live') || value.sources.opencode === 'stale';
       degradedBuilds = degraded ? degradedBuilds + 1 : 0;
       const ttl = degraded ? Math.min(ttlMs, retryMs * 2 ** (degradedBuilds - 1)) : ttlMs;
-      cache = { at: now(), value, ttl: started === epoch ? ttl : 0, current: started === epoch };
+      cache = { at: now(), value, opencodeRows, ttl: started === epoch ? ttl : 0, current: started === epoch };
       try {
         if (typeof onAliasOwnSwitch === 'function') for (const note of aliasesOnOverOffModel(value)) onAliasOwnSwitch(note);
       } catch (error) { log('catalog:alias-note-error', error?.message || String(error)); }
       if (changedProviders.length && typeof onChange === 'function') {
         try { onChange({ providers: changedProviders, generatedAt: value.generatedAt }); } catch (error) { log('catalog:onchange-error', error?.message || String(error)); }
       }
-      return value;
+      return peek();
     }).finally(() => { inflight = null; });
     return inflight;
   }
@@ -1140,7 +1177,37 @@ export function createAssistantCatalog({
     return { ...rest, view: 'brain', models, opencodeTotal: value.opencodeTotal, hiddenCount, opencodeHiddenCount: arr(opencodeHidden).length };
   }
 
-  function peek() { return cache?.value || null; }
+  // Discovery can be minutes older than a switch. Repartition the kept rows without
+  // asking the serve, including while a background rebuild is in flight. Replace the
+  // build object so the HTTP response cache cannot reuse the previous visibility.
+  function peek() {
+    if (!cache || !readOpencodeVisibility) return cache?.value || null;
+    const { value, opencodeRows } = cache;
+    let snapshot;
+    try { snapshot = readOpencodeVisibility(); } catch { /* unknown below */ }
+    const { models: ids, version, generation, initialized } = snapshot || {};
+    const reason = snapshot?.unknownReason || (snapshot?.unknown || !Array.isArray(ids) ? 'OpenCode model switches unavailable' : null);
+    const previous = value.opencodeVisibility;
+    if (previous && previous.version === version && previous.generation === generation && previous.initialized === initialized
+      && (value.hiddenUnknown.opencode || null) === reason && value.hidden.opencode === ids) return value;
+    const hidden = { ...value.hidden, opencode: arr(ids) };
+    const hiddenUnknown = { ...value.hiddenUnknown };
+    if (reason) hiddenUnknown.opencode = reason;
+    else delete hiddenUnknown.opencode;
+    const visible = [], off = [];
+    const disabled = new Set(hidden.opencode.map(id => id.toLowerCase()));
+    for (const row of opencodeRows) (reason || disabled.has(row.id.toLowerCase()) ? off : visible).push(row);
+    const group = maritacaRouteGroup({ chatRows: value.chat.maritaca, opencodeRows: visible, hiddenRows: off });
+    group.models = group.models.filter(row => !hiddenModelId({ hidden, hiddenUnknown }, 'opencode', row.id));
+    cache.value = {
+      ...value, hidden, hiddenUnknown, opencodeHidden: hidden.opencode, opencodeTotal: visible.length,
+      opencodeVisibility: { version, generation, initialized },
+      models: { ...value.models, opencode: visible }, hiddenRows: { ...value.hiddenRows, opencode: off },
+      routeGroups: { ...value.routeGroups, maritaca: group },
+      providers: value.providers.map(p => p.id === 'opencode' ? { ...p, efforts: providerEfforts(visible) } : p),
+    };
+    return cache.value;
+  }
   function find(provider, id) { return findModel(peek(), provider, id); }
   /**
    * The hidden id `id` names for `provider`, else null. Works before the first
@@ -1178,11 +1245,13 @@ export function createAssistantCatalog({
   function invalidate() { cache = null; epoch += 1; }
   /** The lists may have changed (a serve restarted, a CLI updated): the next read still answers with this build and makes the next one. */
   function markStale() { if (cache) cache = { ...cache, at: -Infinity }; }
-  /** A provider's own list changed: drop the copy and build the next one now (onChange reports the difference). */
+  /** A provider's list changed. Keep serving the filtered copy during a background refresh. */
   function refresh() {
-    invalidate();
+    if (staleWhileRevalidate && cache) markStale();
+    else invalidate();
     const pending = inflight; // began before the change: let it end, then build again
-    return pending ? pending.catch(() => null).then(() => full()) : full();
+    const rebuild = () => full({ force: true });
+    return pending ? pending.catch(() => null).then(rebuild) : rebuild();
   }
 
   return { get, full, peek, find, hiddenId, hiddenUnknownReason, manageRows, manageSnapshot, brainInfo, invalidate, markStale, refresh };

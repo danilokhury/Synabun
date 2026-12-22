@@ -110,20 +110,24 @@ export function createOneShot({ claudeQuery = null, claudeExecutable = null, mod
    * → { text, model, tokens, costUsd, ms } | { text: '', error, model?, tokens?, costUsd?, ms? }
    * `tokens` are counted whenever the one-shot answered at all, a failed run included. While a sign-in
    * failure stands the answer is { text: '', error: 'not-signed-in' } and no Claude Code is started.
+   * `signal` stops the call; `model` replaces the one-shot's own for this call.
    */
-  async function run({ system, prompt, timeoutMs: callTimeoutMs = timeoutMs } = {}) {
+  async function run({ system, prompt, timeoutMs: callTimeoutMs = timeoutMs, signal = null, model: callModel = null } = {}) {
     if (!available()) return { text: '', error: 'no-writer' };
     if (signInHeldUntil && now() < signInHeldUntil) return { text: '', error: 'not-signed-in' };
     signInHeldUntil = 0;
     let executable = null;
     try { executable = typeof claudeExecutable === 'function' ? claudeExecutable() : null; } catch { executable = null; }
     let wanted = WRITER.fallbackModel;
-    try { wanted = String(model() || WRITER.fallbackModel); } catch { wanted = WRITER.fallbackModel; }
+    try { wanted = String(callModel || model() || WRITER.fallbackModel); } catch { wanted = WRITER.fallbackModel; }
     let account = {};
     try { account = accountEnv() || {}; } catch { account = {}; }
     const abortController = new AbortController();
     const timer = setTimeout(() => abortController.abort(new Error(`The ${label} timed out`)), callTimeoutMs);
     timer.unref?.();
+    const onAbort = () => abortController.abort(new Error(`The ${label} was stopped`));
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
     const started = Date.now();
     let usage = null;
     try {
@@ -168,6 +172,7 @@ export function createOneShot({ claudeQuery = null, claudeExecutable = null, mod
       return { text: '', error: String(error?.message || error).slice(0, 160), ...(usage || { model: wanted }), ms: Date.now() - started };
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
     }
   }
 

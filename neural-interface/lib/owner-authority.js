@@ -16,7 +16,7 @@
 //   • every request to /api that is not a GET / HEAD / OPTIONS (default-deny: a route added later is covered), but
 //     for FEATURE_OPEN_PREFIXES — the hooks' own routes and the feature data the agents' MCP tools write too
 //     (memories, cards, the whiteboard…), where a refusal would stop the owner's integrations and buy nothing;
-//   • the two reads that hand out a secret: GET /api/mcp-key (the whole MCP key) and GET /api/mcp/env/<name>?reveal=1;
+//   • MCP secrets: the key, registry, installed servers (arguments and URLs can hold credentials) and revealed environment;
 //   • the owner's own reads (OWNER_READ_PREFIXES: what a guest is refused, and git), for the peers that are never the
 //     owner — the code editor's and File Explorer's roots include SynaBun's data home, whose secrets the worker
 //     sandbox keeps from a worker; an agent's tree reads them as before;
@@ -29,7 +29,7 @@
 // identified. Refused too, unless it is an agent's own call: an AI agent's process tree, and SynaBun's own MCP server
 // over HTTP (mcp-server/dist/http.js: it listens, so it would read as a relay; lib/peer-identity.js knows it by its
 // main script inside this install, and its tools call with the stdio MCP server's pin). An agent's own call is
-// one that says who it is — an agent pin (X-Synabun-Terminal / -Role / -Assistant / -Desktop-Grant) or a brain
+// one on a designated route (PINNED_ROUTES) that says who it is — an agent pin (X-Synabun-Terminal / -Role / -Assistant / -Desktop-Grant) or a brain
 // credential that survived the peer check — and stays on its route's rules (the MCP git tool, desktop, loop and
 // browser tools; the brain; the Assistant's route gate, asked with the session's pin by the OpenCode plugin and the
 // Codex hook, which checks the session's own token), as do the few routes agents call without a pin
@@ -39,7 +39,7 @@
 // Never refused by this module: the owner's own browser and the SynaBun app (the peer lookup allows them), this
 // server itself, a request from outside (the tunnel, the invite proxy: the guest rules decide those, and the
 // tunnel's own process would otherwise read as a relay), and wherever the lookup does not run (another platform than
-// macOS, or SYNABUN_PEER_IDENTITY=off: the rules from before apply, so Windows and Linux work as they always did).
+// macOS, or SYNABUN_PEER_IDENTITY=off). Agent headers still rule out an owner-only action without a lookup.
 //
 // A lookup that failed on macOS (lib/peer-identity.js: netstat or ps missing, denied, slow past the cap, unreadable)
 // proves nothing about who is asking, so it holds none of the owner's powers: every request this module covers —
@@ -74,6 +74,22 @@ export const NEVER_OPEN_PREFIXES = Object.freeze(['/api/ui-blobs/editor-backups'
  *  the base URL of the provider block SynaBun writes): OpenCode's serve is an agent's tree and sends no pin, and the
  *  route itself takes only a caller that presents the saved Maritaca key. That one path only, nothing else of /api/maritaca. */
 export const AGENT_OPEN_PREFIXES = Object.freeze(['/api/server/', '/api/browser/release', '/api/loop', '/api/schedules', '/api/schedule-groups', '/api/maritaca/opencode/v1/chat/completions']);
+// A pin identifies the calling integration. Only routes used by that integration
+// may accept it in place of an owner peer. Their own authorization still runs.
+const PINNED_ROUTES = [
+  '/api/git/commit', '/api/browser', '/api/desktop', '/api/morelogin',
+  '/api/skills-studio/v2', '/api/agents-studio/v1', '/api/video-studio',
+  '/api/style-guide/export', '/api/style-guide/contrast',
+  '/api/sources/discover', '/api/shopping',
+  '/api/mcp/runtime-tools', '/api/mcp/runtime-profile', '/api/antigravity/policy',
+  ...['dispatch', 'route', 'route-gate/check', 'route-changes', 'clarify', 'steer',
+    'wait', 'kill-all', 'runs', 'team', 'teams', 'whatsapp/send-file', 'hidden-models', 'broker']
+    .map(path => '/api/assistant/' + path),
+];
+// Only these POSTs accept a pin. A proposal's decisions and YouTube credentials belong to the owner.
+const PINNED_POSTS = new Set([
+  '/api/style-guide/proposals', '/api/youtube/download', '/api/youtube/analytics', '/api/youtube/test',
+]);
 /** The peers whose own calls (pinned, or on an agent-open route) keep their route's rules: an AI agent's process tree,
  *  and SynaBun's own MCP server over HTTP (lib/peer-identity.js isSynabunMcpServer), as the stdio one in an agent's tree. */
 export const AGENT_CALL_KINDS = Object.freeze(['agent', 'synabun-mcp']);
@@ -172,9 +188,14 @@ export function sendPeerUnavailable(res, req, down) {
 }
 
 /** Does a request say it is an agent's own call (a pin, or a brain credential that survived the peer check)? */
-export function isAgentCall(req) {
+function hasAgentPin(req) {
   const h = req?.headers || {};
   return AGENT_HEADERS.some((name) => h[name] !== undefined) || typeof h[BRAIN_HEADER] === 'string';
+}
+
+/** A run marker rules out the owner's page, but alone it is not an integration pin. */
+export function isAgentCall(req) {
+  return hasAgentPin(req) || req?.headers?.['x-synabun-run'] !== undefined;
 }
 
 /**
@@ -190,8 +211,9 @@ export function restScope(req) {
   if (SAFE_METHODS.has(method)) {
     if (method === 'OPTIONS') return { gated: false, agentOpen: false, degradedOpen: false };
     const reveal = String(req?.query?.reveal || '') === '1';
-    if (forms.some((form) => form === '/api/mcp-key' || (reveal && form.startsWith('/api/mcp/env/')))) {
-      return { gated: true, agentOpen: false, degradedOpen: false, reason: 'a read that hands out a secret' };
+    if (forms.some(form => under(form, '/api/mcp-key') || under(form, '/api/mcp/registry')
+        || under(form, '/api/mcp/installed-all') || (reveal && form.startsWith('/api/mcp/env/')))) {
+      return { gated: true, agentOpen: false, agentPinned: false, degradedOpen: false, reason: 'a read that hands out a secret' };
     }
     // (ADMIN_ONLY_PREFIXES are plain prefixes, as lib/request-gate.js reads them)
     const ownerRead = forms.some((form) => OWNER_READ_PREFIXES.some((prefix) => form.startsWith(prefix)));
@@ -202,6 +224,7 @@ export function restScope(req) {
   if (forms.every(open)) return { gated: false, agentOpen: false, degradedOpen: false };
   return {
     gated: true,
+    agentPinned: forms.every(form => (method === 'POST' && PINNED_POSTS.has(form)) || PINNED_ROUTES.some(prefix => under(form, prefix))),
     agentOpen: forms.every((form) => AGENT_OPEN_PREFIXES.some((prefix) => under(form, prefix))),
     degradedOpen: forms.every((form) => DEGRADED_OPEN_PATHS.includes(form)),
     reason: 'one of the owner\'s writes',
@@ -219,7 +242,8 @@ export function socketScope(pathname) {
 /**
  * The decision for one request whose peer verdict is on it (or not: then only the marker counts, unless `required`).
  * @param {object} req
- * @param {{ agentOpen?: boolean, degradedOpen?: boolean, required?: boolean, fromWorkerBrowser?: (req) => boolean, automationBrowserAllowed?: boolean }} o
+ * @param {{ agentOpen?: boolean, agentPinned?: boolean, degradedOpen?: boolean, required?: boolean, fromWorkerBrowser?: (req) => boolean, automationBrowserAllowed?: boolean }} o
+ *   `agentPinned`: a designated integration route may accept an agent pin,
  *   `required`: the lookup runs on this server (macOS, not off), so a covered request without a verdict was never
  *   identified and is taken as a failed lookup; `degradedOpen`: a failed lookup leaves this one to the rules from before;
  *   `automationBrowserAllowed`: the owner's setting is on, so the automation browser (marker or peer) is not refused
@@ -227,7 +251,7 @@ export function socketScope(pathname) {
  *   `hint: 'proxy'` (with the relay's kind, pid and name) when the peer carries requests for others: `error` then says
  *   what to do, in the request's language; status 503 with code PEER_UNAVAILABLE when the peer could not be identified
  */
-export function ownerRefusal(req, { agentOpen = false, degradedOpen = false, required = false, fromWorkerBrowser = () => false, automationBrowserAllowed = false } = {}) {
+export function ownerRefusal(req, { agentOpen = false, agentPinned = true, degradedOpen = false, required = false, fromWorkerBrowser = () => false, automationBrowserAllowed = false } = {}) {
   // The owner's setting "Let the automation browser act as owner" (lib/automation-browser-owner-access.js): while
   // on, that browser's marker and its peer kind are not refusals. Nothing else is granted by it.
   const granted = automationBrowserAllowed === true;
@@ -236,14 +260,20 @@ export function ownerRefusal(req, { agentOpen = false, degradedOpen = false, req
   if (marked && !granted) return { status: 403, code: 'WORKER_BROWSER', error: 'SynaBun\'s automation browser cannot act as the owner: it reads SynaBun\'s pages, clicks and screenshots; the owner\'s own settings, files and actions are the owner\'s, from the owner\'s browser or the app.' };
   const verdict = req?.[PEER_VERDICT];
   const auth = verdict == null && required ? peerAuthority(failedPeerVerdict('the request was not identified')) : peerAuthority(verdict);
-  if (auth.decision === 'before' || auth.decision === 'allowed') return null;
-  if (granted && auth.decision === 'refused' && auth.kind === 'automation-browser') return null;
+  if (auth.decision === 'before' || auth.decision === 'allowed' ||
+      (granted && auth.decision === 'refused' && auth.kind === 'automation-browser')) {
+    // Peer lookup is optional. An explicit agent marker still rules out owner-only requests.
+    if (!agentOpen && !agentPinned && isAgentCall(req)) {
+      return { status: 403, code: 'UI_ONLY', error: 'This action requires the owner.' };
+    }
+    return null;
+  }
   if (auth.decision === 'unavailable') {
     if (degradedOpen) return null; // the server's restart and stop: the rules from before (DEGRADED_OPEN_PATHS)
     return { status: 503, code: PEER_UNAVAILABLE, error: peerUnavailableText(req, auth), retryable: auth.retryable, reason: auth.reason };
   }
   if (auth.gone) return { status: 403, code: 'PEER_REFUSED', error: `This is the owner's, and ${auth.why}.` };
-  if (AGENT_CALL_KINDS.includes(auth.kind) && (agentOpen || isAgentCall(req))) return null; // an agent's own call: its route's rules
+  if (AGENT_CALL_KINDS.includes(auth.kind) && (agentOpen || (agentPinned && hasAgentPin(req)))) return null; // an agent's own call: its route's rules
   if (PROXY_REFUSAL_KINDS.includes(auth.kind)) {
     return { status: 403, code: 'PEER_REFUSED', error: proxyRefusalText(req, auth), hint: 'proxy', peer: { kind: auth.kind, pid: auth.pid, name: auth.name } };
   }
@@ -296,7 +326,7 @@ export function createOwnerAuthority({ pageSession = () => null, isRemote = () =
     let scope;
     try { scope = restScope(req); } catch { scope = { gated: true, agentOpen: false, degradedOpen: false }; }
     if (!scope.gated || remote(req)) return next();
-    const refused = ownerRefusal(req, { agentOpen: scope.agentOpen, degradedOpen: scope.degradedOpen, required, fromWorkerBrowser, automationBrowserAllowed: granted() });
+    const refused = ownerRefusal(req, { agentOpen: scope.agentOpen, agentPinned: scope.agentPinned === true, degradedOpen: scope.degradedOpen, required, fromWorkerBrowser, automationBrowserAllowed: granted() });
     if (!refused) return next();
     note(`${refused.code}:${req[PEER_VERDICT]?.pid || (refused.code === PEER_UNAVAILABLE ? refused.reason : 'marker')}:${String(req.path).slice(0, 80)}`, `[owner-authority] ${refused.code === PEER_UNAVAILABLE ? 'unavailable (503)' : 'refused'} ${req.method} ${String(req.path).slice(0, 120)}: ${refused.hint === 'proxy' ? `${req[PEER_VERDICT]?.refuse?.why}: pid ${refused.peer?.pid} (${refused.peer?.name})` : refused.code === PEER_UNAVAILABLE ? `the caller could not be identified (${refused.reason})` : refused.error}`);
     if (refused.code === PEER_UNAVAILABLE) return sendPeerUnavailable(res, req, refused);
@@ -308,7 +338,7 @@ export function createOwnerAuthority({ pageSession = () => null, isRemote = () =
    * The decision for a WebSocket upgrade (no middleware runs for one): looks the peer up for an owner socket and for
    * /ws/sync. → { refuse: boolean, readOnly: boolean, status?: 403|503, code?, error?, retryable? }. Never rejects. A
    * peer that could not be identified on macOS gets no owner socket (status 503) and a read-only /ws/sync; where the
-   * lookup does not run, nothing is refused for it.
+   * lookup does not run, the Assistant still refuses calls with agent headers.
    */
   async function checkUpgrade(req, pathname) {
     const scope = socketScope(pathname);
@@ -319,7 +349,7 @@ export function createOwnerAuthority({ pageSession = () => null, isRemote = () =
         if (required) req[PEER_VERDICT] = failedPeerVerdict(`the lookup failed (${error?.message || error})`);
       }
     }
-    const refused = ownerRefusal(req, { agentOpen: false, required, fromWorkerBrowser, automationBrowserAllowed: granted() });
+    const refused = ownerRefusal(req, { agentOpen: false, agentPinned: !pathname.startsWith('/ws/assistant/'), required, fromWorkerBrowser, automationBrowserAllowed: granted() });
     if (!refused) return { refuse: false, readOnly: false };
     note(`ws:${refused.code}:${req[PEER_VERDICT]?.pid || 'marker'}:${pathname}`, `[owner-authority] ${scope.owner ? (refused.code === PEER_UNAVAILABLE ? 'unavailable (503)' : 'refused') : 'read-only'} socket ${pathname}: ${refused.code === PEER_UNAVAILABLE ? `the caller could not be identified (${refused.reason})` : refused.error}`);
     return scope.owner ? { refuse: true, readOnly: false, ...refused } : { refuse: false, readOnly: true, ...refused };

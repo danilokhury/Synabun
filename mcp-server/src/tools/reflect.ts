@@ -7,6 +7,7 @@ import type { MemoryPayload } from '../types.js';
 import { invalidateCache } from '../services/neural-interface.js';
 import { computeChecksums } from '../services/file-checksums.js';
 import { text } from './response.js';
+import { memoryIdSchema, resolveMemoryId, type MemoryIdArgs } from './memory-id.js';
 import { memoryRevision, setRelation } from '../services/memory-maintenance.js';
 import { redactSecrets } from '../services/secret-gate.js';
 import { projectRoot } from '../config.js';
@@ -16,7 +17,7 @@ export function buildReflectSchema() {
   return {
     expected_revision: z.coerce.number().int().min(1).optional().describe('Reject if the memory changed since this revision.'),
     supersedes: z.string().uuid().optional().describe('Explicitly mark another memory in this project as superseded by this one.'),
-    memory_id: z.string().describe('The ID of the memory to update. MUST be the full UUID format (e.g., 8f7cab3b-644e-4cea-8662-de0ca695bdf2), not a shortened version. Use recall to get the full UUID.'),
+    ...memoryIdSchema('The ID of the memory to update. MUST be the full UUID format (e.g., 8f7cab3b-644e-4cea-8662-de0ca695bdf2), not a shortened version. Use recall to get the full UUID.'),
     content: z
       .string()
       .optional()
@@ -48,10 +49,10 @@ export function buildReflectSchema() {
 export const reflectSchema = buildReflectSchema();
 
 export const reflectDescription =
-  'Update or annotate an existing memory. Use this when you discover additional context, when a decision changes, or when you want to adjust importance based on new information.';
+  'Update or annotate an existing memory. Use this when you discover additional context, when a decision changes, or when you want to adjust importance based on new information. Name the memory with memory_id (or its alias id).';
 
-export async function handleReflect(args: {
-  memory_id: string; expected_revision?: number; supersedes?: string;
+export async function handleReflect(args: MemoryIdArgs & {
+  expected_revision?: number; supersedes?: string;
   content?: string;
   importance?: number;
   tags?: string[];
@@ -62,7 +63,8 @@ export async function handleReflect(args: {
   related_memory_ids?: string[];
   project?: string;
 }) {
-  const memoryId = args.memory_id;
+  const { memoryId, error } = resolveMemoryId(args);
+  if (error) return error;
 
   // Validate UUID format
   const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

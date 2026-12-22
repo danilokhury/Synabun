@@ -13,6 +13,7 @@
 // (the model list, the sessions, the recent list, the progress), never the text being typed. Strings are
 // `skillsStudio.create.*` (i18n/en.json, pt-BR.json).
 
+import { opencodeModelEnabled } from '../../ocp-hidden-models.js';
 import { studioErrorText } from './sx-errors.js';
 import { dropdownHTML, setDropdownItems } from '../../cc-dropdown.js';
 import { CREATION_LIMITS, isActiveCreation, urlProblem, relativePathProblem } from '../ss-creation.js';
@@ -372,11 +373,13 @@ async function loadOptions(host, ctx, signal) {
   } catch (err) { AI.optionsFailed = studioErrorText(ctx.t, err); }
   // The models of every provider, from the Assistant's one catalog (never a list of the Studio's own).
   try {
-    const { loadModelCatalog } = await import('../../assistant/asst-brain-picker.js');
-    const catalog = await loadModelCatalog();
+    const picker = await import('../../assistant/asst-brain-picker.js');
     if (!ctx.alive(gen) || !live(host, signal)) return;
-    AI.catalog = catalog;
-    refreshModelList(host, ctx);
+    const update = catalog => { AI.catalog = catalog; refreshModelList(host, ctx); };
+    const stop = picker.onModelCatalogUpdate(update);
+    signal.addEventListener('abort', () => { stop(); AI.catalog = null; }, { once: true });
+    update(picker.cachedModelCatalog());
+    await picker.loadModelCatalog();
   } catch { /* the owner's route and the providers' defaults are still offered */ }
 }
 
@@ -416,8 +419,16 @@ function modelList(ctx, selected) {
       ? t('skillsStudio.create.ai.options.providerOff', { provider: runtimeName(t, p), reason })
       : t('skillsStudio.create.ai.options.providerOffPlain', { provider: runtimeName(t, p) })),
     provider: (p) => runtimeName(t, p),
+    unavailable: (label) => t('skillsStudio.create.ai.options.modelUnavailable', { target: label }),
   };
-  return modelEntries({ defaultTarget: AI.options?.defaultTarget || null, catalog: AI.catalog, selected, words, providers: draftingProviders(AI.options?.drafting) });
+  const route = AI.options?.defaultTarget;
+  const defaultTarget = route?.provider === 'opencode' && route.model && !opencodeModelEnabled(route.model) ? null : route;
+  return modelEntries({ defaultTarget, catalog: AI.catalog, selected, words, providers: draftingProviders(AI.options?.drafting), unavailable: modelSwitchedOff });
+}
+
+/** A kept OpenCode choice whose model is switched off (or not known to be on yet): shown, never sent. */
+function modelSwitchedOff(target) {
+  return typeof target === 'string' && target.startsWith('opencode|') && !opencodeModelEnabled(target.slice(9));
 }
 
 function refreshModelList(host, ctx) {
@@ -426,7 +437,8 @@ function refreshModelList(host, ctx) {
   const f = form(ctx);
   setDropdownItems(input, modelList(ctx, f.target));
   // Once the server has said who can draft, the request names what the list shows: a kept choice of a provider that
-  // cannot start here now (or the default, when Claude Code cannot) gives way to the first one that can.
+  // cannot start here now (or the default, when Claude Code cannot) gives way to the first one that can. A switched-off
+  // model of a provider that can draft stays shown and chosen (modelEntries), so it is kept, and Draft refuses it.
   if (AI.options && !draftingOff() && input.value !== f.target) keep(ctx, { ...f, target: input.value });
   const help = host.querySelector('#sx-ai-model-help');
   if (help) help.textContent = modelHelpText(ctx);
@@ -531,6 +543,12 @@ function upsertRecent(job) {
 async function startDraft(host, ctx, signal) {
   const { t } = ctx;
   if (aiState(ctx) !== 'ready' || AI.starting || draftingOff()) return;
+  // What the list shows is what is sent: a model switched off is refused until another is picked.
+  if (modelSwitchedOff(form(ctx).target)) {
+    problem(host, ctx, t('skillsStudio.create.ai.options.modelSwitchedOff'));
+    host.querySelector('#sx-ai-model-trigger')?.focus();
+    return;
+  }
   const { ok, body, problems } = buildCreationRequest(form(ctx));
   if (!ok) {
     const key = problemKey(problems[0]);

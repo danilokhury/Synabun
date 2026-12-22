@@ -24,8 +24,9 @@ import { ensureDatabase, memoryStoreStatus } from './services/sqlite.js';
 import { initCategoryCache } from './services/categories.js';
 import { warmupEmbeddings } from './services/local-embeddings.js';
 import {
-  createMcpServer, refreshServerSchemas, onSchemaRefresh, setServerRole, setServerCapabilities, setServerSelection, httpDefaultSelection, getServerToolRuntime,
+  enableSessionBroker, createMcpServer, refreshServerSchemas, onSchemaRefresh, setServerRole, setServerCapabilities, setServerSelection, httpDefaultSelection, getServerToolRuntime,
 } from './index.js';
+import { compactTransport } from './services/compact-tools.js';
 import { ToolListRefreshBarrier } from './services/tool-list-refresh-barrier.js';
 import { selectionFromList, unreadableSelection, type ToolMode, type ToolSelection } from './services/tool-runtime.js';
 import { TOOL_LIST_LIMITS } from './services/tool-catalog.js';
@@ -418,6 +419,11 @@ export function createMcpRoutes(options: McpRoutesOptions = {}): Router {
           const remote = !!req.get('cf-connecting-ip');
           const role = remote ? null : sanitizeRole(req.get('x-synabun-role'));
           if (role) setServerRole(server, role);
+          if (!remote && (requestBrainCredential(req) || (terminal && req.get('x-synabun-run-mode') === 'task'))) enableSessionBroker(server);
+          if (!remote && terminal && options.selectionFor && req.get('x-synabun-compact-tools') === 'opencode') {
+            const runtime = getServerToolRuntime(server);
+            if (runtime) compactTransport(transport,runtime);
+          }
           // The capability-gated `computer` group is advertised only to a caller
           // presenting a desktop grant (re-checked server-side on every call).
           const grant = remote ? null : sanitizeDesktopGrant(req.get('x-synabun-desktop-grant'));

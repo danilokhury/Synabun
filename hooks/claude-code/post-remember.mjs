@@ -164,7 +164,7 @@ async function main() {
   const toolInput = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {};
   let reflectCategory = null;
   if (toolName.includes('reflect') && !toolCallFailed(input.tool_response)) {
-    reflectCategory = (typeof toolInput.category === 'string' && toolInput.category) || memoryCategory(toolInput.memory_id);
+    reflectCategory = (typeof toolInput.category === 'string' && toolInput.category) || memoryCategory(toolInput.memory_id || toolInput.id);
   }
 
   let outcome = null;

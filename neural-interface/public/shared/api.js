@@ -679,6 +679,9 @@ export function dismissSkillsMigrationNotice() { return skillsV2('/migrations/no
 export function enableSkillsEligibility(body) { return skillsV2('/eligibility/enable', { method: 'POST', body }); }
 export function revertSkillsMigration(journalId) { return skillsV2(`/migrations/${encodeURIComponent(journalId)}/revert`, { method: 'POST', body: {} }); }
 export function fetchSkillsMigrations() { return skillsV2('/migrations'); }
+export function skillAgentAccess(change = null) {
+  return skillsV2('/agent-access', { method: change ? 'PUT' : 'POST', body: change || {} });
+}
 export function fetchSkillsConfig() { return skillsV2('/config'); }
 export function saveSkillsConfig(patch) { return skillsV2('/config', { method: 'PUT', body: patch }); }
 

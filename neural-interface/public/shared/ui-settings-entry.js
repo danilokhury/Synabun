@@ -76,4 +76,5 @@ export function initSettings() {
   on('sync:skin:changed', () => refreshSettingsData(['skins']));
   on('sync:greeting:changed', () => refreshSettingsData(['greeting']));
   on('sync:assistant:user-context-changed', () => refreshSettingsData(['userContext']));
+  on('sync:agents:worker-guard-changed', () => refreshSettingsData(['workerGuard']));
 }

@@ -18,11 +18,18 @@
 //   failed    agent_route itself errored (router or catalog failure): open for the rest of the turn
 //
 // Another agent_route call in the same turn re-evaluates the state. After
-// ROUTE_GATE_MAX_REFUSALS refusals in one turn the caller aborts the turn.
+// ROUTE_GATE_MAX_REFUSALS refusals in one turn the caller aborts the turn (the
+// refusals of one model answer count once when the host names the answer).
 // A brain that cannot reach agent_route at all (its SynaBun MCP server failed,
 // or it lacks the assistant role) is marked unavailable and not gated.
 
 export const ROUTE_GATE_MAX_REFUSALS = 8;
+/**
+ * The refusals of one model answer count once (check's `batch`). However the calls are grouped, a turn ends at this
+ * many refused calls per allowed refusal (8 × 8 = 64 calls): a host that reports no new answer cannot switch the
+ * loop guard off.
+ */
+export const ROUTE_GATE_CALLS_PER_REFUSAL = 8;
 
 /** Always allowed, matched by base name (lower case) whatever the host prefix. */
 export const ROUTE_GATE_EXEMPT = Object.freeze([
@@ -177,9 +184,11 @@ export function createRouteGate({ sessionId = null, routeTool = () => 'agent_rou
   let unavailable = null;
   let cli = false;
   let decided = [];
+  let refusedBatch = null; // the model answer the last refusal belonged to (check's `batch`)
+  let refusedCalls = 0; // every refused call of the turn, whatever answer it belonged to
 
   /**
-   * `carry` keeps the refusal count (the reactive fallback's follow-up turn still counts toward the loop guard).
+   * `carry` keeps the refusal counts (the reactive fallback's follow-up turn still counts toward the loop guard).
    * `cli`: Claude Code started this turn by itself (a background task, agent or wakeup reported back).
    * `decided`: the routes the user decided for a worker that this (mailbox) turn carries ([{ routeId, target }]). The
    * turn stays unrouted (those routes open no tools here); its refusals name them instead of saying nothing was routed.
@@ -192,7 +201,8 @@ export function createRouteGate({ sessionId = null, routeTool = () => 'agent_rou
     taskKey = '';
     state = open ? 'open' : 'unrouted';
     heldText = null;
-    if (!carry) { refusals = 0; aborted = false; }
+    if (!carry) { refusals = 0; refusedCalls = 0; aborted = false; }
+    refusedBatch = null;
     routeId = null;
   }
   /** `meta.taskClass`: the class the brain routed (a chat route holds). */
@@ -241,17 +251,29 @@ export function createRouteGate({ sessionId = null, routeTool = () => 'agent_rou
    * locked out of every tool. Survives turn starts; the host re-evaluates it.
    */
   function setUnavailable(reason) { unavailable = reason ? String(reason) : null; }
-  /** { allow, exempt?, reason?, refusals, abort } — abort is true once, on the refusal that reaches the limit. */
-  function check(tool) {
+  /**
+   * { allow, exempt?, reason?, refusals, abort } — abort is true once, on the refusal that reaches the limit.
+   * `batch`: what the host knows of the model answer the call belongs to (a key, the same for every call of one
+   * answer; null: unknown). A model that asks for several tools in one answer reads the first refusal only after
+   * all of them were answered, so the refusals of one answer count once toward the limit: the loop guard is for a
+   * model that goes on after it was told, never for one answer with eight reads in it.
+   */
+  function check(tool, { batch = null } = {}) {
     if (isExemptTool(tool) || isReplyTool(tool)) return { allow: true, exempt: true, state, refusals };
     if (unavailable) return { allow: true, state, refusals, unavailable: true };
     if (state === 'open' || state === 'failed') return { allow: true, state, refusals };
-    refusals += 1;
-    const abort = !aborted && refusals >= maxRefusals;
+    const key = batch === null || batch === undefined || batch === '' ? null : String(batch);
+    const sameAnswer = key !== null && key === refusedBatch;
+    refusedBatch = key;
+    if (!sameAnswer) refusals += 1;
+    refusedCalls += 1;
+    // The backstop: a host whose answers cannot be told apart (every call under one key) is still stopped.
+    const abort = !aborted && ((!sameAnswer && refusals >= maxRefusals) || refusedCalls >= maxRefusals * ROUTE_GATE_CALLS_PER_REFUSAL);
     if (abort) aborted = true;
     return { allow: false, state, refusals, abort, reason: refusalText(tool) };
   }
-  function snapshot() { return { state, turn, refusals, routeId, taskId, taskKey, held: heldText, aborted, unavailable, cli, decided: decided.map((route) => route.routeId) }; }
+  /** `refusals` is what counts toward the limit (one per refused answer where the host names them); `refusedCalls` is every refused call. */
+  function snapshot() { return { state, turn, refusals, refusedCalls, routeId, taskId, taskKey, held: heldText, aborted, unavailable, cli, decided: decided.map((route) => route.routeId) }; }
 
   return { startTurn, onRouteResult, onRouteError, onClarify, setUnavailable, check, snapshot, isOpen: () => !!unavailable || state === 'open' || state === 'failed' };
 }

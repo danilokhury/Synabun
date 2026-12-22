@@ -14,7 +14,7 @@
 import { fetchClaudeAccounts, fetchCodexAccounts } from '../agent-runtime-options.js';
 import { on } from '../state.js';
 import { getRouting } from './asst-api.js';
-import { cachedModelCatalog, catalogModelRow, loadModelCatalog, modelCatalogStatus, onModelCatalogChange } from './asst-brain-picker.js';
+import { cachedModelCatalog, catalogModelRow, loadModelCatalog, modelCatalogStatus, onModelCatalogChange, onModelCatalogUpdate } from './asst-brain-picker.js';
 import { routeTargetLabel } from './asst-state.js';
 
 /**
@@ -136,6 +136,10 @@ export function watchRouteModels(apply, {
     let catalog = null;
     try { catalog = await load({ force }); } catch { return; }
     if (stopped || mine !== run || !catalog) return;
+    accept(catalog);
+  }
+
+  function accept(catalog) {
     const signature = catalogSignature(catalog);
     if (signature === last) return;
     last = signature;
@@ -152,6 +156,7 @@ export function watchRouteModels(apply, {
   }
 
   const unsubscribe = subscribe(() => schedule(true));
+  const stopUpdates = onModelCatalogUpdate(accept);
   const onVisible = () => { if (doc?.visibilityState !== 'hidden') schedule(false); };
   doc?.addEventListener?.('visibilitychange', onVisible);
 
@@ -159,6 +164,7 @@ export function watchRouteModels(apply, {
     seed(catalog) { last = catalogSignature(catalog); },
     stop() {
       stopped = true;
+      stopUpdates();
       if (timer != null) clearTimer(timer);
       timer = null;
       try { unsubscribe?.(); } catch { /* ignore */ }

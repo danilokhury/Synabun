@@ -5,6 +5,7 @@ import { GATE_IDS } from '../../../mcp-server/dist/video-studio/contracts.js';
 import { answerGate, currentGate, gateApproved, gateError, gateRows, openGate } from '../../../mcp-server/dist/video-studio/core/gates.js';
 import { requireRevision } from '../../../mcp-server/dist/video-studio/core/manifest.js';
 import { sheetCellSize, sheetLayout } from '../../../mcp-server/dist/video-studio/edit/sheets.js';
+import { editVersion } from './edits.js';
 import { filmstripFrames, makeSheet } from './media/index.js';
 
 export const videoGateEvents = new EventEmitter();
@@ -203,6 +204,11 @@ export function createStudioGates({ store, storedPlan, onGate, planRound, enqueu
         clip.assetId = chosen;
       }
       change.clips = p.clips;
+    }
+    if (id === 'cut' && decided.state === 'approved') {
+      const { edlRevision, proxyId } = decided.answer;
+      const label = 'Cut approved ' + decided.decidedAt.slice(0, 10) + ' (' + proxyId + ')';
+      change.versions = [...p.versions, editVersion(p, edlRevision, label, decided.decidedAt, proxyId, decided)];
     }
     const next = store.patch(p.id, change, p.revision);
     invalidate(p, next);

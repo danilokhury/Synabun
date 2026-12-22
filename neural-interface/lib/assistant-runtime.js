@@ -1,4 +1,5 @@
-import { assistantMessageText, buildAssistantHandoff, providerBinding, uiActionText } from './assistant-continuity.js';
+import { assistantMessageText, providerBinding, uiActionText } from './assistant-continuity.js';
+import { createChatContinuity } from './assistant-chat-continuity.js';
 import { OPENCODE_BRAIN_TOOLS } from './assistant-tools.js';
 import { storedToolList, toolListRecord } from './tool-lists.js';
 // ═══════════════════════════════════════════
@@ -19,10 +20,10 @@ import { createClaudeBrain } from './assistant-brains/claude.js';
 import { createCodexBrain } from './assistant-brains/codex.js';
 import { createOpenCodeBrain } from './assistant-brains/opencode.js';
 import { createAntigravityBrain } from './assistant-brains/antigravity.js';
-import { acpPolicyInput, acpReadOnlyKind, acpToolName } from './antigravity/tool-call.js';
+import { acpPolicyInput, acpReadOnlyKind, acpToolName, acpWebTool } from './antigravity/tool-call.js';
 import { antigravityUsageTokens } from './assistant-usage.js';
 import { UNPRICED_PROVIDER_REASON } from './assistant-budget-split.js';
-import { buildAssistantPersona, formatMailbox, reconcileRouteItems } from './assistant-persona.js';
+import { assistantToolPrefix, buildAssistantPersona, formatMailbox, reconcileRouteItems, toolNames } from './assistant-persona.js';
 import { machineWord, sayMachine } from './desktop/machine-word.js';
 // Agents P2: the mailbox lives in the coordination store (durable, acknowledged, critical first).
 import { createCoordinationService, sharedCoordinationService } from './coordination/service.js';
@@ -35,7 +36,7 @@ import { claudeTokensCostUsd } from './assistant-pricing.js';
 import { normalizeRouteMode } from './assistant-config.js';
 import { TASK_CLASS_META } from './assistant-router.js';
 import { chooseUsageAccount } from './account-usage.js';
-import { defaultIsHidden, enabledStandIn, findModel, providerAllHidden, selectSheetModels } from './assistant-catalog.js';
+import { defaultIsHidden, enabledStandIn, findModel, providerAllHidden } from './assistant-catalog.js';
 import { EFFORT_OFF, normalizeEffort } from './effort-levels.js';
 import { claudeRouteAvailability, createRouteGate, isReplyTool, mcpStatusRouteAvailability, ROUTE_GATE_LOOP_MESSAGE } from './assistant-route-gate.js';
 import { claudeSpilledResultRead } from './assistant-spilled-output.js';
@@ -254,6 +255,7 @@ export function createAssistantRuntime({
   log = () => {},
   now = Date.now,
   brainFactories = null,
+  skillBroker = null, brainInventory = null, discoverAssistantServers = null,
   // Routing (assistant-router.js), the model catalog and the config store.
   router = null,
   catalog = null,
@@ -296,6 +298,8 @@ export function createAssistantRuntime({
   phoneAuthority = null,
   // The Admin sandbox setting (lib/agent-sandbox-setting.js): global, shown in every session view.
   adminSandbox = null,
+  // () => the Protect workers mode ('enforce' | 'warn' | 'off'): what the brain is told about needs_host.
+  workerSandbox = null,
   // The server's terminal tokens (lib/terminal-tokens.js): a Claude Code or Antigravity brain names its session id in
   // X-Synabun-Terminal, and that id is proven by the brain's launch credential (bind), never by a second secret;
   // revoked when the brain goes. (Codex and OpenCode brains name a pin server.js binds where it starts their process.)
@@ -304,6 +308,9 @@ export function createAssistantRuntime({
   // dispatcher's, else the one server.js shares (shareCoordinationService), else one in memory (a test: nothing
   // survives the process).
   coordination: givenCoordination = null,
+  // The chat summary (assistant-chat-continuity.js): who writes it (assistant-chat-summary-writer.js; null: nobody,
+  // and a new provider session starts from the transcript excerpt), and what a test sets (`warmMs`, `engine`).
+  summaryWriter = null, chatSummary = {},
 } = {}) {
   if (!dataDir) throw new Error('createAssistantRuntime requires dataDir');
   const borrowedCoordination = givenCoordination || dispatcher?.coordination || sharedCoordinationService();
@@ -372,6 +379,19 @@ export function createAssistantRuntime({
   }
   // shutdown(): no scheduler work starts any more.
   let shuttingDown = false;
+  let coordinationClosed = false;
+  let shutdownPromise = null;
+  function isStoreClosed(error = null) {
+    return coordinationClosed || !!coordination.closed || error?.code === 'CLOSED';
+  }
+  function markStoreClosed() {
+    coordinationClosed = true;
+    if (mailboxBootTimer) { clearTimeout(mailboxBootTimer); mailboxBootTimer = null; }
+    for (const live of sessions.values()) {
+      if (live.mailboxTimer) { clearTimeout(live.mailboxTimer); live.mailboxTimer = null; }
+      if (live.mailboxRetryTimer) { clearTimeout(live.mailboxRetryTimer); live.mailboxRetryTimer = null; }
+    }
+  }
 
   // ── persistence ────────────────────────────────────────────────────────────
   function transcriptPath(id) { return resolve(dataDir, 'assistant', id, 'transcript.jsonl'); }
@@ -491,6 +511,83 @@ export function createAssistantRuntime({
     } catch { return []; }
   }
 
+  // ── the chat across provider sessions (assistant-chat-continuity.js) ───────
+  const continuity = createChatContinuity({
+    ...chatSummary, folderOf: (id) => dirname(transcriptPath(id)), journalPath: transcriptPath, readTranscript, writer: summaryWriter, log, now,
+    runsOf: (id) => dispatcher?.list?.({ assistantSessionId: id, limit: 500 }) || [],
+    infoOf: (brain) => { try { return catalog?.brainInfo?.(brain) || null; } catch { return null; } },
+    historyTool: (brain) => toolNames(assistantToolPrefix(brain.provider)).read,
+    catalog: catalogValue,
+    stateOf(id) {
+      const live = sessions.get(id);
+      const { permissionMode, planMode } = live.record.brain;
+      // A prompt of the user closes the route cards of the task before it and is the answer to open questions
+      // (runTurn): neither waits any more.
+      const cards = openCards(live).filter((card) => live.prompting === null || !['route', 'question'].includes(card.kind));
+      return { cards, permissionMode: permissionMode || 'default', planMode: planMode === true, routeMode: router ? routingView(live.record).effectiveMode : null, mailbox: Math.max(0, mailboxCount(live) - live.carriedEvents.size) };
+    },
+    // No update beside a turn, for a chat that is gone, or past the budget.
+    describe(id) {
+      const live = sessions.get(id);
+      if (!live || live.draft || live.closing || shuttingDown || sessionBusy(live) || brainBudgetBlock(live)) return null;
+      const { provider, model, accountId } = live.record.brain;
+      return { provider, model: model || brainCapabilities(live.record)?.id || null, accountId: accountId || null, taskId: live.record.taskId || null };
+    },
+    book: bookSummary,
+  });
+  /** What a summary update cost: in the ledger beside the brain's own rows, and in its share of the budget. */
+  function bookSummary(id, { provider, model, taskId, tokens, costUsd, fidelity }) {
+    const live = sessions.get(id);
+    if (!live) return;
+    const cost = costUsd ?? summaryCost(provider, model, tokens);
+    metered('chat-summary', () => usage?.settle({
+      sessionId: id, taskId: taskId || ensureTaskId(id), scope: 'brain', runId: null, turn: live.record.turns, provider, model, part: 'aux', tokens,
+      costUsd: cost, costBasis: cost === null ? 'unpriced' : costUsd === null ? 'estimated' : 'reported', fidelity, reason: 'chat-summary', source: 'chat-summary',
+    }));
+    addBrainCost(live, cost, provider);
+    try { dispatcher?.checkSession?.(id); } catch {}
+    scheduleUsage(id);
+    sendCost(live);
+  }
+  function summaryCost(provider, model, tokens) {
+    const { input, cacheRead, output, reasoning } = tokens;
+    try {
+      if (provider === 'claude-code') return claudeTokensCostUsd(model, tokens);
+      const price = provider === 'codex' ? pricing?.codexPrice?.(model) : provider === 'opencode' ? catalog?.brainInfo?.({ provider, model })?.price : null;
+      return price && Number.isFinite(Number(price.input)) ? codexUsageCostUsd({ input_tokens: input + cacheRead, cached_input_tokens: cacheRead, output_tokens: output + reasoning }, price, { long: false }) : null;
+    } catch { return null; }
+  }
+  /** The provider session is given up: the chat goes on in a new one (ensureBrain), which gets what this one knew as text. */
+  function endProviderSession(live, reason, from) {
+    const { record } = live;
+    continuity.reset(record, reason, from);
+    record.providerBinding = null;
+    record.providerHandoff = null;
+    record.providerSessionId = null;
+    record.providerThreadId = null;
+    record.memoryGeneration = (record.memoryGeneration || 1) + 1;
+    // A fresh provider session: its digest is made again; the chat's own text stays authoritative.
+    try { userContext?.conversationReplaced(record); } catch {}
+    if (record.usageState) {
+      delete record.usageState[record.brain.provider === 'claude-code' ? 'claude' : record.brain.provider];
+      delete record.usageState.codexThreadId;
+    }
+  }
+  /**
+   * Before a turn: a provider session whose cache is cold and whose history is long, or one on another model
+   * provider than the turn's (OpenCode), is replaced by a new one. Never under work that still runs in it.
+   */
+  async function renewProviderSession(live, model) {
+    if (live.running || live.brain?.isBusy?.() || live.brain?.hasPendingWork?.() || brainShells(live).some((shell) => shell.status === 'running')) return;
+    const reason = await continuity.renewal(live.record, { model, carried: live.carriedEvents });
+    if (!reason || live.running) return;
+    const { provider, model: before } = live.record.brain;
+    await disposeBrain(live, 'renewed');
+    endProviderSession(live, reason, { provider, model: before || null });
+    try { router?.brainChanged?.(live.record.id); } catch {}
+    log('assistant:renewed', `${live.record.id}: a new ${provider} session (${reason})`);
+  }
+
   // ── records ────────────────────────────────────────────────────────────────
   function makeLive(record) {
     return {
@@ -507,6 +604,8 @@ export function createAssistantRuntime({
       // The last human prompt and where it came from ('ui', 'whatsapp', 'api'): a route continuation
       // answers there (lastPromptOrigin; the transcript's after a restart).
       lastPrompt: '', lastPromptOrigin: null, mailboxTurn: false, nudgedRuns: new Set(),
+      // The mailbox events the turn being set up tells itself (a new provider session's text leaves them out).
+      carriedEvents: new Set(),
       // The provider's usage limit as last reported (limitNotice), or null: one state, never a list.
       limit: null,
       // Human prompts so far: one request cycle each (assistant-clarify.js briefs).
@@ -615,6 +714,7 @@ export function createAssistantRuntime({
     const before = live.record.brain;
     const next = clampedBrain(live, before);
     if (next.permissionMode === before.permissionMode && (next.planMode === true) === (before.planMode === true)) return false;
+    if (isPlanningLive(live) && !next.planMode) live.gate?.startTurn({ carry: true });
     live.record.brain = next;
     touch(live);
     try { await live.brain?.setPermissionMode?.(next.permissionMode, { planMode: next.planMode === true }); } catch {}
@@ -1065,7 +1165,7 @@ export function createAssistantRuntime({
     if (!persisted) delete out.usageState;
     // The user-context state (frozen digest, delivery ledgers) is the server's own.
     if (!persisted) delete out.userContext;
-    if (!persisted) { delete out.providerBinding; delete out.providerHandoff; delete out.accountLimits; }
+    if (!persisted) { delete out.providerBinding; delete out.providerHandoff; delete out.accountLimits; delete out.continuity; }
     if (withLive && live) {
       out.running = live.running;
       out.attached = live.sockets.size;
@@ -1646,6 +1746,15 @@ export function createAssistantRuntime({
   }
   function onBrainPacket(live, packet) {
     if (!packet || typeof packet !== 'object') return;
+    // Stop has two independent signals on Codex and OpenCode. Once the first ends the
+    // interrupted turn, consume its trailing events here, before they reach the next prompt.
+    const interrupted = live.brokerInterrupted;
+    if (interrupted) {
+      if (packet.type === 'aborted') interrupted.ack = true;
+      if (packet.type === 'done') interrupted.done = true;
+      if (interrupted.ack && interrupted.done) interrupted.resolve();
+      if (!live.running) return;
+    }
     // What a brain says reaches sockets, the transcript and observers only scrubbed of SynaBun's run secrets: its own
     // launch credential or a worker's terminal token an agent printed (lib/terminal-token-redaction.js).
     packet = redactTerminalSecrets(packet);
@@ -1670,6 +1779,7 @@ export function createAssistantRuntime({
         if (live.brainProvider === 'claude-code') applyRouteAvailability(live, claudeRouteAvailability(event));
         touch(live);
       }
+      if (event.type === 'system' && event.subtype === 'compact_boundary') continuity.compacted(live.record);
       // OpenCode (after start and before each turn) and Codex (MCP startup) report their servers.
       if (event.type === 'system' && event.subtype === 'mcp_status' && live.brainProvider !== 'claude-code') applyRouteAvailability(live, mcpStatusRouteAvailability(event.servers));
       if (event.type === 'result') {
@@ -1750,11 +1860,13 @@ export function createAssistantRuntime({
     }
     // The CLI began a turn on its own (a background agent finished, a wakeup fired).
     if (packet.type === 'turn_started' && !live.running) {
+      continuity.engine.turnStarted(id);
       expireAsks(live);
       live.uiTurnForms.clear();
       // A turn the CLI started itself is a new turn for the route gate too.
       const priorGate = live.gate?.snapshot();
       live.gate?.startTurn({ open: priorGate?.state === 'open' && priorGate.taskId === live.record.taskId, taskId: live.record.taskId, cli: true });
+      live.brokerLaunch = Symbol();
       live.running = true;
       beginComputerTurn(live);
       if (usage) {
@@ -1782,6 +1894,7 @@ export function createAssistantRuntime({
           else settleClaudeEstimate(live, 'interrupted');
         }
         live.running = false;
+        endBrokerTurn(live);
         // A new turn counts its own failed Stops (stopTurn: "Stop anyway" from the second one on).
         live.stopFailures = 0;
         // A remote session's computer use ends with its turn (the approval and the live grant); a
@@ -1999,9 +2112,12 @@ export function createAssistantRuntime({
     touch(live);
   }
   function onTurnFinished(live) {
+    continuity.turnEnded(live.record);
+    const wasMailboxTurn = live.mailboxTurn;
     if (live.mailboxTurn) { live.mailboxTurn = false; }
     // The brain just worked: a mailbox held after a turn that could not be started is tried again.
-    releaseMailboxHold(live);
+    // A mailbox turn keeps its own backoff/hold if acknowledging it failed right before it ended.
+    if (!wasMailboxTurn) releaseMailboxHold(live);
     // Non-Claude brains have no Stop hook: nudge once per run when obligations remain.
     if (live.brainProvider !== 'claude-code' && live.obligations.size && !live.rememberedThisTurn) {
       for (const runId of [...live.obligations]) {
@@ -2040,6 +2156,7 @@ export function createAssistantRuntime({
       if (live.sockets.size || sessionBusy(live) || live.brain?.hasPendingWork?.()) return;
       // A model choice waits for the user with no time limit: disposing this brain would close its card.
       if ((router?.pendingCards?.(live.record.id) || []).some((card) => BRAIN_CARD_ORIGINS.includes(card?.request?.origin))) { scheduleDispose(live); return; }
+      continuity.engine.release(live.record.id);
       disposeBrain(live, 'idle').catch(() => {});
     }, settings.idleDisposeMs);
     live.disposeTimer.unref?.();
@@ -2090,6 +2207,12 @@ export function createAssistantRuntime({
    */
   function newGeneration(live, reason) {
     live.gen += 1;
+    // An interrupt acknowledgement can precede the provider's final turn event. A stopped
+    // broker call must lose its grant now, and its late completion cannot end a new prompt.
+    if (reason === 'stopped' && live.brokerRequest && ['opencode','codex'].includes(live.brainProvider)) {
+      live.brokerInterrupted = Promise.withResolvers();
+    }
+    endBrokerTurn(live);
     live.work.clear();
     closePlanCard(live, reason);
     // A newer prompt, a Stop or the session closing: a route card's computer consent does not outlive it.
@@ -2359,8 +2482,6 @@ export function createAssistantRuntime({
     try { catalogValue = typeof buildCatalog === 'function' ? (await buildCatalog({ compact: true })) || {} : {}; } catch {}
     let routingCfg = { preferences: {}, askBelow: 0.75 };
     try { routingCfg = configStore?.routing?.() || routingCfg; } catch {}
-    let sheet = null;
-    try { if (catalogValue?.models) sheet = selectSheetModels(catalogValue, { brain, preferences: routingCfg.preferences || {}, max: 8 }); } catch {}
     let setupState = null;
     try { setupState = desktop?.setupState?.() || null; } catch {}
     // This prompt states the level: a "[SynaBun Tests]" line follows only a later change.
@@ -2376,20 +2497,19 @@ export function createAssistantRuntime({
       uiForms: formsEnabled(live),
       brain,
       project: live.record.project || 'global',
-      toolPrefix: brain.provider === 'claude-code' ? 'mcp__SynaBun__' : 'SynaBun_',
-      catalog: { models: catalogValue.models || {}, accounts: catalogValue.accounts || {}, projects: catalogValue.projects || [], tools: catalogValue.tools },
+      toolPrefix: assistantToolPrefix(brain.provider),
+      catalog: { accounts: catalogValue.accounts || {} },
       limits: dispatcher?.refreshLimits?.() || dispatcher?.limits || {},
       defaults: settings.defaultBrain,
       extra: settings.personaExtra,
       hasAskUserQuestion: brain.provider === 'claude-code',
       routing: router ? { mode: routingView(live.record).effectiveMode, askBelow: routingCfg.askBelow, preferences: routingCfg.preferences || {} } : null,
-      sheet,
-      opencodeTotal: catalogValue.opencodeTotal ?? null,
       hiddenTotal: Object.values(catalogValue.hiddenRows || {}).reduce((sum, rows) => sum + (Array.isArray(rows) ? rows.length : 0), 0),
       brainInfo: brainCapabilities(live.record),
       // A remote session: what remoteComputerUse says for it (a turn with untrusted content is asked either way).
       computer: { available: computerSupported(), enabled: computerEffective(live.record), setupState, platform: computerPlatform(), remote: computerDecision(live, { untrusted: false }) },
       taskClasses: TASK_CLASS_META,
+      workerSandbox: (() => { try { return workerSandbox?.() || null; } catch { return null; } })(),
       testDensity: testDensityOf(live.record),
       // agents-p4: the cap on workers per task, and the teams section that goes with it.
       agentDensity: agentDensityOf(live.record),
@@ -2407,8 +2527,9 @@ export function createAssistantRuntime({
    * runtime shuts down): the caller drops its turn (runTurn). Checked when it
    * begins and after every await: a stale start assigns nothing, and a start
    * never replaces a brain another start of the session assigned meanwhile.
+   * `model`: the one the turn it starts for names (the record gets it later).
    */
-  async function ensureBrain(live) {
+  async function ensureBrain(live, { model = null } = {}) {
     if (live.brain) return live.brain;
     const startGen = live.gen;
     const stale = () => shuttingDown || !!live.closing || live.closedGen > startGen;
@@ -2425,13 +2546,12 @@ export function createAssistantRuntime({
       live.record.providerHandoff = null;
     }
     live.record.providerBinding = binding;
-    if (!live.record.providerSessionId && !live.record.providerThreadId) {
-      const runs = dispatcher?.list?.({ assistantSessionId: live.record.id, limit: 500 }) || [];
-      live.record.providerHandoff = buildAssistantHandoff(live.record, readTranscript(live.record.id, 10000), runs);
-    }
+    // A new provider session: the summary, the latest messages and the live state now, or the excerpt of before.
+    const startText = live.record.providerSessionId || live.record.providerThreadId ? null : await continuity.start(live.record, { model, carried: live.carriedEvents });
     const basePersona = await personaFor(live);
     if (stale()) return null;
     if (live.brain) return live.brain;
+    if (startText !== null) live.record.providerHandoff = startText;
     const epoch = live.brainEpoch = (live.brainEpoch || 0) + 1;
     const current = () => live.brainEpoch === epoch;
     const sink = { send: (packet) => { if (current()) onBrainPacket(live, packet); } };
@@ -2470,11 +2590,15 @@ export function createAssistantRuntime({
     // (lib/skills/api-v2.js principalOf) take it; whatsapp_send_file takes it and then only the active WhatsApp
     // conversation's session (lib/whatsapp/service.js sendFile).
     live.brainCredential = mintBrainCredential();
+    const inventory = brainInventory?.(brain);
+    live.brokerServers = [...(inventory?.brokerServers || [])];
+    live.brokerInterrupted = null;
     // (It becomes the proof of the brain's own pin right before the brain is made, below: nothing is bound for a
     // launch that fails while its options are still being put together.)
     const cliCap = brain.provider === 'claude-code' ? brainCliCap(live) : null;
     const deps = {
       ClaudeSession, sdkVersion, PACKAGE_ROOT, handleCodexSkinWebSocket, ensureIsolatedServe, stopIsolatedServe, setupOpencodeSidepanelConfig,
+      inventory, discoverAssistantServers,
       claudeAccountEnv: (accountId) => (claudeAccounts?.envFor?.(accountId) || {}),
       // The Claude CLI caps this process at what the brain's provider share has left (none under No limit).
       maxBudgetUsd: cliCap ?? undefined,
@@ -2585,6 +2709,9 @@ export function createAssistantRuntime({
       if (identity.providerThreadId) live.record.providerThreadId = identity.providerThreadId;
     } catch {}
     live.brainEpoch = (live.brainEpoch || 0) + 1;
+    endBrokerTurn(live);
+    live.brokerInterrupted?.resolve();
+    live.brokerInterrupted = null;
     live.brain = null;
     // Its credential dies with it: a file send presenting it is refused from here on, and so is its pin.
     live.brainCredential = null;
@@ -2602,16 +2729,20 @@ export function createAssistantRuntime({
     live.running = false;
     // The next brain starts on the session's own model and effort.
     live.turnRun = null;
-    closePlanCard(live, 'brain_disposed');
+    // A chat that goes on in another provider session keeps the cards that wait for the user: SynaBun's own plan card
+    // here, the route cards below. (The brain's own approvals and questions end with it.)
+    const goesOn = reason === 'switched' || reason === 'renewed';
+    const kept = goesOn ? live.planCard?.requestId || null : null;
+    if (!kept) closePlanCard(live, 'brain_disposed');
     live.planTurn = false;
     live.brainUserContext = null;
     // A human turn the brain took with it never ends on its own: its trace and its learning close here.
     for (const handle of live.ucTurns.splice(0)) { try { userContext?.endTurn(live.record, handle, { outcome: 'aborted' }); } catch {} }
     // A remote session's computer use ends with its brain: the turn's approval, its open request, the live grant.
     endComputerTurn(live, reason === 'closed' ? 'session_closed' : 'brain_disposed');
-    settleNativeQuestions(live, 'brain_disposed');
-    live.pendingControls.clear();
-    clearControlTimers(live);
+    settleNativeQuestions(live, 'brain_disposed', kept);
+    for (const id of [...live.pendingControls.keys()]) if (id !== kept) live.pendingControls.delete(id);
+    clearControlTimers(live, kept);
     try { await brain.dispose?.(); } catch (error) { log('assistant:brain-dispose-error', error?.message || String(error)); }
     // Its commands ended with its serve: the open panels stop following them (the next brain has none yet).
     if (!live.brain) sendShells(live);
@@ -2628,12 +2759,12 @@ export function createAssistantRuntime({
     // A "do it here" continuation goes with its brain; the plan's turn does not (it starts the next brain).
     dropWork(live, 'continuation');
     // Closing the session ends every card, a held dispatch's too: cards have no deadline, so nothing else would release its run.
-    try { router?.cancelForSession?.(live.record.id, reason === 'closed' ? 'session_closed' : 'brain_disposed', reason === 'closed' ? {} : { origins: BRAIN_CARD_ORIGINS }); } catch {}
+    try { router?.cancelForSession?.(live.record.id, reason === 'closed' ? 'session_closed' : 'brain_disposed', reason === 'closed' ? {} : { origins: goesOn ? [] : BRAIN_CARD_ORIGINS }); } catch {}
     // Clarify cards outlive a brain (the answers reach the next one as a mailbox turn), not the session.
     if (reason === 'closed') { try { clarifier?.cancelForSession?.(live.record.id, 'session_closed'); } catch {} }
     // A route-change card outlives a brain too (its answer is a mailbox turn for the next one), not the session.
     if (reason === 'closed') { try { routeChangeProposals()?.cancelForSession?.(live.record.id, 'session_closed'); } catch {} }
-    live.record.status = reason === 'closed' ? 'ended' : 'idle';
+    live.record.status = reason === 'closed' ? 'ended' : live.planCard ? 'awaiting' : 'idle';
     touch(live);
     sendToSockets(live, { type: 'assistant:session', session: view(live), reason });
     // Work that waited for the old brain (a busy one) can start the next.
@@ -2746,7 +2877,8 @@ export function createAssistantRuntime({
   // `offerPlan`: a system turn that revises a plan still ends with a plan card.
   // `work`: the scheduler entry this system turn is; `request`: { id, reply } of a
   // prompt a socket sent (refuse); `turnGen`: the generation runQuery entered in.
-  async function runTurn(live, { text, images = [], cwd = null, model = null, effort = null, permissionMode = null, planMode = null, system = false, taskId = null, turnModel = null, turnEffort = null, gateOpen = false, gateCarry = false, gateDecided = null, origin = null, authority = null, untrusted = false, offerPlan = false, work = null, request = null, turnGen = live.gen, computerRoutes = null, typed = null, greetingId = null, uiAction = null } = {}) {
+  // `eventIds`: the mailbox events this turn's text holds; `automation`: the prompt came from the automation browser.
+  async function runTurn(live, { text, images = [], cwd = null, model = null, effort = null, permissionMode = null, planMode = null, system = false, taskId = null, turnModel = null, turnEffort = null, gateOpen = false, gateCarry = false, gateDecided = null, origin = null, authority = null, untrusted = false, offerPlan = false, work = null, request = null, turnGen = live.gen, computerRoutes = null, typed = null, greetingId = null, uiAction = null, eventIds = null, automation = false } = {}) {
     const prompt = String(text || '').trim();
     if (!prompt && !(Array.isArray(images) && images.length)) return refuse(live, 'EMPTY_PROMPT', 'No prompt provided', { packet: { type: 'error', message: 'No prompt provided' }, request });
     // The scheduler's turn goes once a Stop, the session closing or a newer
@@ -2823,12 +2955,32 @@ export function createAssistantRuntime({
       await disposeBrain(live, 'budget');
       if (cancelled()) return dropTurn(live, request);
     }
+    // Wait for the interrupt acknowledgement and the original turn's completion in either
+    // order. If the stream lost one of them, resume the saved conversation on a fresh connection.
+    const interrupted = live.brokerInterrupted;
+    if (interrupted && live.brain && !live.running) {
+      let timer;
+      try {
+        await Promise.race([interrupted.promise, new Promise(resolve => {
+          timer = setTimeout(resolve, Math.min(settings.steerSettleMs, 2000));
+        })]);
+      } finally { clearTimeout(timer); }
+      if (cancelled()) return dropTurn(live, request);
+      if (live.brokerInterrupted === interrupted) {
+        if (interrupted.ack && interrupted.done) live.brokerInterrupted = null;
+        else await disposeBrain(live, 'policy');
+      }
+      if (cancelled()) return dropTurn(live, request);
+    }
     // A dead OpenCode serve or stale brain policy needs a fresh brain with the same conversation.
     if (live.brain && !live.running && brainNeedsRestart(live)) {
       await disposeBrain(live, 'policy');
       if (cancelled()) return dropTurn(live, request);
     }
-    const brain = await ensureBrain(live);
+    live.carriedEvents = new Set(eventIds || []);
+    await renewProviderSession(live, turnModel || model);
+    if (cancelled()) return dropTurn(live, request);
+    const brain = await ensureBrain(live, { model: turnModel || model });
     if (!brain || cancelled()) return dropTurn(live, request);
     // The last OpenCode turn's tokens are still being read back: no new turn mid-reconcile.
     if (live.openCodeFinalizing) {
@@ -2849,6 +3001,17 @@ export function createAssistantRuntime({
       return refuse(live, 'ASSISTANT_BUSY', BUSY_MESSAGE, { packet: { type: 'error', message: BUSY_MESSAGE, code: 'ASSISTANT_BUSY' }, request });
     }
     let finalText = prompt;
+    // The chat goes on in a new provider session, from its summary: said once, before what the session is asked.
+    const continued = continuity.announce(live.record);
+    if (continued) {
+      const packet = { type: 'event', event: continued };
+      startChat(live);
+      appendTranscript(live.record.id, { at: iso(now()), packet });
+      sendToSockets(live, packet);
+    }
+    // The owner's own words: only these can become a rule of the chat summary.
+    const author = !untrusted && !automation && (origin === 'ui' || fromPhone(authority)) ? 'owner' : 'other';
+    let corrections = null;
     // A Codex / OpenCode turn's recall result, for the user-context block below.
     let turnRecalled = null;
     if (!system) {
@@ -2859,7 +3022,10 @@ export function createAssistantRuntime({
       const promptPacket = { type: 'event', event: { type: 'synabun.user_prompt', text: prompt, images: images.length, ...(origin && origin !== 'ui' ? { origin: String(origin) } : {}) } };
       // The chat starts with its first human prompt: from here on the session is stored and listed.
       startChat(live);
-      if (!uiAction) appendTranscript(live.record.id, { at: iso(now()), packet: promptPacket });
+      if (!uiAction) {
+        const imageFiles = images.length ? continuity.store.saveImages(live.record.id, images) : [];
+        appendTranscript(live.record.id, { at: iso(now()), packet: { ...promptPacket, event: { ...promptPacket.event, author, ...(typeof typed === 'string' && typed.trim() !== prompt ? { typed: typed.trim() } : {}), ...(imageFiles.length ? { imageFiles } : {}) } } });
+      }
       if (origin && origin !== 'ui') sendToSockets(live, promptPacket);
       if (live.brainProvider !== 'claude-code' && memory?.recallForPrompt) {
         let recalled = null;
@@ -2871,6 +3037,15 @@ export function createAssistantRuntime({
           if (recalled?.results?.length || recalled?.alreadyPresent) sendToSockets(live, { type: 'event', event: { type: 'synabun.memories', memories: recalled.results || [], alreadyPresent: !!recalled.alreadyPresent } });
           if (recalled?.block) finalText = `${recalled.block}\n\n${prompt}`;
         } catch {}
+      }
+      if (skillBroker && !remote && !untrusted && !uiAction) {
+        try {
+          // As the gate starts this turn (ensureGate below): open after a route and in plan mode, else a route comes first.
+          const routeFirst = !(gateOpen || (typeof planMode === 'boolean' ? planMode : live.record.brain.planMode === true));
+          const hint = await skillBroker.hint({ ...live.record.brain, cwd: cwd || live.record.brain.cwd, routeFirst }, prompt);
+          if (hint) finalText += '\n\n' + hint;
+        } catch { /* no suggestion if the library cannot be read */ }
+        if (cancelled()) return dropTurn(live, request);
       }
       if (model || effort || cwd || permissionMode || typeof planMode === 'boolean') {
         const next = { ...live.record.brain };
@@ -2916,6 +3091,9 @@ export function createAssistantRuntime({
       // The budget changed since the brain last saw it: one "[SynaBun Budget]" line, in the same place.
       const budgetNote = budgetLine(live);
       if (budgetNote) finalText = finalText.endsWith(prompt) ? `${finalText.slice(0, finalText.length - prompt.length)}${budgetNote}\n\n${prompt}` : `${budgetNote}\n\n${finalText}`;
+      // The owner corrected the chat's summary since this provider session heard it.
+      corrections = continuity.correctionsLine(live.record);
+      if (corrections) finalText = finalText.endsWith(prompt) ? `${finalText.slice(0, finalText.length - prompt.length)}${corrections.text}\n\n${prompt}` : `${corrections.text}\n\n${finalText}`;
       // A new request cycle. Open clarify questions make this message the
       // user's reply (assistant-clarify.js); otherwise the last brief retires.
       live.promptCycle += 1;
@@ -2957,7 +3135,7 @@ export function createAssistantRuntime({
       if (currentFollowup(live)?.id !== uiAction.surfaceId && !live.uiForms.has(uiAction.surfaceId)) return refuse(live, 'STALE_SURFACE', 'This form has expired.', { request });
       const at = iso(now());
       const event = { type: 'synabun.ui_action', ...uiAction, at, origin: 'ui' };
-      appendTranscript(live.record.id, { at, packet: { type: 'event', event } }, { required: true });
+      appendTranscript(live.record.id, { at, packet: { type: 'event', event: author === 'owner' ? event : { ...event, author } } }, { required: true });
       live.lastUiAction = event;
       live.uiForms.delete(event.surfaceId);
       sendToSockets(live, { type: 'assistant:ui_settled', state: 'answered', surfaceId: event.surfaceId, action: event, at, origin: 'ui' });
@@ -3001,6 +3179,7 @@ export function createAssistantRuntime({
     beginComputerTurn(live, { unasked: !system && fromPhone(authority) && untrusted !== true && !(Array.isArray(images) && images.length) });
     // …except the owner's yes to the route card this mailbox turn executes, when that card said the Mac will be controlled.
     if (system && Array.isArray(computerRoutes) && computerRoutes.length) claimRouteComputer(live, computerRoutes);
+    continuity.engine.turnStarted(live.record.id);
     live.running = true;
     live.record.status = 'running';
     live.record.lastActiveAt = iso(now());
@@ -3076,12 +3255,17 @@ export function createAssistantRuntime({
     // Plan mode never routes: the brain explores read-only (the plan policy) and
     // the approved plan is routed on the next turn.
     ensureGate(live)?.startTurn({ open: gateOpen || live.record.brain?.planMode === true, carry: gateCarry, taskId, decided: gateDecided });
+    live.brokerLaunch = Symbol();
     // What this turn runs on, as the router compares a re-routed task with it (routerSession `turn`). The
     // brain process keeps it: a turn the CLI starts by itself afterwards (a task notification) runs on it too.
     const previousRun = live.turnRun;
     live.turnRun = { model: effectiveModel, effort: askedEffort };
     try {
-      await brain.sendUserTurn({ text: finalText, images, cwd, model: effectiveModel, effort: effectiveEffort, permissionMode: permissionMode || remote ? live.record.brain.permissionMode : null, planMode: live.record.brain.planMode === true });
+      // A new provider session's text names the recent images of the chat as attached here (assistant-chat-continuity.js).
+      const earlier = continuity.images(live.record);
+      await brain.sendUserTurn({ text: finalText, images: earlier.length ? [...earlier, ...images] : images, cwd, model: effectiveModel, effort: effectiveEffort, permissionMode: permissionMode || remote ? live.record.brain.permissionMode : null, planMode: live.record.brain.planMode === true });
+      continuity.imagesSent(live.record);
+      corrections?.commit();
       if (system && work?.kind === 'continuation' && work.routeId) {
         const continued = live.continuedRoutes || (live.continuedRoutes = new Set());
         continued.add(String(work.routeId));
@@ -3141,20 +3325,29 @@ export function createAssistantRuntime({
   //   everything else waits `mailboxDebounceMs` (150 ms at most) so results that arrive together go in one turn;
   //   while the brain is busy everything waits in the store, low-priority progress folded, and goes when it is free.
   function mailboxCount(live) {
+    if (shuttingDown || isStoreClosed()) return 0;
     try { return coordination.mailbox.cachedCount(live.record.id); } catch { return 0; }
   }
   /** A look at what a session has open (the `live.mailbox` view): nothing is handed out or acknowledged. */
   async function mailboxPeek(sessionId) {
-    try { return (await coordination.mailbox.pending(sessionId, { limit: 1000, peek: true })).items; } catch { return []; }
+    if (shuttingDown || isStoreClosed()) return [];
+    try { return (await coordination.mailbox.pending(sessionId, { limit: 1000, peek: true })).items; }
+    catch (error) { if (isStoreClosed(error)) markStoreClosed(); return []; }
   }
   /** Something the brain must hear that is not a run's own event (a memory reminder, a route's or a clarify card's outcome). */
   async function enqueueMailbox(live, item) {
+    if (shuttingDown || isStoreClosed()) return false;
     try { await coordination.mailbox.post(live.record.id, item); return true; }
-    catch (error) { log('assistant:mailbox-error', `${live.record.id}: ${error?.message || error}`); return false; }
+    catch (error) {
+      if (isStoreClosed(error)) { markStoreClosed(); return false; }
+      log('assistant:mailbox-error', `${live.record.id}: ${error?.message || error}`);
+      return false;
+    }
     // The store's wake-up (onMailboxEvent) schedules the delivery.
   }
   /** An event was addressed to this session (the store's wake-up, after its append committed). */
   function onMailboxEvent(live, event) {
+    if (shuttingDown || live.closing || isStoreClosed()) return;
     // News is a reason to try a held mailbox again.
     releaseMailboxHold(live, { pump: false });
     scheduleMailbox(live, event?.priority === 'critical' ? 0 : settings.mailboxDebounceMs);
@@ -3164,6 +3357,7 @@ export function createAssistantRuntime({
    * that arrive together go in one turn: the scheduler delivers them once this short window closes.
    */
   function scheduleMailbox(live, delay = settings.mailboxDebounceMs) {
+    if (shuttingDown || live.closing || isStoreClosed()) return;
     if (!(delay > 0)) {
       if (live.mailboxTimer) { clearTimeout(live.mailboxTimer); live.mailboxTimer = null; }
       releaseMailboxHold(live, { pump: false });
@@ -3183,9 +3377,10 @@ export function createAssistantRuntime({
     if (held && pump) pumpSoon(live);
   }
   function holdMailbox(live, result) {
+    if (shuttingDown || live.closing || isStoreClosed()) return;
     live.mailboxAttempts = (Number(live.mailboxAttempts) || 0) + 1;
     const delay = settings.mailboxRetryDelaysMs[live.mailboxAttempts - 1];
-    log('assistant:mailbox', `${live.record.id}: the mailbox turn did not start (${result?.code || 'no result'}); its events stay open${delay === undefined ? ' until the session works again' : `, next try in ${delay} ms`}`);
+    log('assistant:mailbox', `${live.record.id}: ${result?.note || 'the mailbox turn did not start'} (${result?.code || 'no result'}); its events stay open${delay === undefined ? ' until the session works again' : `, next try in ${delay} ms`}`);
     if (delay === undefined) { live.mailboxHeld = true; return; }
     if (live.mailboxRetryTimer) clearTimeout(live.mailboxRetryTimer);
     live.mailboxRetryTimer = setTimeout(() => { live.mailboxRetryTimer = null; pumpWork(live); }, delay);
@@ -3207,7 +3402,9 @@ export function createAssistantRuntime({
   }
   /** Events the brain read by itself meanwhile are settled without a turn. → how many. */
   async function settleRead(live) {
-    try { return await coordination.mailbox.discard(live.record.id, (item) => alreadyRead(item)); } catch { return 0; }
+    if (shuttingDown || live.closing || isStoreClosed()) return 0;
+    try { return await coordination.mailbox.discard(live.record.id, (item) => alreadyRead(item)); }
+    catch (error) { if (isStoreClosed(error)) markStoreClosed(); return 0; }
   }
   /**
    * Out of money: the events wait (a raise or No limit re-schedules them), said once. The brain's
@@ -3236,22 +3433,36 @@ export function createAssistantRuntime({
   }
   /** The mailbox now, if the scheduler would start it (no debounce: it is asked for). */
   async function deliverMailbox(live) {
-    if (!await coordination.mailbox.count(live.record.id)) return null;
-    if (shuttingDown || live.closing || !mailboxCount(live) || sessions.get(live.record.id) !== live || live.record.status === 'ended') return Promise.resolve(null);
+    if (shuttingDown || live.closing || isStoreClosed()) return null;
+    try { if (!await coordination.mailbox.count(live.record.id)) return null; }
+    catch (error) {
+      if (isStoreClosed(error)) markStoreClosed();
+      else log('assistant:mailbox-error', `${live.record.id}: ${error?.message || error}`);
+      return null;
+    }
+    if (shuttingDown || live.closing || isStoreClosed() || !mailboxCount(live) || sessions.get(live.record.id) !== live || live.record.status === 'ended') return Promise.resolve(null);
     if (sessionBusy(live) || live.planCard || nextWork(live) || !mailboxAllowed(live)) { pumpSoon(live); return Promise.resolve(null); }
     return startWork(live, { kind: 'mailbox', gen: null });
   }
   /** The mailbox's turn (the scheduler's 'mailbox' work). */
   async function runMailboxTurn(live) {
+    if (shuttingDown || live.closing || isStoreClosed()) return null;
     // Read while it waited (inside the debounce, or while the brain was busy with the turn that waited for it):
     // not news any more.
     await settleRead(live);
+    if (shuttingDown || live.closing || isStoreClosed()) return null;
     let batch = null;
     try { batch = await coordination.mailbox.pending(live.record.id, { limit: settings.mailboxItems }); }
-    catch (error) { log('assistant:mailbox-error', `${live.record.id}: ${error?.message || error}`); return null; }
+    catch (error) {
+      log('assistant:mailbox-error', `${live.record.id}: ${error?.message || error}`);
+      if (isStoreClosed(error)) { markStoreClosed(); return null; }
+      const result = { ok: false, code: error?.code || 'MAILBOX_READ_FAILED', message: error?.message || String(error) };
+      if (!shuttingDown && !live.closing) holdMailbox(live, result);
+      return result;
+    }
     let unread = batch.items;
     let more = batch.more;
-    if (!unread.length) { scheduleDispose(live); return null; }
+    if (!unread.length) { live.mailboxAttempts = 0; scheduleDispose(live); return null; }
     // A decided route whose card carried the owner's computer approval is carried out in a turn of
     // its own: nothing else in the mailbox rides on that approval. The rest waits for the next turn.
     const marked = live.computerRouteGrant?.routeId || null;
@@ -3280,7 +3491,7 @@ export function createAssistantRuntime({
     // The routes the user decided for a worker: the turn stays unrouted, and its refusals name them (assistant-route-gate.js).
     const gateDecided = items.filter((item) => item.kind === 'route_decided' && item.route?.target?.kind === 'dispatch' && item.route?.routeId).map((item) => ({ routeId: String(item.route.routeId), target: item.route.target }));
     let result = null;
-    try { result = await runQuery(live, { text, system: true, taskId, gateOpen: decidedHere, gateDecided, computerRoutes }); }
+    try { result = await runQuery(live, { text, system: true, taskId, gateOpen: decidedHere, gateDecided, computerRoutes, eventIds: items.map((item) => item.eventId).filter(Boolean) }); }
     catch (error) {
       // A start that threw is a start that failed: its events stay open and the retry rules below apply (never a spin).
       log('assistant:mailbox-error', `${live.record.id}: ${error?.message || error}`);
@@ -3289,9 +3500,14 @@ export function createAssistantRuntime({
     if (result?.ok) {
       // The turn that carries them was started: only now are they acknowledged. A turn that was refused, failed
       // or found the brain busy leaves every one of them open, also across a restart.
-      try { await coordination.mailbox.ack(live.record.id, items.map((item) => item.eventId).filter(Boolean)); }
-      catch (error) { log('assistant:mailbox-error', `${live.record.id}: ${error?.message || error}`); }
-      live.mailboxAttempts = 0;
+      try {
+        await coordination.mailbox.ack(live.record.id, items.map((item) => item.eventId).filter(Boolean));
+        live.mailboxAttempts = 0;
+      } catch (error) {
+        log('assistant:mailbox-error', `${live.record.id}: ${error?.message || error}`);
+        if (isStoreClosed(error)) markStoreClosed();
+        else if (!shuttingDown && !live.closing) holdMailbox(live, { ok: false, code: error?.code || 'MAILBOX_ACK_FAILED', note: 'the mailbox turn was not acknowledged', message: error?.message || String(error) });
+      }
       return result;
     }
     live.mailboxTurn = false;
@@ -3329,8 +3545,9 @@ export function createAssistantRuntime({
     const recorded = await coordination.recordDispatch(payload);
     // Already read by the brain (agent_wait in the same turn that dispatched it): no second turn. Only this event is
     // looked at here; the whole mailbox is gone through once, when a turn is composed.
-    if (recorded?.delivered && alreadyRead({ kind: payload.reason === 'turn_completed' ? 'result' : payload.reason, turn: payload.turn, run })) {
-      try { await coordination.mailbox.ack(live.record.id, [recorded.id]); } catch {}
+    if (recorded?.delivered && !shuttingDown && !isStoreClosed() && alreadyRead({ kind: payload.reason === 'turn_completed' ? 'result' : payload.reason, turn: payload.turn, run })) {
+      try { await coordination.mailbox.ack(live.record.id, [recorded.id]); }
+      catch (error) { if (isStoreClosed(error)) markStoreClosed(); }
     }
   }
   async function onRunRemoved(payload) {
@@ -3345,7 +3562,10 @@ export function createAssistantRuntime({
     }
     // A result can be waiting in the mailbox while the user clears its run.
     // Do not let that stale result (or its memory reminder) start another turn.
-    try { await coordination.mailbox.discard(live.record.id, (item) => removed.has(String(item?.run?.runId || item?.runId || ''))); } catch {}
+    if (!shuttingDown && !isStoreClosed()) {
+      try { await coordination.mailbox.discard(live.record.id, (item) => removed.has(String(item?.run?.runId || item?.runId || ''))); }
+      catch (error) { if (isStoreClosed(error)) markStoreClosed(); }
+    }
     if (!mailboxCount(live) && live.mailboxTimer) {
       clearTimeout(live.mailboxTimer);
       live.mailboxTimer = null;
@@ -3356,18 +3576,21 @@ export function createAssistantRuntime({
    * sessions index could not be read: a session this start does not know yet may be there after the next one.
    */
   async function dropMailbox(sessionId) {
-    if (!indexReady) return;
-    try { if (await coordination.mailbox.count(sessionId)) await coordination.mailbox.discard(sessionId, null); } catch {}
+    if (!indexReady || shuttingDown || isStoreClosed()) return;
+    try { if (await coordination.mailbox.count(sessionId)) await coordination.mailbox.discard(sessionId, null); }
+    catch (error) { if (isStoreClosed(error)) markStoreClosed(); }
   }
   /**
    * After a restart: what a session's brain was not told before the server went down is still open in the store,
    * and is delivered now. A session that was removed gets nothing; one that is closed waits until it is opened again.
    */
   async function resumeMailboxes() {
-    if (shuttingDown) return;
+    if (shuttingDown || isStoreClosed()) return;
     let open = [];
-    try { open = await coordination.mailbox.sessions(); } catch { open = []; }
+    try { open = await coordination.mailbox.sessions(); }
+    catch (error) { if (isStoreClosed(error)) markStoreClosed(); return; }
     for (const { sessionId } of open) {
+      if (shuttingDown || isStoreClosed()) return;
       const live = sessions.get(sessionId);
       if (!live) { await dropMailbox(sessionId); continue; }
       if (live.record.status === 'ended') continue;
@@ -3380,7 +3603,10 @@ export function createAssistantRuntime({
     if (message.type === 'assistant:permission-request') {
       sendToSockets(live, { type: 'event', event: { type: 'synabun.dispatch_control_request', runId: message.runId, request_id: message.request?.requestId, provider: dispatcher?.get?.(message.runId)?.provider || null, request: message.request } });
     } else if (message.type === 'assistant:permission-resolved') {
-      try { await coordination.mailbox.discard(live.record.id, (item) => item.run?.runId === message.runId && item.request?.requestId === message.requestId); } catch {}
+      if (!shuttingDown && !isStoreClosed()) {
+        try { await coordination.mailbox.discard(live.record.id, (item) => item.run?.runId === message.runId && item.request?.requestId === message.requestId); }
+        catch (error) { if (isStoreClosed(error)) markStoreClosed(); }
+      }
       sendToSockets(live, { type: 'event', event: { type: 'synabun.dispatch_control_resolved', runId: message.runId, request_id: message.requestId, resolvedBy: message.resolvedBy, behavior: message.behavior } });
     }
   }
@@ -3636,9 +3862,15 @@ export function createAssistantRuntime({
         throw Object.assign(new Error('Finish or stop the current turn before switching accounts.'), { code: 'ASSISTANT_BUSY', status: 409 });
       }
       // Dispose under the OLD account: identity, meter and late callbacks belong to it.
-      if (providerChanged) await disposeBrain(live, 'switched');
+      if (providerChanged) {
+        await disposeBrain(live, 'switched');
+        continuity.engine.stop(id);
+        const { provider, model } = live.record.brain;
+        endProviderSession(live, next.provider !== provider ? 'provider' : accountChanged ? 'account' : 'switch', { provider, model: model || null });
+      }
       // A usage limit is the account's: another provider or account starts without the notice.
       if (next.provider !== live.record.brain.provider || next.accountId !== live.record.brain.accountId) setLimit(live, null, { remember: false });
+      if (isPlanningLive(live) && !next.planMode) live.gate?.startTurn({ carry: true });
       live.record.brain = next;
       // The panel's brain names its working folder `project` and never sends `cwd`. A project picked
       // there (the toolbar's Working project, the empty state's picker) moves the folder the way a
@@ -3648,18 +3880,12 @@ export function createAssistantRuntime({
       if (folder && folder !== next.cwd) live.record.brain = { ...next, cwd: folder };
       live.record.project = detectProject(live.record.brain.cwd) || live.record.project || 'global';
       if (providerChanged) {
-        // Always seed again on a switch (including switching back). An old account's
-        // session may predate turns or worker results now in this chat's journal.
-        live.record.providerBinding = null;
-        live.record.providerHandoff = null;
-        live.record.memoryGeneration = (live.record.memoryGeneration || 1) + 1;
-        live.record.providerSessionId = null;
-        live.record.providerThreadId = null;
-        // A fresh provider session: rebuild its digest; the chat handoff stays authoritative.
-        try { userContext?.conversationReplaced(live.record); } catch {}
+        // Always a new provider session on a switch (including switching back). An old account's
+        // session may predate turns or worker results now in this chat's journal (endProviderSession, above).
         if (live.record.usageState) delete live.record.usageState[next.provider === 'claude-code' ? 'claude' : next.provider];
-        if (live.record.usageState) delete live.record.usageState.codexThreadId;
-        live.record.status = 'idle';
+        live.record.status = live.planCard ? 'awaiting' : 'idle';
+        // Route cards the last brain asked for stay open, for this one.
+        try { router?.brainChanged?.(live.record.id); } catch {}
         // A remote session's level follows its brain (a switch to Codex / OpenCode is read-only at once).
         try { remotePolicy?.setSessionBrain?.(live.record.id, next.provider); } catch {}
       } else if (live.brain) {
@@ -3703,6 +3929,7 @@ export function createAssistantRuntime({
     const closed = await endSessionWork(live);
     try {
       await disposeBrain(live, 'closed');
+      continuity.engine.release(id);
       live.record.status = 'ended';
       touch(live);
       persist({ force: true });
@@ -3720,6 +3947,7 @@ export function createAssistantRuntime({
       if (sessions.get(id) !== live) return false; // another removal got there first
       if (live.draftTimer) { clearTimeout(live.draftTimer); live.draftTimer = null; }
       if (live.disposeTimer) { clearTimeout(live.disposeTimer); live.disposeTimer = null; }
+      continuity.engine.forget(id);
       await disposeBrain(live, 'closed');
       for (const ws of live.sockets) { try { ws.close(1000, 'session destroyed'); } catch {} }
       sessions.delete(id);
@@ -3893,7 +4121,7 @@ export function createAssistantRuntime({
    * under STEER_BRAIN_LINE so the model knows its previous turn was cut. An idle brain gets the text as a plain
    * prompt. → { ok, target: { kind: 'brain' }, interruptedTurn } or { ok: false, code, message }.
    */
-  async function steerBrain(id, { text = '', origin = 'ui', authority = null } = {}) {
+  async function steerBrain(id, { text = '', origin = 'ui', authority = null, automation = false } = {}) {
     const live = sessions.get(String(id || ''));
     if (!live) return { ok: false, code: 'SESSION_NOT_FOUND', message: `Unknown assistant session ${id}` };
     if (live.record.status === 'ended' || live.closing) return { ok: false, code: 'SESSION_ENDED', message: 'This assistant session was closed.' };
@@ -3916,11 +4144,41 @@ export function createAssistantRuntime({
     log('assistant:steer', `${live.record.id}: brain steered from ${origin}${interruptedTurn ? ' (turn interrupted)' : ''}`);
     const prompt = interruptedTurn ? `${STEER_BRAIN_LINE}\n${message}` : message;
     let sent;
-    try { sent = await runQuery(live, { text: prompt, images: [], origin: String(origin || 'ui'), authority }); }
+    try { sent = await runQuery(live, { text: prompt, images: [], origin: String(origin || 'ui'), authority, automation }); }
     catch (error) { sent = { ok: false, code: error?.code || 'BRAIN_START_FAILED', message: error?.message || String(error) }; }
     if (sent && sent.ok === false) return { ...sent, interruptedTurn };
     return { ok: true, target: { kind: 'brain' }, interruptedTurn };
   }
+  function endBrokerTurn(live) {
+    live.brokerLaunch = null;
+    live.brokerRequest?.abort();
+    live.brokerRequest = null;
+    live.brokerApproval?.finish(false);
+  }
+
+  function askBroker(live, name, input, signal) {
+    return new Promise(resolve => {
+      if (signal.aborted || live.brokerApproval || !live.running) return resolve({ behavior:'deny' });
+      const rid = 'broker-' + randomUUID();
+      const card = { type:'control_request', request_id:rid, request:{ subtype:'can_use_tool', tool_name:name, input } };
+      const cancel = () => finish(false);
+      function finish(approved) {
+        if (live.brokerApproval?.rid !== rid) return;
+        signal.removeEventListener('abort',cancel);
+        live.brokerApproval = null;
+        live.pendingControls.delete(rid);
+        if (live.record.status === 'awaiting' && !live.pendingControls.size) live.record.status = live.running ? 'running' : 'idle';
+        controlResolved(live,rid,approved ? 'ui' : 'cancelled');
+        resolve({behavior:approved ? 'allow' : 'deny'});
+      }
+      live.brokerApproval = {rid,finish};
+      live.pendingControls.set(rid,card);
+      live.record.status = 'awaiting';
+      signal.addEventListener('abort',cancel,{once:true});
+      sendToSockets(live,card);
+    });
+  }
+
   function controlResolved(live, requestId, origin) {
     sendToSockets(live, { type: 'control_resolved', request_id: requestId, origin: String(origin || 'ui') });
   }
@@ -3981,6 +4239,11 @@ export function createAssistantRuntime({
     // here, before the request is touched. It stays open.
     if (live.computerAsk?.requestId === rid && !fromPhone(authority) && inner.behavior === 'allow') {
       return { ok: false, kind: 'computer', code: 'COMPUTER_PHONE_ONLY', message: sayMachine('Controlling the Mac from a WhatsApp conversation is approved on the owner\'s phone only. It can be denied here.') };
+    }
+    if (live.brokerApproval?.rid === rid) {
+      if (origin !== 'ui' || !live.pendingControls.has(rid)) return { ok:false, code:'UI_ONLY' };
+      live.brokerApproval.finish(inner.behavior === 'allow' && !movedOn);
+      return { ok:true, kind:'permission' };
     }
     const pending = live.pendingControls.get(rid);
     if (!pending) {
@@ -4065,14 +4328,14 @@ export function createAssistantRuntime({
     const match = /\/ws\/assistant\/([^/?#]+)/.exec(pathname);
     return match ? decodeURIComponent(match[1]) : null;
   }
-  async function handleWebSocket(ws, url) {
+  async function handleWebSocket(ws, url, { automationBrowser = false } = {}) {
     const id = sessionIdFromUrl(url);
     const live = id ? sessions.get(id) : null;
     if (!live) {
       try { ws.send(JSON.stringify({ type: 'error', message: 'Unknown assistant session', code: 'SESSION_NOT_FOUND' })); ws.close(4404, 'unknown session'); } catch {}
       return;
     }
-    const receive = (msg) => handleClientMessage(live, ws, msg).catch((error) => {
+    const receive = (msg) => handleClientMessage(live, ws, msg, automationBrowser).catch((error) => {
       log('assistant:ws-error', error?.message || String(error));
       // A prompt that failed to start carries its request id back: the panel restores its text.
       const requestId = ['query', 'ui_action'].includes(msg?.type) && msg.request_id ? { request_id: String(msg.request_id) } : {};
@@ -4127,8 +4390,18 @@ export function createAssistantRuntime({
     held = null;
     for (const msg of waiting) receive(msg);
   }
-  async function handleClientMessage(live, ws, msg) {
+  async function handleClientMessage(live, ws, msg, automationBrowser) {
     const reply = (packet) => { try { ws.send(JSON.stringify(packet)); } catch {} };
+    // Capture the upgrade verdict even for messages queued while the session reopens.
+    if (automationBrowser && ['control_response', 'dispatch_control_response'].includes(msg.type)) {
+      const id = String(msg.request_id || msg.response?.request_id || '');
+      const card = live.pendingControls.get(id)?.request;
+      const question = msg.type === 'dispatch_control_response'
+        ? dispatcher?.pendingPermissions?.(msg.runId).some(p => p.requestId === id && p.kind === 'question' && !p.protocol?.broker)
+        : live.brokerApproval?.rid !== id && (!card || card.kind === 'question' || card.tool_name === 'AskUserQuestion');
+      if (!question) return reply({ type: 'error', code: 'WORKER_BROWSER', request_id: id,
+        message: 'Answer tool requests in your own browser or the app.' });
+    }
     switch (msg.type) {
       case 'ui_error': {
         restoreOffers(live);
@@ -4156,7 +4429,7 @@ export function createAssistantRuntime({
           if (!checked.ok) return refuse(live, checked.error.code, checked.error.message, { request });
           const { name, sourceComponentId, context } = checked.action;
           const uiAction = { surfaceId: msg.surfaceId, declaredId: form.surfaceId, actionName: name, sourceComponentId, context, displayText: checked.displayText };
-          await runQuery(live, { text: uiActionText(uiAction), origin: 'ui', request, uiAction });
+          await runQuery(live, { text: uiActionText(uiAction), origin: 'ui', request, uiAction, automation: automationBrowser });
           return;
         }
         if (!offer?.set || msg.surfaceId !== offer.id) return refuse(live, 'UNKNOWN_SURFACE', 'This response is no longer available.', { request });
@@ -4171,7 +4444,7 @@ export function createAssistantRuntime({
           set = confirmSet(set, { label: words.hold, send: words.holdSend });
         }
         const text = action.context.text || followupMessage(set, action.context.indices);
-        await runQuery(live, { text, origin: 'ui', request, uiAction: {
+        await runQuery(live, { text, origin: 'ui', request, automation: automationBrowser, uiAction: {
           surfaceId: offer.id, actionName: action.name, sourceComponentId: action.sourceComponentId, context: action.context, displayText: text,
         } });
         return;
@@ -4180,7 +4453,7 @@ export function createAssistantRuntime({
         // `request_id`: the panel's id for this prompt. A refusal reaches this socket
         // alone and carries it back, so this panel (only) puts the text back.
         const request = { id: msg.request_id ? String(msg.request_id) : null, reply };
-        const result = await runQuery(live, { text: msg.prompt, images: msg.images || [], cwd: msg.cwd || null, model: msg.model || null, effort: msg.effort || null, permissionMode: msg.permissionMode || null, planMode: typeof msg.planMode === 'boolean' ? msg.planMode : null, origin: 'ui', request, typed: typeof msg.typed === 'string' ? msg.typed : null, greetingId: typeof msg.greetingId === 'string' ? msg.greetingId : null });
+        const result = await runQuery(live, { text: msg.prompt, images: msg.images || [], cwd: msg.cwd || null, model: msg.model || null, effort: msg.effort || null, permissionMode: msg.permissionMode || null, planMode: typeof msg.planMode === 'boolean' ? msg.planMode : null, origin: 'ui', automation: automationBrowser, request, typed: typeof msg.typed === 'string' ? msg.typed : null, greetingId: typeof msg.greetingId === 'string' ? msg.greetingId : null });
         // Refused before it ran: the panel, "working" since it sent, shows what runs now.
         if (result && !result.ok && result.code !== 'TURN_FAILED') reply({ type: 'reattach_result', ok: true, sessionId: live.record.id, running: isBusy(live.record.id) });
         return;
@@ -4250,6 +4523,7 @@ export function createAssistantRuntime({
           const asked = { ...live.record.brain, ...(msg.mode ? brainModeUpdate(live.record.brain, msg.mode) : {}) };
           if (typeof msg.planMode === 'boolean') asked.planMode = msg.planMode;
           const next = clampModeWrite(live, asked);
+          if (isPlanningLive(live) && !next.planMode) live.gate?.startTurn({ carry: true });
           live.record.brain = next;
           touch(live);
           await live.brain?.setPermissionMode?.(next.permissionMode, { planMode: next.planMode === true });
@@ -4302,6 +4576,8 @@ export function createAssistantRuntime({
           if (moved) resetMeterIdentity(live, msg.providerSessionId);
           // …and so was the frozen user-context digest.
           if (moved) { try { userContext?.conversationReplaced(live.record); } catch {} }
+          // …and what it knows is not in this chat's journal.
+          if (moved) continuity.adopted(live.record);
           touch(live);
           if (live.brain && live.brainProvider === 'codex' && !remotePolicyFor(live) && codexGrantChanged(live)) {
             if (sessionBusy(live)) { reply({ type: 'error', code: 'ASSISTANT_BUSY', message: BUSY_MESSAGE }); return; }
@@ -4547,7 +4823,7 @@ export function createAssistantRuntime({
   function ensureGate(live) {
     if (!router) return null;
     if (!live.gate) {
-      live.gate = createRouteGate({ sessionId: live.record.id, routeTool: () => (live.record.brain?.provider === 'claude-code' ? 'mcp__SynaBun__agent_route' : 'SynaBun_agent_route') });
+      live.gate = createRouteGate({ sessionId: live.record.id, routeTool: () => assistantToolPrefix(live.record.brain?.provider) + 'agent_route' });
       live.gateToken = randomUUID();
     }
     return live.gate;
@@ -4556,7 +4832,8 @@ export function createAssistantRuntime({
   function stopForGateLoop(live) {
     dropWork(live, 'continuation', 'nudge');
     live.gateNudge = null;
-    const text = `${ROUTE_GATE_LOOP_MESSAGE} ${live.gate?.snapshot?.().refusals || ''} tool calls were refused this turn; route the task (or rephrase it) and try again.`.replace(/\s+/g, ' ').trim();
+    const refused = live.gate?.snapshot?.().refusedCalls || 0;
+    const text = `${ROUTE_GATE_LOOP_MESSAGE} ${refused === 1 ? '1 tool call was' : `${refused} tool calls were`} refused this turn; route the task (or rephrase it) and try again.`;
     log('assistant:route-gate', `${live.record.id}: loop guard stopped the turn`);
     sendToSockets(live, { type: 'error', code: 'ROUTE_GATE_LOOP', message: text });
     const status = { type: 'event', event: { type: 'system', subtype: 'status', text } };
@@ -4564,10 +4841,10 @@ export function createAssistantRuntime({
     appendTranscript(live.record.id, { at: iso(now()), packet: status });
     setTimeout(() => { Promise.resolve(live.brain?.abort?.()).catch(() => {}); }, 0).unref?.();
   }
-  function decide(live, tool) {
+  function decide(live, tool, { batch = null } = {}) {
     // Plan mode: the plan policy (planGate) decides, never the route gate.
     if (isPlanningLive(live)) return { allow: true, state: 'plan', refusals: 0 };
-    const decision = live.gate.check(tool);
+    const decision = live.gate.check(tool, { batch });
     if (decision.abort) stopForGateLoop(live);
     return decision;
   }
@@ -4658,8 +4935,13 @@ export function createAssistantRuntime({
    * acpCall. Antigravity's own bookkeeping steps (task boundaries, notes to the user) are never routed.
    * `spilledOutput`: the brain found the call reads only tool outputs Antigravity spilled into its home
    * (lib/antigravity/home.js antigravitySpilledOutputRead): the route gate lets it through, every other check stays.
+   * `mcpDescriptor`: the brain found the call reads only what Antigravity lists of an MCP server in its home (a
+   * tool's schema, the server's instructions: antigravityMcpDescriptorRead). Antigravity's MCP tools are lazy-loaded,
+   * so that read comes before every call, the memory and agent_* tools included, which need no route: the route gate
+   * lets it through the same way. `batch`: the model answer the call belongs to, when the brain knows it (the route
+   * gate counts one answer's refusals once toward its loop guard).
    */
-  function antigravityGateCheck(live, call, { spilledOutput = false } = {}) {
+  function antigravityGateCheck(live, call, { spilledOutput = false, mcpDescriptor = false, batch = null } = {}) {
     const name = acpToolName(call);
     const input = acpPolicyInput(call);
     const planned = planGate(live, 'antigravity', name, input);
@@ -4673,12 +4955,15 @@ export function createAssistantRuntime({
       const remoteDenied = remoteGate(live, name, input, { argsComplete: true, host: 'antigravity' });
       if (remoteDenied) return { decision: 'deny', reason: remoteDenied.reason };
     }
-    const browserDenied = browserGate(live, name, input, { host: 'antigravity' });
+    // A web call that names no tool (only a title and kind `fetch`) is read as Antigravity's web search, as a run's
+    // policy and Bypass read it (lib/native-loop-providers.js antigravityRunPolicy, lib/antigravity/bypass.js).
+    const browserName = !call.mcp && acpWebTool(call) ? (call.name || 'search_web') : name;
+    const browserDenied = browserGate(live, browserName, input, { host: 'antigravity' });
     if (browserDenied) return { decision: 'deny', reason: browserDenied.reason };
     if (!live.gate || call.kind === 'think') return null;
-    // The flag covers a plain read only (the brain sets it for nothing else; checked here too).
-    if (spilledOutput === true && !call.mcp && (call.kind === 'read' || call.kind === 'search')) return null;
-    const decision = decide(live, name);
+    // The flags cover a plain read only (the brain sets them for nothing else; checked here too).
+    if ((spilledOutput === true || mcpDescriptor === true) && !call.mcp && (call.kind === 'read' || call.kind === 'search')) return null;
+    const decision = decide(live, name, { batch });
     return decision.allow ? null : { decision: 'deny', reason: decision.reason };
   }
   /** What an Antigravity brain needs from this session (assistant-brains/antigravity.js deps). */
@@ -4913,7 +5198,10 @@ export function createAssistantRuntime({
   }
 
   function subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); }
-  async function shutdown() {
+  function shutdown() {
+    if (shutdownPromise) return shutdownPromise;
+    shuttingDown = true;
+    continuity.engine.shutdown();
     if (unsubscribeDispatcher) { try { unsubscribeDispatcher(); } catch {} unsubscribeDispatcher = null; }
     if (unsubscribePolicy) { try { unsubscribePolicy(); } catch {} unsubscribePolicy = null; }
     if (unsubscribeUsage) { try { unsubscribeUsage(); } catch {} unsubscribeUsage = null; }
@@ -4922,25 +5210,29 @@ export function createAssistantRuntime({
     for (const timer of usageTimers.values()) clearTimeout(timer);
     usageTimers.clear();
     packetObservers.clear();
-    shuttingDown = true;
     for (const live of sessions.values()) {
-      if (live.mailboxTimer) clearTimeout(live.mailboxTimer);
-      if (live.mailboxRetryTimer) clearTimeout(live.mailboxRetryTimer);
-      if (live.disposeTimer) clearTimeout(live.disposeTimer);
-      if (live.draftTimer) clearTimeout(live.draftTimer);
-      if (live.workTimer) clearTimeout(live.workTimer);
-      await disposeBrain(live, 'shutdown').catch(() => {});
-      // A session the user closed stays closed across the restart (loadIndex keeps 'ended'): what its workers
-      // report meanwhile waits in the store until it is opened again, and starts no brain at the next start.
-      if (live.record.status !== 'ended') live.record.status = 'idle';
+      if (live.mailboxTimer) { clearTimeout(live.mailboxTimer); live.mailboxTimer = null; }
+      if (live.mailboxRetryTimer) { clearTimeout(live.mailboxRetryTimer); live.mailboxRetryTimer = null; }
+      if (live.disposeTimer) { clearTimeout(live.disposeTimer); live.disposeTimer = null; }
+      if (live.draftTimer) { clearTimeout(live.draftTimer); live.draftTimer = null; }
+      if (live.workTimer) { clearTimeout(live.workTimer); live.workTimer = null; }
     }
-    persist({ force: true });
-    try { userContext?.shutdown(); } catch {}
-    // Rows whose append failed get one more try before the process goes.
-    metered('flush', () => usage?.flush?.());
-    // A coordination service this runtime made for itself goes with it (a shared one is closed by its owner).
-    // What a brain was not told stays open in the store and is delivered by the next start.
-    if (ownsCoordination) await coordination.close();
+    shutdownPromise = (async () => {
+      for (const live of sessions.values()) {
+        await disposeBrain(live, 'shutdown').catch(() => {});
+        // A session the user closed stays closed across the restart (loadIndex keeps 'ended'): what its workers
+        // report meanwhile waits in the store until it is opened again, and starts no brain at the next start.
+        if (live.record.status !== 'ended') live.record.status = 'idle';
+      }
+      persist({ force: true });
+      try { userContext?.shutdown(); } catch {}
+      // Rows whose append failed get one more try before the process goes.
+      metered('flush', () => usage?.flush?.());
+      // A coordination service this runtime made for itself goes with it (a shared one is closed by its owner).
+      // What a brain was not told stays open in the store and is delivered by the next start.
+      if (ownsCoordination) await coordination.close();
+    })();
+    return shutdownPromise;
   }
 
   loadIndex();
@@ -4992,9 +5284,33 @@ export function createAssistantRuntime({
     // Programmatic surface (the WhatsApp bridge) and remote sessions.
     observe, submit, stopTurn, steerBrain, answerControl, answerDispatchControl, answerPhoneRouteChange, pendingRouteChanges: routeChangeCards, pendingControls, isBusy, sessionPolicy, sessionChannel,
     // whatsapp_send_file's caller identity (POST /api/assistant/whatsapp/send-file).
+    brokerParentAllowed(id) {
+      const parent = sessions.get(id);
+      return !!parent && !parent.closing && parent.record.status !== 'ended' &&
+        !parent.record.remote && parent.record.channel !== 'whatsapp' && !remotePolicyFor(parent);
+    },
+    brokerContext(id) {
+      const live = sessions.get(id);
+      if (!live?.running || !live.brain || !live.brokerLaunch || remotePolicyFor(live) || live.record.remote || live.record.channel === 'whatsapp' || live.closing) return null;
+      const gate = live.gate?.snapshot();
+      return { ...live.record.brain, cwd: live.record.brain.cwd || PACKAGE_ROOT, id, generation: live.brokerLaunch, turn: gate?.turn, role: 'assistant',
+        track(controller) {
+          if (live.brokerRequest) return; // the external broker refuses concurrent calls
+          live.brokerRequest = controller;
+          return () => { if (live.brokerRequest === controller) live.brokerRequest = null; };
+        },
+        servers: live.brokerServers, ask: (name,input,signal) => askBroker(live,name,input,signal),
+        record: (tool,status) => emitAutomation(live,{type:'synabun.broker',tool,status}),
+        routed: gate?.state === 'open' && !gate.unavailable && !gate.aborted, plan: isPlanningLive(live) };
+    },
     sessionForBrainCredential,
+    // The chat summary: what the owner's page reads and corrects, and the chat's history for its own brain.
+    chatSummary: (id) => (requireLive(id), continuity.read(id)),
+    correctChatSummary: (id, text, revision) => (requireLive(id), continuity.store.saveCorrections(id, text, { revision, at: iso(now()) })),
+    chatHistory: (id, options) => (requireLive(id), continuity.history(id, options)),
+    brainProvider: id => sessions.get(id)?.record.brain.provider,
     // Agents P2: the coordination service the mailbox reads from.
     coordination,
-    _internals: { sessions, ensureBrain, disposeBrain, runQuery, enqueueMailbox, deliverMailbox, resumeMailboxes, settings, ensureGate, onBrainPacket, onTurnFinished, remoteHooks, packetObservers, userContext },
+    _internals: { sessions, ensureBrain, disposeBrain, runQuery, enqueueMailbox, deliverMailbox, resumeMailboxes, settings, ensureGate, onBrainPacket, onTurnFinished, remoteHooks, packetObservers, userContext, continuity },
   };
 }

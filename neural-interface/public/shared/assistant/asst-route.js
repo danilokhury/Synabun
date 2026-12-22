@@ -19,6 +19,7 @@
 // declined|cancelled) update the line in place by routeId.
 
 import { fetchClaudeAccounts, fetchCodexAccounts, getEffortLevelsForModel } from '../agent-runtime-options.js';
+import { onOpencodeVisibilityChange, opencodeModelEnabled } from '../ocp-hidden-models.js';
 import { fetchManageCatalog, patchHiddenModels } from './asst-api.js';
 import { catalogModelRow, fmtModelPrice, hiddenModelFor, ICON_CARET, invalidateModelCatalog, openModelMenu } from './asst-brain-picker.js';
 // The Routes editor's model lists (where they come from, how they stay current): asst-route-models.js.
@@ -235,6 +236,8 @@ export function normalizeRouteRequest(packet) {
     // Image / video creation: the medium the model must generate ('image' | 'video'), always on a worker.
     requires: req.requires === 'image' || req.requires === 'video' ? req.requires : null,
     needsHost: req.needsHost === true || req.sides?.dispatch?.code === 'host_only',
+    // The task needs host access and the worker sandbox is off: a worker may take it, without a sandbox.
+    hostAccess: req.hostAccess === true && req.needsHost !== true && req.sides?.dispatch?.code !== 'host_only',
     dispatchOnly: req.dispatchOnly === true,
     // Design: only models that can see.
     visionOnly: req.visionOnly === true,
@@ -466,7 +469,7 @@ export function routeCardSides(n, options, { t = null } = {}) {
     const said = server?.[kind] || null;
     const out = { kind, options: list, available: usable.length > 0, reason: null, code: null, needsPick: false, defaultId: null };
     if (kind === 'dispatch' && n?.needsHost) {
-      return { ...out, options: [], available: false, code: 'host_only', reason: tr('assistant.routes.side.hostOnly', 'This task requires host access in this conversation.') };
+      return { ...out, options: [], available: false, code: 'host_only', reason: tr('assistant.routes.side.hostOnly', 'The worker sandbox keeps this task here: it needs access the sandbox blocks. To let a worker run it, turn the sandbox off with the Worker sandbox toggle.') };
     }
     out.defaultId = (usable.find((o) => o.id === n?.defaultOptionId) || usable.find((o) => o.id === n?.defaults?.[kind]) || usable.find((o) => o.selected) || usable[0])?.id || null;
     if (out.available) return out;
@@ -977,6 +980,12 @@ export function renderRouteCard(container, input, hooks = {}) {
     card.appendChild(note);
   }
 
+  if (n.hostAccess) {
+    const note = el('div', 'asst-route-reasons', tr('assistant.routes.hostAccess', 'The worker sandbox is off: a worker will run this without a sandbox.'));
+    note.dataset.note = 'host-access';
+    card.appendChild(note);
+  }
+
   // The switch: Here (this conversation) or Dispatch (a worker). A side that cannot run the task stays
   // in view, marked unavailable, with why (worker-only classes, a blind or hidden model, another account).
   const sidesEl = el('div', 'asst-route-sides');
@@ -1039,8 +1048,11 @@ export function renderRouteCard(container, input, hooks = {}) {
 
   // The shown side's options (numbered from 1), then its "other" model when one was picked.
   const sideOptions = () => view.sides[state.side].options;
-  const allOptions = () => (state.others[state.side] ? [...sideOptions(), state.others[state.side]] : sideOptions());
-  const selectedId = () => state.picks[state.side] || null;
+  const allOptions = () => (state.others[state.side] ? [...sideOptions(), state.others[state.side]] : sideOptions())
+    .filter(o => o.provider !== 'opencode' || !o.model || opencodeModelEnabled(o.model))
+    .map((o, i) => o.number === i + 1 ? o : { ...o, number: i + 1 });
+  const selected = () => allOptions().find(o => o.id === state.picks[state.side]);
+  const selectedId = () => selected()?.id || null;
   const busy = () => state.pending || state.resolved || state.expired;
 
   function renderOptions() {
@@ -1116,7 +1128,6 @@ export function renderRouteCard(container, input, hooks = {}) {
   const effortBtn = taskField('asst-route-effort');
   const accountBtn = taskField('asst-route-account');
   const setFieldLabel = (button, text) => { button.querySelector('.asst-dd-label').textContent = text; button.title = text; };
-  const selected = () => allOptions().find(o => o.id === selectedId());
   function editTarget(patch) {
     if (busy()) return;
     const from = selected();
@@ -1160,7 +1171,11 @@ export function renderRouteCard(container, input, hooks = {}) {
     if (!target) return;
     try {
       const rows = await (target.provider === 'codex' ? fetchCodexAccounts() : fetchClaudeAccounts());
-      if (!card.isConnected || state.pending || state.resolved || state.expired || selected() !== target) return;
+      // The same pick, by what it is: a row is a new object whenever the rows before it are renumbered (a model
+      // switched off), and every "Other model…" pick has the id 'other', so the id alone does not tell two apart.
+      const current = selected();
+      const same = !!current && ['id', 'kind', 'provider', 'model'].every((key) => current[key] === target[key]);
+      if (!card.isConnected || state.pending || state.resolved || state.expired || !same) return;
       openMenu(accountBtn, { title: tr('assistant.brain.account', 'Account profile'), placement: 'auto', items: [
         { kind: 'radio', label: tr('assistant.routes.account.workersDefault', 'Workers default'), selected: !(target.accountChoice || target.accountId), onSelect: () => editTarget({ accountId: null, account: null }) },
         { kind: 'radio', label: autoAccountLabel(hooks.t), selected: (target.accountChoice || target.accountId) === 'auto', onSelect: () => editTarget({ accountId: 'auto', account: null }) },
@@ -1411,6 +1426,9 @@ export function renderRouteCard(container, input, hooks = {}) {
   }
   if (expires && Number.isFinite(expires)) { tick(); if (!state.expired) state.timer = setInterval(tick, 1000); }
 
+  const stopVisibility = onOpencodeVisibilityChange(() => {
+    if (!state.resolved && (options.some(o => o.provider === 'opencode') || state.others[state.side]?.provider === 'opencode')) renderOptions();
+  });
   renderOptions();
   // The renderer lifts a card that waits on the user to the transcript's bottom while it is open
   // (asst-ask-tail.js): a route card waits like a follow-ups set or a question does.
@@ -1449,14 +1467,14 @@ export function renderRouteCard(container, input, hooks = {}) {
       clearTimers();
       restore();
       setPending(false, '');
-      error.textContent = n.needsHost && code === 'ROUTE_IS_DIRECT'
-        ? view.sides.dispatch.reason
-        : message || tr('assistant.routes.invalid', 'That route is not available. Pick another option.');
+      if (n.needsHost && code === 'ROUTE_IS_DIRECT') error.textContent = view.sides.dispatch.reason;
+      else if (code === 'ROUTE_NEEDS_SANDBOX_OFF') error.textContent = tr('assistant.routes.sandboxOnAgain', 'The worker sandbox is on again, so a worker cannot run this. Run it here, or turn the sandbox off.');
+      else error.textContent = message || tr('assistant.routes.invalid', 'That route is not available. Pick another option.');
       error.hidden = false;
       if (expires) { tick(); if (!state.expired) state.timer = setInterval(tick, 1000); }
       entry.focus();
     },
-    destroy() { clearTimers(); },
+    destroy() { stopVisibility(); clearTimers(); },
   };
   return entry;
 }
@@ -1623,7 +1641,7 @@ export async function openModelsManager(hooks = {}) {
     try {
       // `source` is for the server's record of changes only: which control asked.
       const res = await patchHiddenModels({ provider, ...change, source });
-      invalidateModelCatalog();
+      if (provider !== 'opencode' || !res.opencodeVisibility) invalidateModelCatalog();
       try { hooks.onChanged?.(res?.providers || null); } catch { /* ignore */ }
       await load({ keepFocus: true });
       await armSlideGuard();

@@ -61,7 +61,7 @@ const READ_ACTIONS = Object.freeze({
   video_clips: new Set(['list']),
   video_segments: new Set(['list']),
   video_audio: new Set(['show']),
-  video_edit: new Set(['show']),
+  video_edit: new Set(['show', 'history']),
   video_render: new Set(['list']),
   video_review: new Set(['gate_status']),
   memories: new Set(['recent', 'stats', 'by-category', 'by-project', 'get', 'get-batch', 'history', 'context']),

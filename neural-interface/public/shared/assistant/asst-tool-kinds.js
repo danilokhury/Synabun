@@ -22,7 +22,7 @@ const KIND_TOOLS = {
   read: ['read', 'notebookread', 'view', 'read_file', 'view_file', 'view_file_outline', 'view_code_item', 'view_content_chunk', 'read_resource', 'read_notebook'],
   edit: ['edit', 'multiedit', 'write', 'notebookedit', 'patch', 'apply_patch', 'filechange', 'write_to_file', 'write_file', 'create_file', 'replace_file_content', 'multi_replace_file_content', 'edit_file', 'edit_notebook', 'delete_file', 'move_file'],
   search: ['grep', 'glob', 'ls', 'list', 'codesearch', 'toolsearch', 'grep_search', 'find_by_name', 'list_dir', 'list_directory', 'codebase_search', 'code_search'],
-  web: ['webfetch', 'websearch', 'search_web', 'read_url_content', 'open_browser_url', 'read_browser_page', 'browser_subagent'],
+  web: ['webfetch', 'websearch', 'search_web', 'read_url_content', 'read_url', 'execute_url', 'open_browser_url', 'read_browser_page', 'browser_subagent'],
   subagent: ['task', 'agent', 'collabtoolcall', 'taskstop', 'invoke_subagent'],
   plan: ['todowrite', 'todoread', 'update_plan'],
 };

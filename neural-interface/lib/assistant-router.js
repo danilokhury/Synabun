@@ -214,8 +214,12 @@ export function normalizeConfidence(value) {
  * dispatch-only class (image / video creation, design) every proposal is a dispatch,
  * a "here" one on the brain's own model (`coercedDirect` records the first).
  * Design (`visionOnly`) also always needs a model that can see.
+ *
+ * needs_host (the task needs access outside the worker sandbox) depends on that sandbox (Protect workers,
+ * lib/worker-guard-setting.js): while it is on, `needsHost` locks the route to "here"; with it off
+ * (`sandboxOff`) a worker reaches the host too, so the request is an ordinary one marked `hostAccess`.
  */
-export function normalizeRouteRequest(body = {}, { brain = {} } = {}) {
+export function normalizeRouteRequest(body = {}, { brain = {}, sandboxOff = false } = {}) {
   const rawClass = String(body.task_class ?? body.taskClass ?? '').trim().toLowerCase();
   const taskClass = TASK_CLASSES.includes(rawClass) ? rawClass : 'quick';
   const meta = TASK_CLASS_META[taskClass];
@@ -224,7 +228,8 @@ export function normalizeRouteRequest(body = {}, { brain = {} } = {}) {
   const needsVision = !!(body.needs_vision ?? body.needsVision) || VISION_CLASSES.has(taskClass) || visionOnly;
   const needsOutput = meta.requires || null;
   const dispatchOnly = meta.dispatchOnly === true;
-  const needsHost = body.needs_host === true || body.needsHost === true;
+  const hostTask = body.needs_host === true || body.needsHost === true;
+  const needsHost = hostTask && !sandboxOff;
   if (needsHost && dispatchOnly) throw routeError('ROUTE_INVALID', 'This task class requires a worker and cannot run here.');
   const proposals = [];
   let coercedDirect = false;
@@ -250,6 +255,7 @@ export function normalizeRouteRequest(body = {}, { brain = {} } = {}) {
     }
     proposals.push({
       kind, provider, model: model || (needsHost ? brain.model || null : null),
+      ...(Array.isArray(raw.skills) ? { skills: raw.skills.slice(0, 32) } : {}),
       ...(requested ? { agentRequest: requested } : {}),
       effort: raw.effort ? String(raw.effort).trim().slice(0, 40) : null,
       ...(raw.accountId || raw.account_id ? { accountId: String(raw.accountId || raw.account_id).slice(0, 64) } : {}),
@@ -263,6 +269,7 @@ export function normalizeRouteRequest(body = {}, { brain = {} } = {}) {
   const request = { taskClass, taskClassLabel: meta.label, summary: clip(body.summary || '', 400), confidence, needsVision, proposals };
   if (needsOutput || dispatchOnly) Object.assign(request, { needsOutput, dispatchOnly, coercedDirect });
   if (needsHost) request.needsHost = true;
+  else if (hostTask) request.hostAccess = true;
   if (visionOnly) request.visionOnly = true;
   if (!needsHost && coercedProvider) request.coercedProvider = coercedProvider;
   return request;
@@ -1000,6 +1007,12 @@ export function routeSides({ options = [], request = {}, defaultOptionId = null 
 function hostRouteError() {
   return routeError('ROUTE_IS_DIRECT', 'This task requires host access. Run it here in the Assistant conversation.', 409);
 }
+/**
+ * A route made for a worker with host access while the worker sandbox was off, used after it was turned on again: no
+ * worker starts on it. The dispatcher answers the same when it starts a queued or held run (lib/assistant-dispatch.js).
+ */
+export const HOST_SANDBOX_ON_CODE = 'ROUTE_NEEDS_SANDBOX_OFF';
+export const HOST_SANDBOX_ON_TEXT = 'This task needs access outside the worker sandbox, and the sandbox is on again, so no worker was started. Call agent_route again with needs_host:true to do it here, or ask the user to turn the worker sandbox off (Protect workers, in Settings → Automations) and then route it again.';
 
 /** Validate a route-card answer; returns { declined } or { target, optionId, remember }. */
 export function targetFromAnswer({ card, response = {}, catalog = null, brain = {} }) {
@@ -1165,6 +1178,8 @@ function validTeamApproval(route) {
  * @param {object} [deps.budget]  assistant-budget-planner.js — the session budget: the split is made at the
  *                               session's first actionable route, a provider out of share is a checkpoint, and
  *                               with a budget a task moves to a provider with money left (the saved routes yield)
+ * @param {() => string} [deps.workerGuard] Protect workers now ('enforce' | 'warn' | 'off'): with 'off' a needs_host
+ *                               task is not locked to "here" (hostAccess). The host calls workerGuardChanged() on a change
  */
 export function createAssistantRouter({
   catalog,
@@ -1182,8 +1197,12 @@ export function createAssistantRouter({
   listAccounts = null,
   accountUsage = null,
   budget = null,
+  // The worker sandbox now (Protect workers, lib/worker-guard-setting.js): () => 'enforce' | 'warn' | 'off'. Read
+  // when a card is made, when it is answered and when a worker is dispatched; without it the sandbox counts as on.
+  workerGuard = null,
 } = {}) {
   if (!catalog) throw new Error('createAssistantRouter requires a catalog');
+  function sandboxOff() { try { return workerGuard?.() === 'off'; } catch { return false; } }
   const cards = new Map();     // routeId → card
   const byRequest = new Map(); // requestId → routeId
   // routeId → decided route (reusable by agent_dispatch route_id; a remote session's is
@@ -1192,6 +1211,13 @@ export function createAssistantRouter({
   const continuations = new Map();
   const stamps = new Map();    // sessionId → last stamp shown to the brain
   const lastClosed = new Map(); // routeId → { routeId, settled } of recently closed cards
+  // routeId → the route id that took its place when the sandbox setting changed under an open card (reissueCard).
+  const replaced = new Map();
+  function currentRouteId(id) {
+    let routeId = String(id || '');
+    for (let i = 0; i < 20 && replaced.has(routeId); i++) routeId = replaced.get(routeId);
+    return routeId;
+  }
   const call = (name, ...args) => { try { return sinks[name]?.(...args); } catch (error) { log('router:sink-error', `${name}: ${error?.message || error}`); return undefined; } };
 
   let teamRoutesReadError = null;
@@ -1260,12 +1286,13 @@ export function createAssistantRouter({
     if (target?.kind !== 'dispatch' || !request.roles) return {};
     const suggestion = /^s([1-3])$/.exec(optionId || '');
     const index = suggestion ? Number(suggestion[1]) - 1 : 0;
-    return request.roles[index] || request.roles[0] || {};
+    const skills = request.proposals[index]?.skills;
+    return { ...(request.roles[index] || request.roles[0] || {}), ...(skills ? { skills } : {}) };
   }
   function agentFields(record) {
     if (!record) return {};
     const { agentRef, agentRevision, agentRequest, agentCorrection } = record;
-    return { ...(agentRef ? { agentRef, agentRevision } : {}), ...(agentRequest ? { agentRequest } : {}),
+    return { ...(Array.isArray(record.skills) ? { skills: record.skills } : {}), ...(agentRef ? { agentRef, agentRevision } : {}), ...(agentRequest ? { agentRequest } : {}),
       ...(agentCorrection ? { agentCorrection } : {}) };
   }
   function routing() { try { return configStore?.routing?.() || effectiveRouting({}); } catch { return effectiveRouting({}); } }
@@ -1438,7 +1465,7 @@ export function createAssistantRouter({
     return {
       ...agentFields(source),
       routeId: source.routeId, runIds: [...(source.runIds || [])], taskClass: source.taskClass, taskClassLabel: TASK_CLASS_META[source.taskClass]?.label || source.taskClass,
-      ...(source.needsHost ? { needsHost: true } : {}),
+      ...(source.needsHost ? { needsHost: true } : {}), ...(source.hostAccess ? { hostAccess: true } : {}),
       plannedSplit: source.plannedSplit || null, sessionId: source.sessionId || null, taskId: source.taskId || null, taskKey: source.taskKey || '',
       summary: source.summary || '', confidence: source.confidence ?? null, reason: source.reason || null,
       target, alternatives: (source.alternatives || []).slice(0, 4), decidedBy: source.decidedBy || null, remembered: !!source.remembered,
@@ -1688,9 +1715,13 @@ export function createAssistantRouter({
     // The approved route's provider has no account with usage left: what to do instead of running into the limit
     // (a saved route: propose a route change; the brain's own pick: route again elsewhere).
     const advice = status === 'approved' && target ? limitAdvice(target, record?.taskClass || null, { remembered: remembered || record?.remembered === true, cat }) : null;
-    const usual = `${waitLead}${lead}${status === 'approved' ? kindLead : ''}${splitNext || nextText(record?.reasonCode === 'moved_on' ? 'moved_on' : status, described, { routeId, label: status === 'declined' ? record?.reasonCode : described?.label })}`;
+    // A task that needs the host, on a worker: only while the worker sandbox is off.
+    const hostNext = status === 'approved' && target?.kind === 'dispatch' && record?.hostAccess
+      ? ' The worker sandbox is off, so this worker reaches the host: give it capability "workspace" or "full", not "read-only".' : '';
+    const usual = `${waitLead}${lead}${status === 'approved' ? kindLead : ''}${splitNext || nextText(record?.reasonCode === 'moved_on' ? 'moved_on' : status, described, { routeId, label: status === 'declined' ? record?.reasonCode : described?.label })}${hostNext}`;
     return reportSupersededRuns(record, {
       ...agentFields(record),
+      ...(record?.hostAccess ? { hostAccess: true } : {}),
       ...(advice ? { routeChange: advice } : {}),
       ok: true, status, routeId, mode, source: source || record?.decidedBy || (status === 'expired' ? 'timeout' : status === 'cancelled' ? 'system' : null), reasonCode: record?.reasonCode || (status === 'expired' ? 'expired' : status === 'cancelled' ? 'cancelled' : null), target: described, remembered, continuation,
       taskClass: record?.taskClass || null, sessionId: sessionId || record?.sessionId || null, taskId: record?.taskId || null, taskKey: record?.taskKey || '',
@@ -1745,7 +1776,7 @@ export function createAssistantRouter({
     return { optionId: option.id };
   }
 
-  function createCard({ sessionId, request, evaluation, brain, brainInfo, cat, mode, origin, workflowId = null, runIds = [], session = null }) {
+  function createCard({ sessionId, request, evaluation, brain, brainInfo, cat, mode, origin, workflowId = null, runIds = [], session = null, body = null }) {
     const routeId = `route-${randomId()}`;
     const requestId = routeId;
     const r = routing();
@@ -1774,7 +1805,9 @@ export function createAssistantRouter({
       routeId, requestId, sessionId, origin, status: 'pending', mode, workflowId,
       plannedSplit: request.plannedSplit || null, taskId: request.taskId, taskKey: request.taskKey || '',
       taskClass: request.taskClass, summary: request.summary, confidence: request.confidence, needsVision: request.needsVision,
-      ...(request.needsHost ? { needsHost: true } : {}),
+      ...(request.needsHost ? { needsHost: true } : {}), ...(request.hostAccess ? { hostAccess: true } : {}),
+      // What the brain asked, to make the card again when the sandbox setting changes (reissueCard).
+      body,
       needsOutput: request.needsOutput || null, dispatchOnly: request.dispatchOnly === true, visionOnly: request.visionOnly === true,
       reasons: evaluation.reasons, request, options, defaultOptionId, sides, defaults, runIds: new Set(runIds), waiters: new Set(),
       // No deadline: a card stays open until the user answers it, moves on, or its session ends.
@@ -1791,7 +1824,8 @@ export function createAssistantRouter({
         reasons: evaluation.reasons, taskClass: request.taskClass, taskClassLabel: request.taskClassLabel, summary: request.summary,
         plannedSplit: request.plannedSplit || null, taskId: request.taskId || null, taskKey: request.taskKey || '',
         confidence: request.confidence, needsVision: request.needsVision,
-        ...(request.needsHost ? { needsHost: true } : {}),
+        // needsHost: the Here-only lock (the worker sandbox is on). hostAccess: the same need with the sandbox off.
+        ...(request.needsHost ? { needsHost: true } : {}), ...(request.hostAccess ? { hostAccess: true } : {}),
         // Image / video creation: the medium the model must generate, and no "here" (always a worker).
         requires: request.needsOutput || null, dispatchOnly: request.dispatchOnly === true,
         // Design: only models that can see.
@@ -1835,7 +1869,7 @@ export function createAssistantRouter({
     byRequest.delete(card.requestId);
     cards.delete(card.routeId);
     // Why it closed, for a producer that attaches a run a moment too late (bounded).
-    lastClosed.set(card.routeId, { routeId: card.routeId, requestId: card.requestId, sessionId: card.sessionId, taskId: card.taskId, taskKey: card.taskKey, mode: card.mode, decidedBy: card.decidedBy, reasonCode: card.reasonCode, settled: card.settled || null });
+    lastClosed.set(card.routeId, { routeId: card.routeId, requestId: card.requestId, sessionId: card.sessionId, taskId: card.taskId, taskKey: card.taskKey, mode: card.mode, decidedBy: card.decidedBy, reasonCode: card.reasonCode, ...(card.hostAccess ? { hostAccess: true } : {}), settled: card.settled || null });
     while (lastClosed.size > 50) lastClosed.delete(lastClosed.keys().next().value);
   }
 
@@ -1884,16 +1918,18 @@ export function createAssistantRouter({
     try {
       const result = await proposeRoute(args);
       // The class rides along: a "chat" route must not unlock the gate.
-      if (origin === 'agent_route') call('routed', args.sessionId, result, { taskClass: result.taskClass || normalizeRouteRequest(args.body || {}).taskClass });
+      if (origin === 'agent_route') call('routed', args.sessionId, result, { taskClass: result.taskClass || classOf(args.body) });
       return result;
     } catch (error) {
       if (origin === 'agent_route' && (!taskId || getSession(args.sessionId)?.taskId === taskId)) {
-        if (/^ROUTE_(SPLIT_|PROJECT_|TASK_)/.test(error?.code || '')) call('routed', args.sessionId, { status: 'plan_required', taskId, next: error.message }, { taskClass: normalizeRouteRequest(args.body || {}).taskClass });
+        if (/^ROUTE_(SPLIT_|PROJECT_|TASK_)/.test(error?.code || '')) call('routed', args.sessionId, { status: 'plan_required', taskId, next: error.message }, { taskClass: classOf(args.body) });
         else call('routeFailed', args.sessionId, error);
       }
       throw error;
     }
   }
+  // The class alone: no sandbox rule applies to reading it.
+  function classOf(body) { return normalizeRouteRequest(body || {}, { sandboxOff: true }).taskClass; }
   /** The user has not answered the brain's questions: nothing that depends on them is routed (the gate holds). */
   function clarifyingResult(sessionId, waiting) {
     const what = waiting.summary ? `: "${clip(waiting.summary, 80)}"` : '';
@@ -1936,6 +1972,19 @@ export function createAssistantRouter({
     }
     if (request.needsHost && prior.status === 'approved' && prior.target?.kind === 'direct') {
       prior.needsHost = true;
+    }
+    // The sandbox was turned off since this task was locked to "here": an open card and a route nobody but a rule
+    // decided are made again, with workers. One the user decided stays here.
+    if (request.hostAccess && prior.needsHost && (prior.status === 'pending' || (prior.status === 'approved' && prior.decidedBy !== 'user'))) {
+      if (card) expire(card.routeId, 'superseded');
+      const old = decided.get(prior.routeId);
+      if (old) saveDecision(old, { supersededByHost: true });
+      return null;
+    }
+    // A host requirement found later, with the sandbox off: the same route, now held to the sandbox staying off.
+    if (request.hostAccess && !prior.hostAccess && !prior.needsHost && ['pending', 'approved'].includes(prior.status)) {
+      if (card) { card.hostAccess = true; card.request.hostAccess = true; card.packet.request.hostAccess = true; if (card.body) card.body = { ...card.body, needs_host: true }; }
+      else saveDecision(prior, { hostAccess: true });
     }
     // A newly identified host requirement supersedes an earlier worker-capable choice.
     if (request.needsHost && !prior.needsHost && ['pending', 'approved'].includes(prior.status)) {
@@ -1981,6 +2030,88 @@ export function createAssistantRouter({
     // An earlier task's continuation is not watched any more (the runtime dropped it with its generation).
     for (const entry of continuations.values()) if (entry.sessionId === sessionId && !entry.started && entry.taskId && entry.taskId !== taskId) closeContinuation(entry);
   }
+  /** Whether this task was routed as one that needs the host while the sandbox was off. */
+  function hostTask(identity) {
+    const key = routeTaskIdentity(identity);
+    return !!key && [...cards.values(), ...decided.values()].some((c) => c.hostAccess && routeTaskIdentity(c) === key);
+  }
+  /** The split of the whole task and the workers' roles, on the request. A task locked to "here" has no split. */
+  async function planRequest(request, body, session) {
+    request.plannedSplit = request.needsHost ? null : await planRouteSplit(body, session, request.taskClass);
+    request.projectPath = request.plannedSplit?.projectPath || null;
+    request.roles = workerRoles(request, body.cwd || body.project);
+    if (request.plannedSplit) {
+      request.dispatchOnly = true;
+      request.proposals = request.proposals.map(p => ({ ...p, kind: 'dispatch' }));
+    }
+  }
+  /**
+   * The worker sandbox setting changed: every open card of a task that needs the host is made again under it, so the
+   * user is offered what can run now (off: Here and workers; on: Here only). Resolves when the cards are replaced.
+   */
+  function workerGuardChanged() {
+    const off = sandboxOff();
+    const stale = [...cards.values()].filter((c) => c.status === 'pending' && c.body && (off ? c.needsHost : c.hostAccess));
+    return Promise.all(stale.map((card) => reissueCard(card).catch((error) => { log('router:reissue-error', `${card.routeId}: ${error?.message || error}`); return null; })));
+  }
+  /**
+   * The chat goes on in another provider session (a provider or account switch, a late return). The cards its last
+   * brain asked for stay open: that brain's agent_route call is gone, so the answer goes to the mailbox and reaches
+   * the next one there. When the brain itself changed, the card is made again: "here" names the brain there is now.
+   */
+  function brainChanged(sessionId) {
+    const brain = getSession(sessionId)?.brain || {};
+    const same = (a = {}, b = {}) => ['provider', 'model', 'accountId', 'cwd'].every((key) => (a?.[key] || null) === (b?.[key] || null));
+    const open = [...cards.values()].filter((card) => card.sessionId === sessionId && card.status === 'pending' && card.origin === 'agent_route');
+    for (const card of open) {
+      card.mailboxOnDecision = true;
+      for (const waiter of [...card.waiters]) { try { waiter(null); } catch {} }
+      card.waiters.clear();
+    }
+    return Promise.all(open.filter((card) => card.body && !same(card.brain, brain))
+      .map((card) => reissueCard(card, { forBrain: true }).catch((error) => { log('router:reissue-error', `${card.routeId}: ${error?.message || error}`); return null; })));
+  }
+  /**
+   * One open card replaced by a new one for the same task: the waiting agent_route, the held runs and the mailbox
+   * answer move to it, and the old route id leads to the new one (currentRouteId). A card that cannot be made again
+   * (a worker-only class has no "here") stays open: its worker picks are refused while the sandbox is on (answer).
+   * `forBrain`: for the session's new brain, with what was asked as it was; else for the changed sandbox setting.
+   */
+  async function reissueCard(card, { forBrain = false } = {}) {
+    if (card.reissuing) return null;
+    card.reissuing = true;
+    try {
+      const { sessionId } = card;
+      const session = getSession(sessionId);
+      if (!session || session.closing || (card.taskId && session.taskId !== card.taskId)) return null;
+      const off = sandboxOff();
+      const brain = session.brain || card.brain || {};
+      const cat = await catalogValue();
+      const brainInfo = brainInfoFor(brain);
+      const body = forBrain ? card.body : { ...card.body, needs_host: true };
+      if (!forBrain && !off && TASK_CLASS_META[card.taskClass]?.dispatchOnly) return null;
+      const request = Object.assign(normalizeRouteRequest(body, { brain, sandboxOff: off }), { sessionId, taskId: card.taskId, taskKey: card.taskKey || '' });
+      request.requestedSplit = body.planned_split ?? body.plannedSplit ?? null;
+      await planRequest(request, body, session);
+      const mode = modeFor(sessionId);
+      const evaluation = await evaluateWithBudget(sessionId, { mode, routing: routing(), request, brain, brainInfo, catalog: cat });
+      // Answered, closed or the setting changed back while it was made: the card as it is now stands.
+      if (evaluation.unavailable || cards.get(card.routeId) !== card || card.status !== 'pending' || sandboxOff() !== off) return null;
+      const next = createCard({ sessionId, request, evaluation: { ...evaluation, reasons: evaluation.reasons?.length ? evaluation.reasons : card.reasons }, brain, brainInfo, cat, mode, origin: card.origin, workflowId: card.workflowId, runIds: [...card.runIds], session, body: card.body });
+      next.waiters = card.waiters;
+      next.mailboxOnDecision = card.mailboxOnDecision;
+      Object.assign(card, { status: 'expired', decidedBy: 'system', reasonCode: 'superseded', settled: { status: 'expired', routeId: card.routeId }, replacedBy: next });
+      replaced.set(card.routeId, next.routeId);
+      while (replaced.size > 200) replaced.delete(replaced.keys().next().value);
+      closeCard(card);
+      call('cancelCard', sessionId, card.requestId, 'superseded');
+      call('routeEvent', sessionId, 'expired', routeView(card, { catalog: cat, brain, brainInfo }));
+      call('sendCard', sessionId, next.packet);
+      if (next.status === 'pending') call('routeEvent', sessionId, 'card', routeView({ ...next, target: evaluation.proposal }, { catalog: cat, brain, brainInfo }));
+      log('router:reissued', `${card.routeId} -> ${next.routeId}: ${forBrain ? 'the session has another brain' : `the worker sandbox is ${off ? 'off' : 'on'}`}`);
+      return next.routeId;
+    } finally { card.reissuing = false; }
+  }
   async function proposeRoute({ sessionId, body = {}, origin = 'agent_route', waitMs = null, signal = null } = {}) {
     const session = requireSession(sessionId);
     pruneDecided();
@@ -1990,19 +2121,19 @@ export function createAssistantRouter({
     expireOtherTasks(sessionId, session.latestTaskId || session.taskId);
     const cat = await catalogValue();
     const brainInfo = brainInfoFor(brain);
-    const request = normalizeRouteRequest(body, { brain });
-    Object.assign(request, taskIdentity(sessionId, session, body));
+    let request = normalizeRouteRequest(body, { brain, sandboxOff: sandboxOff() });
+    const identity = taskIdentity(sessionId, session, body);
+    // The task needed the host when it was routed before, and still does when the brain leaves it out this time.
+    if (!request.needsHost && !request.hostAccess && hostTask(identity)) {
+      body = { ...body, needs_host: true };
+      request = normalizeRouteRequest(body, { brain, sandboxOff: sandboxOff() });
+    }
+    Object.assign(request, identity);
     request.requestedSplit = body.planned_split ?? body.plannedSplit ?? null;
     // The same task routed again (a later turn: a task notification, a mailbox event, the user's next words).
     const existing = existingTaskResult(request, sessionId, { cat, brain, brainInfo }, { deliver: origin === 'agent_route' });
     if (existing) return existing;
-    request.plannedSplit = request.needsHost ? null : await planRouteSplit(body, session, request.taskClass);
-    request.projectPath = request.plannedSplit?.projectPath || null;
-    request.roles = workerRoles(request, body.cwd || body.project);
-    if (request.plannedSplit) {
-      request.dispatchOnly = true;
-      request.proposals = request.proposals.map(p => ({ ...p, kind: 'dispatch' }));
-    }
+    await planRequest(request, body, session);
     const mode = modeFor(sessionId);
     const r = routing();
     const evaluation = await evaluateWithBudget(sessionId, { mode, routing: r, request, brain, brainInfo, catalog: cat });
@@ -2026,7 +2157,7 @@ export function createAssistantRouter({
       // Off to or from a level that waits for Claude Code's background work: in place, and the answer says so.
       const waits = origin === 'agent_route' && request.taskClass !== 'chat' ? thinkingWaits(sessionId, target, brain, turnBrain(sessionId, brain)) : null;
       const route = {
-        ...(request.needsHost ? { needsHost: true } : {}),
+        ...(request.needsHost ? { needsHost: true } : {}), ...(request.hostAccess ? { hostAccess: true } : {}),
         taskId: request.taskId, taskKey: request.taskKey || '', plannedSplit: request.plannedSplit || null, workflowId: null,
         routeId, status: 'approved', sessionId, taskClass: request.taskClass, summary: request.summary, confidence: request.confidence,
         ...workerRole(request, target),
@@ -2043,7 +2174,7 @@ export function createAssistantRouter({
       return resultFor('approved', { routeId, mode, source: evaluation.source, target, corrections: route.corrections, cat, brain, brainInfo, remembered: route.remembered, continuation, sessionId });
     }
     // The session as it is now (the catalog was awaited since): its computer-use answer decides what the card says.
-    const card = createCard({ sessionId, request, evaluation, brain, brainInfo, cat, mode, origin, session: getSession(sessionId) || session });
+    const card = createCard({ sessionId, request, evaluation, brain, brainInfo, cat, mode, origin, session: getSession(sessionId) || session, body });
     call('sendCard', sessionId, card.packet);
     // A host can close the card while it is being sent (the WhatsApp bridge, when the user already
     // wrote something else): no "card" event after its "expired", no wait, never "pending".
@@ -2054,12 +2185,15 @@ export function createAssistantRouter({
     const budget = waitMs === null || waitMs === undefined ? configured : Math.min(configured, Number(waitMs));
     const wait = Math.max(0, Math.min(Number.isFinite(budget) ? budget : 0, 110_000));
     const outcome = card.settled || (wait > 0 ? await waitFor(card, wait, signal) : null);
+    // The card may have been made again while this waited (reissueCard): the answer is about the one that stands.
+    let open = card;
+    while (open.replacedBy) open = open.replacedBy;
     if (!outcome) {
-      card.mailboxOnDecision = true;
-      return resultFor('pending', { routeId: card.routeId, mode, card, cat, brain, brainInfo, sessionId });
+      open.mailboxOnDecision = true;
+      return resultFor('pending', { routeId: open.routeId, mode, card: open, cat, brain, brainInfo, sessionId });
     }
     if (outcome.result) return outcome.result;
-    const closed = resultFor(outcome.status || 'cancelled', { routeId: card.routeId, mode, card, cat, brain, brainInfo });
+    const closed = resultFor(outcome.status || 'cancelled', { routeId: open.routeId, mode, card: open, cat, brain, brainInfo });
     // The user wrote something else instead of choosing: the turn that asked ends quietly (their message is next).
     return outcome.movedOn ? { ...closed, reason: 'superseded', next: nextText('moved_on') } : closed;
   }
@@ -2130,6 +2264,10 @@ export function createAssistantRouter({
         throw routeError('BUDGET_SHARE_EXHAUSTED', `Budget: the ${providerLabel(target.provider)} share of this session's budget is used up. Pick another option (or a free model), or raise the budget.`, 409, { provider: target.provider });
       }
     }
+    // The worker sandbox was turned on again under this card: its task needs the host, so only "here" can take it.
+    if (card.hostAccess && target.kind === 'dispatch' && !sandboxOff()) {
+      throw routeError(HOST_SANDBOX_ON_CODE, 'The worker sandbox is on again, and this task needs access outside it. Do it here, or turn the sandbox off first.', 409, { routeId });
+    }
     // "Here" on a held dispatch's card: the brain does the task in this conversation, so the held
     // worker runs are not started (they stop, route_here) and the brain is told to do it itself.
     const keptHere = card.runIds.size > 0 && target.kind === 'direct';
@@ -2177,7 +2315,7 @@ export function createAssistantRouter({
     const heldRuns = keptHere ? [] : [...card.runIds];
     const droppedRuns = keptHere ? [...card.runIds] : [];
     const route = {
-      ...(card.needsHost ? { needsHost: true } : {}),
+      ...(card.needsHost ? { needsHost: true } : {}), ...(card.hostAccess ? { hostAccess: true } : {}),
       taskId: card.taskId, taskKey: card.taskKey || '', plannedSplit: card.plannedSplit || null, workflowId: null,
       routeId, status: 'approved', sessionId: card.sessionId, taskClass: card.taskClass, summary: card.summary, confidence: card.confidence,
       ...pickedRole,
@@ -2189,7 +2327,7 @@ export function createAssistantRouter({
     try { saveDecision(route); } catch (error) { card.status = 'pending'; throw error; }
     noteBudgetTask(card.sessionId, { taskClass: card.taskClass, summary: card.summary }, target);
     for (const runId of droppedRuns) call('declineHeld', runId, 'route_here');
-    for (const runId of heldRuns) call('startHeld', runId, target, { routeId, decidedBy: 'user', remembered, optionId, agentRequest: route.agentRequest, ...(claim && { claim }) });
+    for (const runId of heldRuns) call('startHeld', runId, target, { routeId, decidedBy: 'user', remembered, optionId, agentRequest: route.agentRequest, skills: route.skills, ...(route.hostAccess && { hostAccess: true }), ...(claim && { claim }) });
     const view = routeView(route, { catalog: cat, brain, brainInfo });
     call('routeEvent', card.sessionId, 'decided', view);
     const inTurnWaiter = card.waiters.size > 0;
@@ -2231,7 +2369,7 @@ export function createAssistantRouter({
       || snapshot.workflowId !== `team:${team.teamId}` || snapshot.workflowId !== spec.workflowId
       || (spec.taskClass && spec.taskClass !== snapshot.taskClass) || snapshot.consumed || snapshot.needsHost) return;
     const { target, taskId, taskKey, taskClass, plannedSplit, decidedBy, mode, remembered, workflowId } = snapshot;
-    const route = { routeId, sessionId, status: 'approved', target, taskId, taskKey, taskClass, plannedSplit, decidedBy,
+    const route = { ...(snapshot.hostAccess ? { hostAccess: true } : {}), routeId, sessionId, status: 'approved', target, taskId, taskKey, taskClass, plannedSplit, decidedBy,
       mode, remembered, workflowId, runIds: [], corrections: snapshot.corrections || [], expiresAt: now() + DECIDED_TTL_MS };
     saveDecision(route);
   }
@@ -2252,7 +2390,9 @@ export function createAssistantRouter({
       return { action: 'start', spec, route: null };
     }
     pruneDecided();
-    const routeId = spec.routeId ? String(spec.routeId) : null;
+    const routeId = spec.routeId ? currentRouteId(spec.routeId) : null;
+    // A closed card's host requirement goes with the fresh request made for it below.
+    let hostNeeded = false;
     // Recover before yielding. A team that closes while the catalog or budget is answering must stay closed.
     if (team && routeId && !decided.has(routeId) && !cards.has(routeId) && !lastClosed.has(routeId)) {
       recoverTeamRoute(team, spec, sessionId, routeId);
@@ -2273,7 +2413,13 @@ export function createAssistantRouter({
       if ((!bound && !closedCard) || (bound && bound.sessionId !== sessionId)) throw routeError('ROUTE_NOT_APPROVED', 'This route was not approved for this session.', 409, { routeId });
       if (team && approved && (!isTeamApproval(approved) || approved.consumed)) throw routeError('ROUTE_NOT_APPROVED', 'This team needs its approved split route.', 409, { routeId });
       if (bound && !team) assertCurrentTask(sessionId, bound.taskId);
-      if (bound?.needsHost) throw hostRouteError();
+      // Locked to "here" while the sandbox was on. With it off now, only a route the user decided still is.
+      if (bound?.needsHost) {
+        throw sandboxOff() && bound.decidedBy !== 'user'
+          ? routeError('ROUTE_IS_DIRECT', 'This route was made for this conversation while the worker sandbox was on. The sandbox is off now: call agent_route again with needs_host:true, and a worker can take the task.', 409, { routeId })
+          : hostRouteError();
+      }
+      hostNeeded = !bound && closed?.hostAccess === true;
       if (bound?.taskId && ['expired', 'cancelled'].includes(bound.status)) throw routeClosedError(lastClosed.get(routeId) || bound);
       if (bound?.taskId && (bound.status !== 'approved' && bound.status !== 'pending' || bound.consumed)) throw routeError('ROUTE_NOT_APPROVED', 'This task route is closed or already used.', 409);
       // The user picked "here" on this route's card: it runs in this conversation, never on a worker
@@ -2282,6 +2428,8 @@ export function createAssistantRouter({
         const where = approved.target.model ? ` on ${approved.target.model}` : '';
         throw routeError('ROUTE_IS_DIRECT', `Route ${routeId} was decided by the user to run here, in this conversation${where}, not on a worker. Do the task yourself now; do not dispatch it. If it should go to a worker after all, ask the user, then call agent_route again.`, 409, { routeId, target: approved.target });
       }
+      // Made for a worker with host access: none starts while the sandbox is on.
+      if ((bound?.hostAccess || hostNeeded) && !sandboxOff()) throw routeError(HOST_SANDBOX_ON_CODE, HOST_SANDBOX_ON_TEXT, 409, { routeId });
       if (approved?.target && (approved.plannedSplit || !approved.consumed)) {
         // A remote session's route is claimed here, so a second dispatch cannot take it meanwhile.
         // `claimed` tells the dispatcher to give it back (releaseRoute) if it refuses the launch
@@ -2310,6 +2458,8 @@ export function createAssistantRouter({
         if (team && (decided.get(routeId) !== approved || !isTeamApproval(approved) || sessionClosing(sessionId))) {
           throw routeError('ROUTE_NOT_APPROVED', 'This team route has closed.', 409, { routeId });
         }
+        // Read again after the waits above, right before the route is claimed.
+        if (approved.hostAccess && !sandboxOff()) throw routeError(HOST_SANDBOX_ON_CODE, HOST_SANDBOX_ON_TEXT, 409, { routeId });
         const claim = approved.plannedSplit ? claimSplit(approved, spec, team) : remote ? claimRemote(approved) : null;
         const applied = { ...spec, provider: runTarget.provider, model: runTarget.model || null, effort: runTarget.effort ?? null, accountId: runTarget.accountId || null, codexAccountId: null, claudeAccountId: null };
         const meta = routeMeta(approved, cat, brain, brainInfo);
@@ -2322,11 +2472,13 @@ export function createAssistantRouter({
       }
     }
     if (team || spec.workerIndex != null) throw routeError('ROUTE_NOT_APPROVED', 'This split requires its approved route_id; do not route individual workers.', 409);
-    const request = normalizeRouteRequest({
+    const body = {
+      ...(hostNeeded ? { needs_host: true } : {}),
       task_class: spec.taskClass || 'code', confidence: spec.confidence ?? null, summary: spec.title || clip(spec.task, 200),
       needs_vision: !!spec.usesComputer,
       proposals: [{ kind: 'dispatch', provider: spec.provider || brain.provider, model: spec.model || null, effort: spec.effort || null, accountId: spec.accountId || spec.codexAccountId || spec.claudeAccountId || null }],
-    }, { brain });
+    };
+    const request = normalizeRouteRequest(body, { brain, sandboxOff: sandboxOff() });
     Object.assign(request, taskIdentity(sessionId, session, spec));
     expireOtherTasks(sessionId, session.latestTaskId || request.taskId);
     const prior = existingTaskResult(request, sessionId, { cat, brain, brainInfo });
@@ -2347,6 +2499,7 @@ export function createAssistantRouter({
       noteBudgetTask(sessionId, request, t);
       const applied = { ...spec, provider: t.provider, model: t.model || null, effort: t.effort ?? null, accountId: t.accountId || null, codexAccountId: null, claudeAccountId: null };
       const route = {
+        ...(request.hostAccess ? { hostAccess: true } : {}),
         ...workerRole(request, { ...t, kind: 'dispatch' }),
         routeId: `route-${randomId()}`, status: 'auto', decidedBy: evaluation.source === 'remembered' ? 'remembered' : evaluation.source === 'budget' ? 'budget' : 'brain', mode,
         taskClass: request.taskClass, confidence: request.confidence, target: t, corrections: accountCorrections(t, evaluation.corrections),
@@ -2374,7 +2527,7 @@ export function createAssistantRouter({
 
   function routeMeta(route, cat, brain, brainInfo) {
     return {
-      ...agentFields(route),
+      ...agentFields(route), ...(route.hostAccess ? { hostAccess: true } : {}),
       routeId: route.routeId, status: route.status === 'approved' ? 'approved' : route.status, decidedBy: route.decidedBy || null, mode: route.mode || null,
       plannedSplit: route.plannedSplit || null, taskId: route.taskId || null, taskKey: route.taskKey || '', sessionId: route.sessionId || null,
       taskClass: route.taskClass || null, taskClassLabel: TASK_CLASS_META[route.taskClass]?.label || null, confidence: route.confidence ?? null,
@@ -2390,7 +2543,7 @@ export function createAssistantRouter({
   }
   function pendingMeta(card) {
     return {
-      ...agentFields(card),
+      ...agentFields(card), ...(card.hostAccess ? { hostAccess: true } : {}),
       routeId: card.routeId, taskId: card.taskId || null, taskKey: card.taskKey || '', sessionId: card.sessionId || null, status: 'pending', decidedBy: null, mode: card.mode, taskClass: card.taskClass,
       taskClassLabel: TASK_CLASS_META[card.taskClass]?.label || null, confidence: card.confidence ?? null,
       target: null, corrections: [], remembered: false, decidedAt: null,
@@ -2447,7 +2600,7 @@ export function createAssistantRouter({
 
   /** Attach runs to an open card → false when the card is gone (the caller must not leave a run waiting on it). */
   function holdRuns(routeId, runIds = []) {
-    const card = cards.get(routeId);
+    const card = cards.get(currentRouteId(routeId));
     if (!card || card.status !== 'pending') return false;
     if (getSession(card.sessionId)?.remote && new Set([...card.runIds, ...runIds.filter(Boolean).map(String)]).size > 1) return false;
     for (const runId of runIds) if (runId) card.runIds.add(String(runId));
@@ -2497,12 +2650,13 @@ export function createAssistantRouter({
     return [...lastClosed.values()].find(c => c.taskId && (c.routeId === id || c.requestId === id)
       && (sessionId == null || c.sessionId === String(sessionId)) && ['expired', 'cancelled'].includes(c.settled?.status)) || null;
   }
-  function status(routeId) {
+  function status(id) {
+    const routeId = currentRouteId(id);
     const card = cards.get(routeId);
-    if (card) return { ...agentFields(card), routeId, status: card.status, sessionId: card.sessionId, taskId: card.taskId || null, taskKey: card.taskKey || '', runIds: [...card.runIds], taskClass: card.taskClass, expiresAt: new Date(card.expiresAt).toISOString(), request: card.packet.request };
+    if (card) return { ...agentFields(card), ...(card.hostAccess && { hostAccess: true }), routeId, status: card.status, sessionId: card.sessionId, taskId: card.taskId || null, taskKey: card.taskKey || '', runIds: [...card.runIds], taskClass: card.taskClass, expiresAt: new Date(card.expiresAt).toISOString(), request: card.packet.request };
     const route = decided.get(routeId);
     if (route) return { ...agentFields(route), routeId, status: route.status, sessionId: route.sessionId, taskId: route.taskId || null, taskKey: route.taskKey || '', runIds: route.runIds || [], taskClass: route.taskClass, target: route.target, decidedBy: route.decidedBy, mode: route.mode,
-      ...(route.consumed && { consumed: true }), ...(route.needsHost && { needsHost: true }), plannedSplit: route.plannedSplit || null, workflowId: route.workflowId || null };
+      ...(route.consumed && { consumed: true }), ...(route.needsHost && { needsHost: true }), ...(route.hostAccess && { hostAccess: true }), plannedSplit: route.plannedSplit || null, workflowId: route.workflowId || null };
     return null;
   }
 
@@ -2515,7 +2669,10 @@ export function createAssistantRouter({
     const modeLine = mode === 'always-ask' ? 'always ask (call agent_route before every actionable task; the user picks the model, and whether it runs here or on a worker)'
       : mode === 'never' ? 'never ask (agent_route approves at once; the saved routes below are binding and agent_route applies them over your pick, so classify the task correctly)'
         : `ask when unsure (agent_route asks the user below ${Math.round(r.askBelow * 100)}% confidence or for unknown/missing models)`;
-    const text = `[SynaBun Router] Route mode: ${modeLine}.${prefs.length ? ` ${mode === 'never' ? 'Saved routes (binding)' : 'Remembered routes'}: ${prefs.join('; ')}.` : ''}`;
+    const sandboxLine = !workerGuard ? '' : sandboxOff()
+      ? ' Worker sandbox: off (a needs_host:true task can go to a worker).'
+      : ' Worker sandbox: on (a needs_host:true task runs here only).';
+    const text = `[SynaBun Router] Route mode: ${modeLine}.${sandboxLine}${prefs.length ? ` ${mode === 'never' ? 'Saved routes (binding)' : 'Remembered routes'}: ${prefs.join('; ')}.` : ''}`;
     const changed = stamps.get(sessionId) !== text;
     return { text, changed, commit: () => stamps.set(sessionId, text) };
   }
@@ -2529,8 +2686,8 @@ export function createAssistantRouter({
   }
 
   return {
-    continuationStarted, propose, answer, expireOtherTasks, resolveDispatch, releaseRoute, forgetTeamRoute, holdRuns, cancel, cancelForRun, cancelForSession, pendingCards, owns, closedRoute, status, modeFor, stamp, shutdown,
-    routeClosedError: (routeId) => routeClosedError(lastClosed.get(String(routeId || '')) || { routeId: String(routeId || '') }),
+    workerGuardChanged, brainChanged, continuationStarted, propose, answer, expireOtherTasks, resolveDispatch, releaseRoute, forgetTeamRoute, holdRuns, cancel, cancelForRun, cancelForSession, pendingCards, owns, closedRoute, status, modeFor, stamp, shutdown,
+    routeClosedError: (routeId) => routeClosedError(lastClosed.get(currentRouteId(routeId)) || { routeId: String(routeId || '') }),
     routing, escalationFor: ({ run, depth = 0 }) => escalationFor({ run, catalog: catalog.peek?.() || null, routing: routing(), depth }),
     _internals: { cards, decided, byRequest, continuations },
   };

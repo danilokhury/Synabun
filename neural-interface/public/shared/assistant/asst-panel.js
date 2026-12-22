@@ -75,14 +75,14 @@ import {
   serializeTabState, sessionStatus, slashBrainEffort, tabStorageKey, userSessionTitle, conversationCanWait,
 } from './asst-state.js';
 import { idleQueue } from '../idle-queue.js';
-import { listAssistantBackgroundTasks, readAssistantBackgroundOutput, stopAssistantBackgroundTask } from './asst-api.js';
+import { correctChatSummary, getChatSummary, listAssistantBackgroundTasks, readAssistantBackgroundOutput, stopAssistantBackgroundTask } from './asst-api.js';
 import { watchTranscriptRows } from '../transcript-rows.js';
 import { createMarkSettle } from './asst-motion-gate.js';
 import {
   closeAssistantSession, dispatchAssistantRun, escalateAssistantRun, focusAssistantRun, getAssistantRun,
   fetchManageCatalog, getAssistantRunResult, getAssistantSession, getAssistantSessionUsage, getRouting, killAllAssistantRuns, removeAssistantRun, clearFinishedAssistantRuns,
   listAssistantSessions, patchAssistantSession, patchHiddenModels, setAdminSandbox, stopAssistantRun, uploadAssistantAttachment, readAssistantShellOutput,
-  answerRouteChange,
+  answerRouteChange, getWorkerGuard, setWorkerGuard,
 } from './asst-api.js';
 
 const ICON_SESSIONS = '<svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h12"/></svg>';
@@ -679,6 +679,8 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
     onSteerRun: (runId, text) => steerRunFromCard(runId, text),
     onSteerRunInComposer: (runId, text) => steerTargetFromCard(runId, text),
     locale: () => getLocale(),
+    // The chat's summary, read and corrected from its "Continued from a summary" line (asst-summary.js).
+    summary: { read: () => getChatSummary(sessionId), save: (text, revision) => correctChatSummary(sessionId, text, revision) },
     onMemoryClick: (id) => { if (id) emit('memory:open', { id }); },
     onMotionMark: (el) => { markSettle.hold(transcriptRowOf(el)); },
     onRackFolded: (row) => { rowWatcher.reconsider(row); },
@@ -821,6 +823,34 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
   });
 
   const accountHooks = () => ({ t, onChanged: () => picker.refresh(true), onSelect: (id) => applyBrain({ ...st.brain, accountId: id, accountPolicy: id === 'auto' ? 'auto' : 'manual' }, { requiresSwitch: true, field: 'account' }) });
+  // The worker sandbox (Protect workers: one value for every worker; Settings has the same setting). Its module loads
+  // at the first connection: nothing of it is needed before the page is shown (tests/boot-critical-path.test.mjs).
+  let workerSandbox = null;
+  let workerSandboxView = () => null;
+  function loadWorkerSandbox() {
+    if (workerSandbox) { workerSandbox.load(); return; }
+    import('../worker-sandbox.js').then((m) => {
+      if (destroyed || workerSandbox) return;
+      workerSandbox = m.createWorkerSandbox({
+        read: getWorkerGuard,
+        save: setWorkerGuard,
+        ask: () => m.askWorkerSandboxOff({ tr: tt }),
+        onChange: () => { if (!destroyed) picker.render(); },
+        onSaved: (mode) => {
+          // The server tells every window; this one's Settings and other panels hear it even while the sync socket is away.
+          emit('sync:agents:worker-guard-changed', { mode });
+          if (!destroyed) renderer.appendStatus(m.workerSandboxStatus(mode, tt));
+        },
+        onError: (err) => { if (!destroyed) renderer.appendStatus(m.workerSandboxFailure(err, tt), 'error'); },
+      });
+      workerSandboxView = () => {
+        const view = m.describeWorkerSandbox(workerSandbox.mode(), tt);
+        return view && { ...view, busy: workerSandbox.busy() };
+      };
+      workerSandbox.load();
+    }).catch(() => { /* asked again at the next connection; the switch stays hidden meanwhile */ });
+  }
+
   // Model · effort · permission mode · account sit in the composer row next to attach; project and MCP in the toolbar.
   const picker = createBrainPicker({ brain: composer.el.querySelector('.asst-composer-brain'), context: barGroups.context }, {
     getSessionId: () => st.sessionId,
@@ -845,6 +875,9 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
     // The global Admin sandbox switch, in the permission menu; hidden on a server that does not serve it.
     getAdminSandbox: () => adminSandboxView(),
     onAdminSandbox: (enabled) => changeAdminSandbox(enabled),
+    // The global worker sandbox, next to the densities; hidden while this panel does not know its state.
+    getWorkerSandbox: () => workerSandboxView(),
+    onWorkerSandbox: () => workerSandbox?.toggle(),
     // The registered projects arrived: their labels name the project in the fields and the "Fix … in" suggestion.
     onProjects: () => { picker.render(); renderer.refreshEmpty(); },
   });
@@ -1017,6 +1050,8 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
         pendingUiActions.clear();
       }
       usage.setConnection(status);
+      // Read at every (re)connection: a change made while this page was away sent it no event.
+      if (status === 'open' && !isGuest()) loadWorkerSandbox();
       if (status === 'open') { if (usageSocketOpened) fetchUsage(); usageSocketOpened = true; }
       if (status === 'open') { banner('conn', ''); st.attachedElsewhere = false; banner('elsewhere', ''); director.setOffline(false); }
       else if (status === 'reconnecting') { banner('conn', tt('assistant.banner.reconnecting', 'Reconnecting to the assistant…'), { tone: 'info' }); director.setOffline(true); }
@@ -2488,7 +2523,7 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
     if (fields.length || routeHidden || computerHidden || agentsHidden) {
       items.push({ kind: 'header', label: tt('assistant.toolbar.conversation', 'This conversation') });
       for (const f of fields) {
-        items.push({ id: `field-${f.field}`, label: f.label, desc: f.value, icon: f.icon, color: f.color, onSelect: () => picker.openField(f.field, moreBtn) });
+        items.push({ id: `field-${f.field}`, ...(typeof f.checked === 'boolean' ? { kind: 'check', checked: f.checked } : {}), label: f.label, desc: f.value, icon: f.icon, color: f.color, onSelect: () => picker.openField(f.field, moreBtn) });
       }
       if (routeHidden) {
         items.push({ id: 'route-mode', label: tt('assistant.routes.title', 'Model routing'), desc: routeModeLabel(routeChip.mode(), t), icon: ICON_ROUTE, onSelect: () => routeChip.open(moreBtn) });
@@ -2534,7 +2569,7 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
       providerIcon,
       getBrain: () => st.brain,
       onToast: toast,
-      onChanged: () => picker.refresh(true).catch(() => {}),
+      onChanged: () => picker.refresh().catch(() => {}),
     }).catch(() => {});
   }
 
@@ -2562,7 +2597,7 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
       renderer.appendStatus(parsed.action === 'hide'
         ? tt('assistant.models.hiddenNow', 'Switched off: {models}', { models: done })
         : tt('assistant.models.shownNow', 'Switched on: {models}', { models: done }));
-      picker.refresh(true).catch(() => {});
+      picker.refresh(!res?.opencodeVisibility).catch(() => {});
       return true;
     } catch (err) {
       renderer.appendError(`${tt('assistant.models.saveFailed', 'Could not update the model')}: ${err?.message || err}`);
@@ -2687,6 +2722,24 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
   if (!isGuest()) void import('../browser-extension-updates.js').then(({ watchExtensionUpdateMention }) => {
     if (!destroyed) unsubs.push(watchExtensionUpdateMention(t, (text, action) => banner('extension-update', text, { tone: 'info', action })));
   }).catch(error => console.warn('[assistant] Browser extension notice unavailable:', error.message));
+  // cli-compat: a Codex or OpenCode that failed SynaBun's check after an update takes no new run; the banner says
+  // which, for as long as it holds (cli-compat-watch.js; docs/cli-update-resilience.md).
+  if (!isGuest()) void Promise.all([import('../cli-compat-watch.js'), import('../cli-compat-view.js')]).then(([watch, view]) => {
+    if (destroyed) return;
+    const say = (key, params) => t(`cliCompat.${key}`, params);
+    unsubs.push(watch.watchCliCompat((snapshot) => {
+      if (destroyed) return;
+      const failed = view.failedCliCompat(snapshot.statuses);
+      const checking = failed.some((status) => status.checking);
+      banner('cli-compat', view.cliCompatBanner(failed, { t: say }), {
+        tone: 'error',
+        action: failed.length ? {
+          label: say(checking ? 'checking' : 'recheck'),
+          onClick: () => { if (!checking) for (const status of failed) watch.recheckCliCompat(status.tool).catch(() => {}); },
+        } : null,
+      });
+    }));
+  }).catch(error => console.warn('[assistant] CLI check notice unavailable:', error.message));
   unsubs.push(on('sync:assistant:session-updated', (msg) => { const s = msg?.session || msg; if (s?.id === sessionId) applySessionMeta(s); }));
   unsubs.push(on('sync:assistant:budget', (msg) => { if ((msg?.assistantSessionId || msg?.sessionId) === sessionId) budgetController.receiveSession(msg.budget); }));
   unsubs.push(on('sync:assistant:budget-changed', () => budgetController.load()));
@@ -2764,6 +2817,8 @@ export function mountAssistant(viewport, { sessionId, brain, host = {}, session 
     st.adminSandbox = msg.adminSandbox;
     picker.render();
   }));
+  // The worker sandbox changed in some window, in Settings or in another panel: every panel shows it.
+  unsubs.push(on('sync:agents:worker-guard-changed', (msg) => { workerSandbox?.apply(msg?.mode); }));
   unsubs.push(on('session:info', () => updateGuest()));
   unsubs.push(on('permissions:changed', () => updateGuest()));
 

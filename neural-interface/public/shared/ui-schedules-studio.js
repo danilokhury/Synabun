@@ -5,6 +5,7 @@ import { configureToolPickerTranslation, toolPickerHTML, readToolPicker, updateT
 // list of schedules with their details on demand, and the editors in place of the list. What a
 // view lists and how a schedule's state reads is decided in schedules-view.js (DOM-free).
 
+import { opencodeModelEnabled, selectorHiddenModels } from './ocp-hidden-models.js';
 import { emit, on } from './state.js';
 import { storage } from './storage.js';
 import { frameRect } from './app-frame.js';
@@ -25,6 +26,7 @@ import {
 import {
   CLI_PROFILES,
   ensureModelsForProfile,
+  onOpencodeModelsChange,
   fetchToolCatalog,
   fetchCodexAccounts,
   getCachedCodexAccounts,
@@ -165,6 +167,13 @@ let _promptModal = null;
 let _promptBackdrop = null;
 let _promptKeyHandler = null;
 const _modelLoadRequests = new Set();
+// The models switched off in Assistant → Models (GET /api/assistant/hidden-models), per provider; null = not known,
+// and then nothing is said. OpenCode's list is ocp-hidden-models.js's. A warning only: no launch looks at them.
+// schedule-model-warning.js decides; it loads with the window's data (the boot budget has no room for it).
+let _assistantOffLists = null;
+let _offListsSeq = 0;
+let _warnings = null;
+let _warningsLoad = null;
 
 let _launchProfile = migrateProviderId(storage.getItem('as-launch-profile') || 'claude-code');
 const _storedLaunchSelection = normalizeAutomationSelection(
@@ -630,6 +639,7 @@ async function loadData() {
   _launchTools = await migrateStoredTools(storage, 'as-launch-tools', 'as-launch-mcp-profile');
   const seq = ++_loadSeq;
   loadTimers();
+  loadSwitchedOffModels();
   const [schedules, templates, groups, approvals] = await Promise.allSettled([
     withDeadline(fetchSchedules()), withDeadline(fetchLoopTemplates()), withDeadline(fetchScheduleGroups()),
     withDeadline(fetchAutomationApprovals()),
@@ -1240,6 +1250,94 @@ function approvalNoteHTML(s) {
     <button type="button" class="aap-btn" data-action="schedule-approve" data-id="${esc(s.id)}">${te('automationApproval.flag.review')}</button></div>`;
 }
 
+// ── A schedule that runs on a model the user switched off (schedule-model-warning.js decides) ──
+// Said in the list (active schedules) and next to the editor's model field; it blocks nothing.
+function loadWarningModule() {
+  _warningsLoad ||= import('./schedule-model-warning.js')
+    .then((mod) => { _warnings = mod; return mod; })
+    .catch(() => { _warningsLoad = null; return null; });
+  return _warningsLoad;
+}
+function switchedOffLists() {
+  return { ...(_assistantOffLists || {}), opencode: selectorHiddenModels() };
+}
+function modelWarningOf(s, { activeOnly = true } = {}) {
+  if (!_warnings) return null; // not loaded yet: nothing is known
+  return _warnings.scheduleModelWarning(s, { group: getGroup(s?.groupId), template: getTemplate(s?.templateId), lists: switchedOffLists(), activeOnly });
+}
+function modelOffSentence(w) {
+  const place = t(_warnings.switchPlaceOf(w.profile) === 'opencode' ? 'schedules.modelOff.placeOpencode' : 'schedules.modelOff.placeAssistant');
+  return t('schedules.modelOff.title', { model: w.id, place });
+}
+function modelOffRowBit(s) {
+  const w = modelWarningOf(s);
+  if (!w) return '';
+  const tip = `${modelOffSentence(w)} ${t('schedules.modelOff.runs')}`;
+  return `<span aria-hidden="true">·</span><span class="aap-flag sched-model-off" data-tone="warn" data-tooltip="${esc(tip)}"><span>${te('schedules.modelOff.flag', { model: w.id })}</span></span>`;
+}
+function modelOffNoteHTML(w) {
+  if (!w) return '';
+  const fix = w.source === 'group' ? t('schedules.modelOff.fixGroup', { name: w.sourceName })
+    : w.source === 'template' ? t('schedules.modelOff.fixTemplate', { name: w.sourceName })
+      : t('schedules.modelOff.fixOwn');
+  const runs = t(w.enabled ? 'schedules.modelOff.runs' : 'schedules.modelOff.runsWhenActive');
+  return `<div class="aap-flag-note sched-model-off-note" data-tone="warn" role="note"><p>${esc(`${modelOffSentence(w)} ${runs} ${fix}`)}</p></div>`;
+}
+/** The editor's choices as the form shows them now (the draft before the form is drawn). */
+function editorModelRecord() {
+  const d = _scheduleEditor || {};
+  if (!$('sched-ed-name')) return d;
+  return {
+    profile: $('sched-ed-profile')?.value || null,
+    model: $('sched-ed-model')?.value || null,
+    contextMode: $('sched-ed-context')?.value || null,
+    groupId: $('sched-ed-group')?.value || null,
+    templateId: $('sched-ed-template')?.value || d.templateId || null,
+    enabled: $('sched-ed-enabled')?.checked ?? d.enabled,
+  };
+}
+/** The note next to the editor's model field follows what the form shows. */
+function updateEditorModelWarning() {
+  const slot = $('sched-ed-model-off');
+  if (!slot || !_scheduleEditor) return;
+  const html = modelOffNoteHTML(modelWarningOf(editorModelRecord(), { activeOnly: false }));
+  if (slot.innerHTML !== html) slot.innerHTML = html;
+  const trigger = controlOf($('sched-ed-model'));
+  if (trigger) {
+    if (html) trigger.setAttribute('aria-describedby', 'sched-ed-model-off');
+    else trigger.removeAttribute('aria-describedby');
+  }
+}
+/** A list changed (a model switched on or off here or in another window): the rows and the open editor again. */
+function modelWarningsChanged() {
+  if (!_panel) return;
+  if (_scheduleEditor) updateEditorModelWarning();
+  else if (!editorOpen()) renderList();
+}
+/** The Assistant's lists of switched-off models; a failure or a refusal (a guest) leaves them unknown. */
+async function loadSwitchedOffModels() {
+  const seq = ++_offListsSeq;
+  const answer = (async () => {
+    try {
+      const res = await fetch('/api/assistant/hidden-models');
+      return res.ok ? await res.json().catch(() => null) : null;
+    } catch { return null; }
+  })();
+  const [mod, data] = await Promise.all([loadWarningModule(), answer]);
+  if (!mod || seq !== _offListsSeq) return; // a broadcast or a later answer came first
+  _assistantOffLists = mod.assistantListsFrom(data);
+  modelWarningsChanged();
+}
+
+/** A model switched on or off (Assistant → Models, here or in another window): the broadcast carries every list. */
+function applySwitchedOffBroadcast(msg) {
+  if (_warnings && msg?.providers && typeof msg.providers === 'object') {
+    _offListsSeq += 1; // an answer still on its way is older than this
+    _assistantOffLists = _warnings.assistantListsFrom({ ok: true, providers: msg.providers });
+    modelWarningsChanged();
+  } else loadSwitchedOffModels();
+}
+
 function rowHTML(s, { now = Date.now(), showGroup = false } = {}) {
   const run = lastRunState(s);
   const failing = run.kind === 'failed';
@@ -1258,7 +1356,7 @@ function rowHTML(s, { now = Date.now(), showGroup = false } = {}) {
       </span>
       <button type="button" class="sched-row-toggle" data-action="schedule-expand" data-id="${esc(s.id)}" aria-expanded="${open}"${open ? ` aria-controls="${detailId}"` : ''}>
         <span class="sched-row-name">${esc(s.name)}</span>
-        <span class="sched-row-sub">${groupBit}${groupBit ? '<span aria-hidden="true">·</span>' : ''}<span>${esc(describeCron(s.cron))}</span>${approvalRowBit(s)}</span>
+        <span class="sched-row-sub">${groupBit}${groupBit ? '<span aria-hidden="true">·</span>' : ''}<span>${esc(describeCron(s.cron))}</span>${approvalRowBit(s)}${modelOffRowBit(s)}</span>
         ${failing ? `<span class="sched-row-reason">${esc(oneLine(run.reason))}</span>` : ''}
       </button>
       ${nextRunHTML(s, now)}
@@ -1543,14 +1641,29 @@ function renderTimersView() {
   });
 }
 
+onOpencodeModelsChange(() => {
+  if (!_panel) return;
+  const schedule = _scheduleEditor;
+  const profile = schedule && (schedule.profile || getGroup(schedule.groupId)?.profile || getTemplate(schedule.templateId)?.profile);
+  for (const [id, provider] of [['sched-qt-model', _launchProfile], ['sched-ge-model', _groupEditorDraft?.profile], ['sched-ed-model', profile]]) {
+    const input = $(id);
+    if (input && provider === 'opencode') setDropdownItems(input, renderModelOptions(provider, input.value, { showService: id !== 'sched-qt-model' }));
+  }
+  modelWarningsChanged(); // an OpenCode model switched on or off: the warnings say so at once
+});
+
 // The choices of each launch popup (cc-dropdown.js entries, `opt`).
 function renderModelOptions(profile, selected, { showService = false, accountId = 'default' } = {}) {
   const models = automationModelOptions(profile, getModelsForProfile(profile, accountId));
   selected = normalizeAutomationSelection(profile, selected).model || '';
+  // Keep the saved override intact without offering it as a choice.
+  const saved = profile === 'opencode' && selected && !opencodeModelEnabled(selected)
+    ? { ...opt(selected, t('schedules.toast.modelUnavailable'), true), disabled: true }
+    : opt(selected, t('schedules.launch.saved', { value: selected }), true);
   if (!models.length) {
     // List not loaded yet — preserve any stored selection so saving the form cannot
     // blank it (a blank popup makes save send model:null, which DELETES the override).
-    if (selected) return [opt('', t('schedules.launch.templateOrDefault')), opt(selected, selected, true)];
+    if (selected) return [opt('', t('schedules.launch.templateOrDefault')), saved];
     return [opt('', t('schedules.launch.default'), true)];
   }
   const known = !!selected && models.some(m => modelMatchesSelector(m, selected));
@@ -1563,7 +1676,7 @@ function renderModelOptions(profile, selected, { showService = false, accountId 
   ];
   // Preserve a stored model that isn't in the (still-loading or curated) list so the
   // dropdown never silently blanks it and a save can't wipe the persisted override.
-  if (selected && !known) opts.push(opt(selected, t('schedules.launch.saved', { value: selected }), true));
+  if (selected && !known) opts.push(saved);
   return opts;
 }
 
@@ -1592,6 +1705,7 @@ function contextChoiceAvailable(profile, model, contextMode, accountId = 'defaul
 }
 
 function modelChoiceAvailable(profile, model, accountId = 'default') {
+  if (profile === 'opencode' && model) return opencodeModelEnabled(model);
   if (profile !== 'codex' || !model) return true;
   const models = getModelsForProfile('codex', accountId);
   return !models.length || models.some((entry) => entry.id === model);
@@ -2051,6 +2165,7 @@ function renderScheduleEditor() {
           <section class="sched-form-section" aria-labelledby="sched-ed-sec-launch">
             <h3 class="sx-section-title sched-form-title" id="sched-ed-sec-launch">${te('schedules.form.launchOverrides')}</h3>
             <p class="sched-form-intro">${te('schedules.scheduleEditor.launchIntro')}</p>
+            <div id="sched-ed-model-off" aria-live="polite">${modelOffNoteHTML(modelWarningOf(s, { activeOnly: false }))}</div>
             <div class="sched-form-group">
               ${dropdownRow('sched-ed-profile', t('schedules.form.cli'), profileOptions)}
               ${dropdownRow('sched-ed-model', t('schedules.form.model'), modelOptions)}
@@ -2115,8 +2230,11 @@ function renderScheduleEditor() {
     if (contextPopup) setDropdownItems(contextPopup, renderContextOptions(profileForModels, _scheduleEditor.model || group?.model || template?.model, _scheduleEditor.contextMode, { accountId, inherit: true }));
     const effortPopup = $('sched-ed-effort');
     if (effortPopup) setDropdownItems(effortPopup, renderEffortOptions(profileForModels, effortPopup.value || '', { inheritLabel: t('schedules.launch.templateOrDefault'), model: _scheduleEditor.model || group?.model || template?.model, accountId }));
+    updateEditorModelWarning();
   });
-  $('sched-ed-context')?.addEventListener('change', (e) => { _scheduleEditor.contextMode = e.target.value || null; });
+  $('sched-ed-context')?.addEventListener('change', (e) => { _scheduleEditor.contextMode = e.target.value || null; updateEditorModelWarning(); });
+  $('sched-ed-enabled')?.addEventListener('change', updateEditorModelWarning);
+  updateEditorModelWarning();
   $('sched-ed-account')?.addEventListener('change', (e) => {
     _scheduleEditor.codexAccountId = e.target.value || null;
     _scheduleEditor.contextMode = 'default';
@@ -2127,6 +2245,7 @@ function renderScheduleEditor() {
       if (modelPopup) setDropdownItems(modelPopup, renderModelOptions('codex', _scheduleEditor.model, { accountId: nextAccount, showService: true }));
       const contextPopup = $('sched-ed-context');
       if (contextPopup) setDropdownItems(contextPopup, renderContextOptions('codex', _scheduleEditor.model || effectiveModel, _scheduleEditor.contextMode, { accountId: nextAccount, inherit: true }));
+      updateEditorModelWarning(); // the account sets the context back to its default
     });
   });
 }
@@ -3267,6 +3386,7 @@ function setupSync() {
   if (_syncReady) return;
   _syncReady = true;
 
+  on('sync:assistant:hidden-models-changed', applySwitchedOffBroadcast);
   on('sync:schedule:created', (data) => {
     if (!data?.schedule) return;
     if (!_schedules.some(s => s.id === data.schedule.id)) _schedules.push(data.schedule);

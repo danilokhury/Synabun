@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  DEFAULT_SETTINGS, DEFAULT_BUDGET, PROJECT_SCHEMA, PROJECT_SCHEMA_VERSION,
-  type SurfaceMap, type VideoProject,
+  DEFAULT_SETTINGS, DEFAULT_BUDGET, DEFAULT_MAX_FIX_ATTEMPTS_PER_SHOT, PROJECT_SCHEMA, PROJECT_SCHEMA_VERSION,
+  type SurfaceMap, type VideoProject, type VideoProjectV1, type VideoProjectV2,
 } from '../contracts.js';
 import { parseAspect, sameSize, sizeMatchesAspect, sizesForAspect } from './aspect.js';
 import { isObject, overlay, readStudioJson, validateManifest } from './schema.js';
@@ -16,6 +16,16 @@ function checked(input: unknown): VideoProject {
     throw Object.assign(new Error('Invalid manifest field project.settings.aspect'), { status: 400 });
   }
   if (project.settings.shotSeconds.min > project.settings.shotSeconds.max) throw new Error('Invalid shot duration range');
+  if (project.schemaVersion === 2) {
+    const ids = new Set<string>();
+    for (const version of project.versions) {
+      if (ids.has(version.id)) throw new Error('Duplicate edit version ' + version.id);
+      ids.add(version.id);
+      if (version.renderId && !project.renders.some(r => r.id === version.renderId && r.edlRevision === version.edlRevision)) {
+        throw new Error('Render does not match edit version ' + version.id);
+      }
+    }
+  }
   for (const [id, asset] of Object.entries(project.assets)) {
     if (!asset.file.startsWith('assets/' + id + '.')) throw new Error('Asset file must match its id');
   }
@@ -46,7 +56,7 @@ function migrateDraft(input: Record<string, unknown>, now: string) {
     ? sizesForAspect(aspect)
     : { final: DEFAULT_SETTINGS.final, proxy: DEFAULT_SETTINGS.proxy };
   return overlay({
-    schema: PROJECT_SCHEMA, schemaVersion: PROJECT_SCHEMA_VERSION, revision: 0, title: '',
+    schema: PROJECT_SCHEMA, schemaVersion: 1, revision: 0, title: '',
     createdAt: now, updatedAt: input.createdAt ?? now, home: { kind: 'data-home' }, brief: { text: '' },
     settings: {
       ...DEFAULT_SETTINGS,
@@ -58,17 +68,43 @@ function migrateDraft(input: Record<string, unknown>, now: string) {
     },
     styleBible: { styleText: '', references: [] }, scenes: [], clips: [], shots: [], assets: {},
     audio: { clipAudio: 'mute' }, overlays: [], reviews: [], gates: [], renders: [],
-  }, { ...input, schemaVersion: PROJECT_SCHEMA_VERSION, ...(typeof input.brief === 'string' ? { brief: { text: input.brief } } : {}) });
+  }, { ...input, schemaVersion: 1, ...(typeof input.brief === 'string' ? { brief: { text: input.brief } } : {}) });
 }
 
-export function normalizeProject(input: unknown, now = new Date().toISOString()): VideoProject {
+function upgrade(project: VideoProjectV1): VideoProjectV2 {
+  const { styleBible: { styleGuide: guide, ...styleBible }, settings } = project;
+  return {
+    ...project, schemaVersion: PROJECT_SCHEMA_VERSION,
+    overlays: project.overlays.map(o => ({ ...o, kind: 'text' })),
+    repairs: [], fixes: [], versions: [],
+    settings: { ...settings, budget: { ...settings.budget, maxFixAttemptsPerShot: DEFAULT_MAX_FIX_ATTEMPTS_PER_SHOT } },
+    styleBible: {
+      ...styleBible,
+      ...(guide ? { styleGuide: {
+        ...guide, revision: guide.revision ?? 0, colors: guide.colors ?? {}, takenAt: project.updatedAt,
+        theme: 'dark', fonts: {}, logos: [],
+      } } : guide === null ? { styleGuide: null } : {}),
+    },
+  };
+}
+
+/** The legacy store must opt in to v2 only when it can also migrate the edit history. */
+export function normalizeProject(input: unknown, now: string | undefined, version: 2): VideoProjectV2;
+export function normalizeProject(input: unknown, now?: string, version?: 1): VideoProjectV1;
+export function normalizeProject(input: unknown, now = new Date().toISOString(), version: 1 | 2 = 1): VideoProject {
   if (!isObject(input)) throw new Error('Expected a project object');
   switch (input.schemaVersion) {
     case undefined:
-    case 0: return checked(structuredClone(migrateDraft(input, now)));
-    case PROJECT_SCHEMA_VERSION: return checked(structuredClone(input));
-    default: throw new Error('Unsupported project schemaVersion ' + String(input.schemaVersion));
+    case 0:
+    case 1: {
+      const legacy = checked(structuredClone(input.schemaVersion === 1 ? input : migrateDraft(input, now)));
+      if (legacy.schemaVersion === 1 && version === 2) return checked(upgrade(legacy));
+      return legacy;
+    }
+    case PROJECT_SCHEMA_VERSION:
+      if (version === 2) return checked(structuredClone(input));
   }
+  throw new Error('Unsupported project schemaVersion ' + String(input.schemaVersion));
 }
 
 export function requireRevision(actual: number, expected: number): void {

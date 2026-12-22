@@ -11,6 +11,10 @@
  * When the worker cannot answer (no worker for an in-memory store, SYNABUN_RETRIEVAL_READER=off, a worker that
  * failed, exited or did not answer in time), the same statement runs on the caller's connection, as before: recall
  * never fails because of this module. A failed worker is replaced on a later read, after 1 s, then 5 s, then 30 s.
+ *
+ * scanRows() is for the one statement that has to read the whole store (the `sync` tool): the same worker file on a
+ * thread of its own for that one read, so recall never waits behind it and its length never counts against
+ * REQUEST_TIMEOUT_MS, which would end the shared reader together with every recall waiting on it.
  */
 import { Worker } from 'node:worker_threads';
 import type { SQLInputValue } from 'node:sqlite';
@@ -20,6 +24,7 @@ type Row = Record<string, any>;
 interface Pending { resolve: (rows: Row[]) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
 
 const REQUEST_TIMEOUT_MS = 20_000;
+const SCAN_TIMEOUT_MS = 120_000;
 const RETRY_AFTER_MS = [1_000, 5_000, 30_000];
 
 let worker: Worker | null = null;
@@ -52,8 +57,12 @@ function fail(failed: Worker, error: Error): void {
   void failed.terminate().catch(() => {});
 }
 
+function spawnReader(): Worker {
+  return new Worker(workerUrl(), { execArgv: process.execArgv.filter(arg => arg === '--experimental-sqlite') });
+}
+
 function start(): Worker {
-  const spawned = new Worker(workerUrl(), { execArgv: process.execArgv.filter(arg => arg === '--experimental-sqlite') });
+  const spawned = spawnReader();
   spawned.unref();
   retrievalReaderStats.started++;
   spawned.on('message', (message: { id: number; rows?: Row[]; error?: { message: string; reader: boolean; errcode?: number; code?: string } }) => {
@@ -109,8 +118,58 @@ export async function readRows(sql: string, params: SQLInputValue[] = []): Promi
   return getDb().prepare(sql).all(...params) as Row[];
 }
 
+const scans = new Set<Worker>();
+
+/** One statement on a thread that is started for it and ended with it. */
+async function askAside(sql: string, params: SQLInputValue[], path: string): Promise<Row[]> {
+  const scan = spawnReader();
+  scans.add(scan);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise<Row[]>((resolve, reject) => {
+      // An error, not the caller's connection: there a scan this long would hold the event loop as long.
+      timer = setTimeout(() => reject(new Error(`The scan of the memory store did not finish in ${SCAN_TIMEOUT_MS / 1000} s`)), SCAN_TIMEOUT_MS);
+      scan.on('message', (message: { rows?: Row[]; error?: { message: string; reader: boolean; errcode?: number; code?: string } }) => {
+        if (!message.error) { resolve(message.rows ?? []); return; }
+        const { message: text, reader, errcode, code } = message.error;
+        reject(reader ? new ReaderUnavailable(text) : Object.assign(new Error(text), { errcode, code }));
+      });
+      scan.on('error', error => reject(new ReaderUnavailable(error.message)));
+      scan.on('exit', code => reject(new ReaderUnavailable(`store scan exited (${code})`)));
+      scan.postMessage({ id: 1, sql, params, path, generation: 0 });
+    });
+  } finally {
+    clearTimeout(timer);
+    scans.delete(scan);
+    void scan.terminate().catch(() => {});
+  }
+}
+
+/**
+ * All rows of one read-only statement that reads the whole store, on a thread of its own (see the top of this file).
+ * As with readRows, the caller's connection reads when no worker can: an in-memory store, SYNABUN_RETRIEVAL_READER=off,
+ * a worker that failed.
+ */
+export async function scanRows(sql: string, params: SQLInputValue[] = []): Promise<Row[]> {
+  getDb(); // a closed or migrating store refuses here, by name
+  const path = getDbPath();
+  if (process.env.SYNABUN_RETRIEVAL_READER !== 'off' && path !== ':memory:') {
+    try {
+      const rows = await askAside(sql, params, path);
+      retrievalReaderStats.worker++;
+      return rows;
+    } catch (error) {
+      if (!(error instanceof ReaderUnavailable)) throw error;
+      retrievalReaderStats.lastError = error.message;
+    }
+  }
+  retrievalReaderStats.fallback++;
+  return getDb().prepare(sql).all(...params) as Row[];
+}
+
 /** Close the reader's connection now (the caller's database was closed). The thread stays for the next read. */
 export function releaseRetrievalReader(): void {
+  for (const scan of scans) void scan.terminate().catch(() => {});
   seenConnection = null;
   try { worker?.postMessage({ close: true }); } catch { /* the worker is gone already */ }
 }

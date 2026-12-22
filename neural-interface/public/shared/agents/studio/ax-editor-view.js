@@ -76,7 +76,10 @@ const LATE = {
   model(ctx, ed, ro) {
     const { t } = ctx;
     const src = ctx.sources;
-    const entries = modelEntries(src.models?.[ed.form.provider] || [], ed.form.model, { defaultLabel: t('agentsStudio.editor.modelDefault'), savedLabel: (id) => id, unavailableWord: t('agentsStudio.editor.modelUnavailable') });
+    const rows = src.models?.[ed.form.provider] || [];
+    // A model the user switched off is the saved one still: shown and marked unavailable, never "Default".
+    const savedUnavailable = !!(ed.form.model && src.modelHidden?.(ed.form.provider, ed.form.model));
+    const entries = modelEntries(rows, ed.form.model, { defaultLabel: t('agentsStudio.editor.modelDefault'), savedLabel: (id) => id, unavailableWord: t('agentsStudio.editor.modelUnavailable'), savedUnavailable });
     return { input: 'ax-e-model', entries, markup: field({ id: 'ax-e-model', label: t('agentsStudio.field.model'), field: 'model', help: src.modelsState === 'loading' ? t('agentsStudio.editor.modelsLoading') : src.modelsState === 'failed' ? t('agentsStudio.editor.modelsFailed') : t('agentsStudio.editor.modelHelp'),
       control: dropdown('ax-e-model', entries, { labelledBy: 'ax-e-model-label', field: 'model', disabled: ro }) }) };
   },

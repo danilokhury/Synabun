@@ -14,6 +14,7 @@ import { skillFoldersHTML, wireSkillFolders, refreshSkillChips, chipState, insta
 import { RULES_HOST_LABELS, describeRulesHost, describeRulesInstall, describeRulesInstallAll } from './settings/settings-rules.js';
 import { readUserContextResponse, describeUserContext, describeUserContextSaveFailure } from './settings/settings-user-context.js';
 import { readWorkerGuardResponse, describeWorkerGuard, describeWorkerGuardSaveFailure } from './settings/settings-worker-guard.js';
+import { askWorkerSandboxOff } from './worker-sandbox.js';
 import { readOwnerAccessResponse, describeOwnerAccess, describeOwnerAccessSaveFailure } from './settings/settings-browser-owner-access.js';
 import { CLAUDE_HOOK_ROWS, readClaudeHooksResponse, describeClaudeHooks, describeClaudeHooksSaveFailure } from './settings/settings-claude-hooks.js';
 import { masterView, masterRequests, countTools } from './settings/settings-tool-permissions.js';
@@ -35,6 +36,7 @@ export { loadIfaceConfig, saveIfaceConfig, applyIfaceConfig, restoreInterfaceCon
 setCliInstallTranslator((key, params) => kit.tx(`cliInstall.${key}`, params));
 import { setGitBashTranslator } from './git-bash-view.js';
 import { gitBashRowHtml, wireGitBashRow } from './ui-git-bash.js';
+import { cliCompatRowsHtml, wireCliCompatRows } from './ui-cli-compat.js';
 setGitBashTranslator((key, params) => kit.tx(`gitBash.${key}`, params));
 import { initI18n, isReady as i18nReady, SUPPORTED_LOCALES, LOCALE_NAMES, SYSTEM_LOCALE, getLocale, getLocaleChoice, setLocaleChoice, getSystemLocale, englishTranslator, loadEnglishTranslator } from './i18n.js';
 import { wireSettingsShell, wireSettingsSearch, collectSearchRows, revealSettingsTarget, followSettingsTarget, onSettingsTakeover, applyStoredSections, storeSectionState } from './settings/settings-shell.js';
@@ -1030,7 +1032,7 @@ function buildTerminalTab(cliConfig) {
           <p class="stg-help">${kit.th('settings.redesign.terminal.pathsIntro', { code: '<code class="stg-code">wsl</code>' })}</p>
           ${kit.help('CLI002', { forId: 'cli-paths-detect' })}
           ${cliProfiles.map(pathRow).join('')}
-          ${gitBashRowHtml()}
+          ${gitBashRowHtml()}${cliCompatRowsHtml()}
           <button type="button" class="stg-action-btn stg-save-btn" id="cli-paths-save" ${kit.inv('CLI006')} aria-describedby="cli-paths-save-help">
             ${kit.L('CLI006')}
           </button>
@@ -1086,6 +1088,7 @@ function buildMcpTab() {
                 <div class="stg-mcp-section-header">${m('externalServers')}</div>
                 <div class="stg-help" style="margin-top:0">${m('externalServersHelp')}</div>
               </div>
+              <div class="stg-help" id="stg-mcp-ext-approval">${m('externalServersApproval')}</div>
               <div id="stg-mcp-ext-servers" class="stg-mcp-servers-list"></div>
             </div>`,
           })}
@@ -5297,6 +5300,8 @@ async function openSettingsModalNow(options = {}) {
     });
     // Windows: the Git Bash every Claude Code SynaBun starts gets (ui-git-bash.js; hidden on macOS and Linux).
     wireGitBashRow(overlay.querySelector('#cli-git-bash'));
+    // Whether the installed Codex and OpenCode passed SynaBun's check after their last update (ui-cli-compat.js).
+    wireCliCompatRows(overlay.querySelector('#cli-compat-rows'));
     overlay.querySelector('#cli-path-diagnostics')?.addEventListener('click', async () => {
       try {
         const response = await fetch('/api/cli/path');
@@ -5725,11 +5730,26 @@ async function openSettingsModalNow(options = {}) {
       if (detail) detail.textContent = option?.help || '';
     };
     let saves = Promise.resolve();
-    input?.addEventListener('change', () => {
+    let waiting = 0;   // saves not answered yet: the dropdown shows the pick, not what another window said meanwhile
+    let asking = false;
+    input?.addEventListener('change', async () => {
       if (workerGuardReading.state !== 'ready') return;
       const mode = String(input.value || '');
-      if (!mode || mode === workerGuardReading.mode) { showMode(workerGuardReading.mode); return; }
+      if (!mode || (mode === workerGuardReading.mode && !waiting)) { showMode(workerGuardReading.mode); return; }
       setStatus('');
+      // Off is asked first, in the words of the Assistant's toggle (worker-sandbox.js). The dropdown stays on what
+      // is saved until the owner says yes.
+      if (mode === 'off') {
+        showMode(workerGuardReading.mode);
+        if (asking) return;
+        asking = true;
+        let agreed = false;
+        try { agreed = await askWorkerSandboxOff({ tr: (key, _fallback, params) => { const text = kit.tx(key, params); return text === key ? null : text; } }); }
+        catch (err) { setStatus(describeWorkerGuardSaveFailure({ status: 0, error: err?.message, mode }, { tx: kit.tx })); }
+        asking = false;
+        if (!agreed || !overlay.isConnected || (workerGuardReading.mode === 'off' && !waiting)) return;
+      }
+      waiting += 1;
       showMode(mode);
       if (dd) dd.style.opacity = '0.4';
       saves = saves.then(async () => {
@@ -5743,11 +5763,24 @@ async function openSettingsModalNow(options = {}) {
         } catch (err) {
           failure = { status: 0, error: err?.message };
         }
-        if (dd) dd.style.opacity = '';
-        showMode(workerGuardReading.mode);
+        waiting -= 1;
+        if (!waiting) {
+          if (dd) dd.style.opacity = '';
+          showMode(workerGuardReading.mode);
+        }
         if (failure) setStatus(describeWorkerGuardSaveFailure({ ...failure, mode }, { tx: kit.tx }));
+        // The Assistant's toggle in this window follows even while the sync socket is away.
+        else emit('sync:agents:worker-guard-changed', { mode: workerGuardReading.mode });
       });
     });
+    // Changed by the Assistant's toggle or in another window: this one follows.
+    const offWorkerGuardSync = on('sync:agents:worker-guard-changed', (msg) => {
+      if (waiting || workerGuardReading.state !== 'ready' || !workerGuardReading.modes.includes(msg?.mode)) return;
+      workerGuardReading = { ...workerGuardReading, mode: msg.mode };
+      setStatus('');
+      showMode(msg.mode);
+    });
+    overlay.addEventListener('settings-close', () => offWorkerGuardSync(), { once: true });
   }
   // The switch moves at once and follows the server's answer: the stored settings when the save went through,
   // back where it was (with the reason next to the switches) when it did not. Saves go one after the other, in
@@ -9460,7 +9493,7 @@ async function openSettingsModalNow(options = {}) {
                 <span class="stg-mx-ext-name">${esc(name)}</span>
                 <span class="stg-mx-ext-type">${esc(info.type || '?')}</span>
               </div>
-              <div class="stg-mx-ext-sub">${esc(toolWord('agentAccessHelp'))}</div>
+              <div class="stg-mx-ext-sub" data-agent-help>${esc(toolWord(Object.hasOwn(_mcpRegistry.agentAccess || {}, name) ? 'agentAccessHelp' : 'agentAccessDefault'))}</div>
             </div>
             ${info.discovered ? '' : `<button class="stg-mx-srv-del stg-mx-ext-remove" ${kit.inv('MCP004')} data-server="${esc(name)}" title="${kit.te('settings.redesign.mcp.removeServer')}">\u00d7</button>`}
           </div>
@@ -9472,19 +9505,21 @@ async function openSettingsModalNow(options = {}) {
 
       el.querySelectorAll('[data-agent-server]').forEach(input => {
         input.addEventListener('click', async () => {
+          if (input.getAttribute('aria-busy') === 'true') return;
           const enabled = input.getAttribute('aria-checked') !== 'true';
-          input.disabled = true;
+          input.setAttribute('aria-busy', 'true');
           try {
             const response = await fetch(`/api/mcp/registry/agent-access/${encodeURIComponent(input.dataset.agentServer)}`, {
               method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }),
             });
             const result = await response.json();
             if (!response.ok || !result.ok) throw new Error(result.error || toolWord('saveFailed'));
-            _mcpRegistry.agentAccess = result.agentAccess;
+            _mcpRegistry.agentAccess = { ..._mcpRegistry.agentAccess, [input.dataset.agentServer]: result.agentAccess[input.dataset.agentServer] };
+            input.closest('.stg-mx-ext-row').querySelector('[data-agent-help]').textContent = toolWord('agentAccessHelp');
             input.classList.toggle('on', enabled);
             input.setAttribute('aria-checked', String(enabled));
           } catch (error) { showCCToast(error.message || toolWord('saveFailed')); }
-          finally { input.disabled = false; }
+          finally { input.removeAttribute('aria-busy'); }
         });
       });
 

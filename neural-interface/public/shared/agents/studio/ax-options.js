@@ -40,7 +40,7 @@ export const multiValue = (value) => text(value).split(',').map((item) => item.t
  * provider's default (no model named); a model that is unavailable is listed disabled; a saved one that is not in
  * the list is kept as written.
  */
-export function modelEntries(rows, selected, { defaultLabel = 'Default', savedLabel = (id) => id, unavailableWord = '' } = {}) {
+export function modelEntries(rows, selected, { defaultLabel = 'Default', savedLabel = (id) => id, unavailableWord = '', savedUnavailable = false } = {}) {
   const list = (Array.isArray(rows) ? rows : []).filter((row) => row && typeof row.id === 'string' && row.id);
   const valueOf = (row) => text(row.selector) || row.id;
   const out = [{ value: '', label: defaultLabel, selected: !selected }];
@@ -52,7 +52,11 @@ export function modelEntries(rows, selected, { defaultLabel = 'Default', savedLa
     const off = row.status === 'unavailable';
     out.push({ value, label: text(row.label) || row.id, selected: !!selected && (selected === value || selected === row.id), disabled: off && selected !== value && selected !== row.id, ...(off && unavailableWord ? { caption: unavailableWord } : (text(row.desc) ? { caption: row.desc } : {})) });
   }
-  if (selected && !out.some((entry) => entry.selected)) out.push({ value: selected, label: savedLabel(selected), selected: true });
+  // A saved model the catalog leaves out stays the shown value; one known to be unavailable (`savedUnavailable`: the
+  // user switched it off) is marked so, and shown, not offered.
+  if (selected && !out.some((entry) => entry.selected)) {
+    out.push({ value: selected, label: savedLabel(selected), selected: true, ...(savedUnavailable ? { disabled: true, ...(unavailableWord ? { caption: unavailableWord } : {}) } : {}) });
+  }
   return out;
 }
 

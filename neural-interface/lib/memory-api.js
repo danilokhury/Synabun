@@ -28,6 +28,7 @@ import { desktopAssistView, resetDesktopAssistCounters } from '../../mcp-server/
 import { runDesktopBench, recordDesktopBenchRun } from '../../mcp-server/dist/services/desktop-bench.js';
 import { backfillStatus, applyBackfillAction } from '../../mcp-server/dist/services/memory-judge-backfill.js';
 import { runBench, recordBenchRun, BENCH_SURFACES } from '../../mcp-server/dist/services/typesafe-bench.js';
+import { PROTECTED_IMPORTANCE } from '../../mcp-server/dist/services/importance-rule.js';
 
 // Whether this process was launched from a shell that exported the key. A
 // key saved through the settings page updates process.env too, so the two
@@ -63,6 +64,8 @@ export async function typesafeConfigView() {
     defaultTimeoutMs: cfg.defaultTimeoutMs, backfillConcurrency: cfg.backfillConcurrency,
     costPerMillionInput: cfg.costPerMillionInput, costPerMillionOutput: cfg.costPerMillionOutput,
     applyJudgedImportance: cfg.applyJudgedImportance, applyMinConfidence: cfg.applyMinConfidence,
+    // The rule this process runs with: scripts/restore-judged-importance.mjs writes only when the server answers it.
+    protectedImportance: PROTECTED_IMPORTANCE,
     benchRunAt: cfg.benchRunAt, bench: cfg.bench,
     browserAssist: browserAssistView(cfg),
     desktopAssist: desktopAssistView(cfg),

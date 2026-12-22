@@ -4,6 +4,8 @@
 // Mirrors api.js's jsonFetch: 403s raise `synabun:forbidden` so the guest
 // toast fires, every other failure throws an Error with the server message.
 
+import { acceptOpencodeVisibility } from '../ocp-hidden-models.js';
+
 async function jsonFetch(url, options = {}) {
   const res = await fetch(url, options);
   if (!res.ok) {
@@ -112,8 +114,14 @@ export async function stopAssistantBackgroundTask(sessionId, taskId) {
 
 // ── Catalog ──────────────────────────────────
 
-export function fetchAssistantCatalog({ force = false } = {}) {
-  return jsonFetch(`/api/assistant/catalog${force ? '?refresh=1' : ''}`);
+/** How long a menu waits for the catalog (its build asks every provider) before it falls back to the providers' own lists. */
+export const CATALOG_TIMEOUT_MS = 30_000;
+
+export async function fetchAssistantCatalog({ force = false, timeoutMs = CATALOG_TIMEOUT_MS } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error('timeout')), timeoutMs);
+  try { return await jsonFetch(`/api/assistant/catalog${force ? '?refresh=1' : ''}`, { signal: ctrl.signal }); }
+  finally { clearTimeout(timer); }
 }
 
 // ── Hidden models (Assistant → Models) ───────
@@ -124,8 +132,10 @@ export function getHiddenModelLists() {
 }
 
 /** PATCH { provider?, hide?: [], show?: [] } → { ok, providers, changed, applied }. 400 MODEL_UNKNOWN / MODEL_AMBIGUOUS throw with err.code. */
-export function patchHiddenModels(body) {
-  return jsonFetch('/api/assistant/hidden-models', jsonBody(body, 'PATCH'));
+export async function patchHiddenModels(body) {
+  const result = await jsonFetch('/api/assistant/hidden-models', jsonBody(body, 'PATCH'));
+  if (result.opencodeVisibility) acceptOpencodeVisibility(result);
+  return result;
 }
 
 /** Every catalog row, hidden ones included, with hidden: true|false (the Models manager). */
@@ -238,6 +248,15 @@ export function getAssistantSessionUsage(id) {
 
 export function patchAssistantSession(id, patch) {
   return jsonFetch(`/api/assistant/sessions/${enc(id)}`, jsonBody(patch, 'PATCH'));
+}
+
+export function getChatSummary(id) {
+  return jsonFetch(`/api/assistant/sessions/${enc(id)}/summary`);
+}
+
+/** The owner's corrections to the chat's summary; `revision`: of the ones that were shown (409 SUMMARY_CHANGED). */
+export function correctChatSummary(id, corrections, revision) {
+  return jsonFetch(`/api/assistant/sessions/${enc(id)}/summary`, jsonBody({ corrections, revision }, 'PUT'));
 }
 
 export function closeAssistantSession(id) {
@@ -399,6 +418,18 @@ export function setCodexWorkerAccount(accountId) {
 /** PUT { adminSandbox } → { ok, adminSandbox, providers }. Agents get 403 UI_ONLY. */
 export function setAdminSandbox(enabled) {
   return jsonFetch('/api/assistant/admin-sandbox', jsonBody({ adminSandbox: enabled === true }, 'PUT'));
+}
+
+// ── Worker sandbox (Protect workers: global, every worker the Assistant starts) ──
+
+/** GET → { ok, mode: 'enforce' | 'warn' | 'off', modes, defaultMode }. */
+export function getWorkerGuard() {
+  return jsonFetch('/api/assistant/worker-guard');
+}
+
+/** PUT { mode } → the same view. Agents get 403 UI_ONLY. */
+export function setWorkerGuard(mode) {
+  return jsonFetch('/api/assistant/worker-guard', jsonBody({ mode }, 'PUT'));
 }
 
 /** Remove one of an account's credentials: 'subscription' (Codex's own sign-out) or 'apiKey'. */

@@ -3538,7 +3538,7 @@
         },
         "aut061": {
           "label": "Proteger workers",
-          "help": "O que um worker que o Assistente despacha com capacidade somente leitura ou workspace pode tocar, no Claude Code, no Codex, no OpenCode e no Antigravity igualmente: escritas só dentro da pasta de trabalho, da pasta temporária e da sua própria pasta de rascunho; nunca em ~/.claude, ~/.codex, ~/.agents, ~/.config/opencode, ~/.gemini, ~/.synabun ou outro projeto; um worker somente leitura só executa comandos de leitura. A capacidade completa nunca é limitada."
+          "help": "O que um worker que o Assistente despacha com capacidade somente leitura ou workspace pode tocar, no Claude Code, no Codex, no OpenCode e no Antigravity igualmente: escritas só dentro da pasta de trabalho, da pasta temporária e da sua própria pasta de rascunho; nunca em ~/.claude, ~/.codex, ~/.agents, ~/.config/opencode, ~/.gemini, ~/.synabun ou outro projeto; um worker somente leitura só executa comandos de leitura. A capacidade completa nunca é limitada. O controle Sandbox dos agentes no painel do Assistente é esta mesma opção: ativado é Aplicar ou Só avisar."
         },
         "edt001": {
           "label": "Sugerir código enquanto digito",
@@ -4683,6 +4683,7 @@
         "noteBody": "OpenCode e Antigravity carregam os grupos selecionados. Claude Code e Codex acessam todas as ferramentas do SynaBun sob demanda.",
         "externalServers": "Seus outros servidores MCP",
         "externalServersHelp": "Aplica-se a workers e automações do Codex, OpenCode e Claude, incluindo FleetView, e ao seletor de ferramentas do OpenCode. Outras sessões controladas por você mantêm seus servidores.",
+        "externalServersApproval": "No modo Padrão do Assistente, cada chamada a um servidor externo ainda pergunta a você. Permitir só dispensa o cartão em Aceitar automaticamente ou Ignorar permissões, e nunca com o Codex. Negar sempre prevalece.",
         "installedHelp": "Todos os servidores de ferramentas de terceiros registrados no Claude Code, OpenCode, Codex, Antigravity ou SynaBun. Os grupos de ferramentas do SynaBun não são listados aqui.",
         "plugins": "Plugins do Claude Code",
         "pluginsHelp": "Plugins instalados de repositórios do GitHub com uma pasta .claude-plugin. São vinculados em ~/.claude/plugins.",
@@ -4891,6 +4892,13 @@
         }
       },
       "skills": {
+        "broker": {
+          "title": "Habilidades para agentes",
+          "help": "Permita que o Assistente e os agentes carreguem estas habilidades. Cada opção vale para todas as cópias com o mesmo nome.",
+          "loading": "Carregando habilidades…",
+          "empty": "Nenhuma habilidade instalada.",
+          "error": "Não foi possível atualizar o acesso. Feche e reabra esta seção para tentar novamente."
+        },
         "installFor": "Instalar /{skill} para {assistant}",
         "targets": "Assistentes que têm /{skill}",
         "none": "Nenhuma skill registrada.",
@@ -5083,7 +5091,7 @@
           "modeHelp": {
             "enforce": "Uma chamada fora da capacidade é recusada, com o motivo na transcrição da execução. No macOS, os workers do Claude Code e do OpenCode rodam ainda dentro de um sandbox do SO (Seatbelt) que bloqueia a porta de controle do próprio SynaBun, então nada que executem a alcança; um worker Codex contido roda com a rede do shell desligada (sem internet — a rede do sandbox do Codex é tudo ou nada). Fora do macOS vale a proteção em código, sem o sandbox do SO. Claude Code: um hook em cada chamada de ferramenta. Codex: o seu sandbox, sem a pasta-mãe. OpenCode: regras na configuração da execução, cada pergunta respondida pela política.",
             "warn": "Nada novo é recusado e nenhum sandbox do SO é aplicado. O Claude Code mantém a lista de ferramentas de somente leitura de antes (sem shell em somente leitura); o Codex mantém o seu sandbox e a internet como antes (a pasta-mãe gravável em workspace); o OpenCode responde \"uma vez\" a cada pergunta. Cada chamada que Aplicar recusaria — e a internet que ele cortaria de um worker Codex — é anotada na transcrição da execução.",
-            "off": "A capacidade é só instrução, como antes desta opção: o Codex mantém o seu sandbox (a pasta-mãe gravável), o Claude Code e o OpenCode não são contidos."
+            "off": "Nenhum sandbox em nenhum provedor: os workers podem ler e alterar qualquer arquivo que a sua conta de usuário pode, incluindo chaves e os dados do próprio SynaBun, e acessar serviços locais deste computador. Tarefas que precisam desse acesso podem rodar em um worker, e não só na conversa. Execuções definidas como somente leitura continuam somente leitura. O SynaBun pergunta antes de desligar."
           },
           "applies": "Vale para workers iniciados a partir de agora; um worker em execução mantém o modo com que começou.",
           "sandboxFallback": "O Proteger workers não conseguiu aplicar o sandbox do macOS a esta execução ({reason}); a proteção interna está ativa.",
@@ -5407,7 +5415,7 @@
         "lastBenchNever": "Último teste de precisão: nunca",
         "applyJudgedImportanceToMemories": "Aplicar importância avaliada às memórias",
         "offByDefaultMaintenanceRecordsJev": "Desativado por padrão. A manutenção registra a importância do Jev junto da atribuída pelo autor, mas nunca a grava em",
-        "untilThisIsOnLockedUntil": "até ativar. Bloqueado até o teste de importância ser executado e revisado; o teste de 2026-09-19 recomenda manter desativado (valores avaliados ficam 2–3 pontos abaixo dos registrados pelos loops).",
+        "untilThisIsOnLockedUntil": "até ativar. Mesmo ativado, pode aumentar qualquer memória, mas nunca diminui uma com 8 ou mais. Bloqueado até o teste de importância ser executado e revisado; o teste de 2026-09-19 recomenda manter desativado (valores avaliados ficam 2–3 pontos abaixo dos registrados pelos loops).",
         "jevAdvisesTheBrowserToolsIt": "O Jev orienta as ferramentas do navegador; nunca as controla. Após",
         "itSaysWhetherThePageIs": "informa se a página está utilizável, ainda carregando, bloqueada por login, verificação ou consentimento, com erro ou de fato vazia. Com um snapshot",
         "orAFailedSelectorS": "ou o",
@@ -5681,7 +5689,7 @@
         "safeAutoHealIsOffAdvice": "Autocorreção segura desativada. A orientação continua.",
         "pressByIntentIsOnOne": "Acionamento por intenção ativado: um acionamento protegido de controle de baixo risco quando solicitado pela intenção.",
         "pressByIntentIsOffAdvice": "Acionamento por intenção desativado. A orientação continua.",
-        "judgedImportanceWillBeAppliedBy": "A importância avaliada será aplicada pela manutenção a partir de agora.",
+        "judgedImportanceWillBeAppliedBy": "A importância avaliada será aplicada pela manutenção a partir de agora. Memórias com 8 ou mais nunca são diminuídas.",
         "judgedImportanceStaysRecordedOnly": "A importância avaliada continua apenas registrada.",
         "categoryCheck": "Verificação de categoria: {error}",
         "memoryMoved": "Memória movida.",
@@ -8056,6 +8064,7 @@
         "loadingModels": "Carregando modelos…",
         "noModels": "Nenhum modelo disponível",
         "catalogError": "Não foi possível carregar os modelos",
+        "modelUnavailable": "{target} (indisponível — escolha outro)",
         "catalogErrorHint": "Não foi possível carregar o catálogo de modelos. Recarregue a página para escolher um provedor e um modelo.",
         "addRuntime": "Comparar em outro runtime",
         "removeRuntime": "Remover este runtime",
@@ -8428,6 +8437,7 @@
         "sealed": "Os casos reservados só rodam numa verificação final.",
         "codex": "O Codex só roda uma versão depois que você a permitir aqui.",
         "runtimeModelRequired": "Escolha um provedor e um modelo para cada runtime antes de rodar. Nenhum modelo é escolhido automaticamente.",
+        "modelSwitchedOff": "Um modelo escolhido está desligado em Configurações → OpenCode. Escolha outro modelo antes de rodar.",
         "graderCodexNotAllowed": "O Codex não pode avaliar esta versão enquanto você não permitir. Use “Permitir o Codex nesta versão” acima ou escolha outro modelo avaliador.",
         "allowCodexAction": "Ir para “Permitir o Codex nesta versão”",
         "graderChoiceRequired": "Nenhum avaliador utilizável está definido na sua rota de Revisão. Escolha um modelo avaliador em Configuração da execução ou salve uma rota de Revisão primeiro.",
@@ -9423,7 +9433,9 @@
           "draftsOnOnly": "Aqui o rascunho roda em {providers}. O worker fica preso à pasta de rascunho: não escreve em nenhum outro lugar e não tem web nem ferramentas MCP.",
           "providerUnavailable": "{provider}: {reason}",
           "providerOff": "{provider}: indisponível agora ({reason})",
-          "providerOffPlain": "{provider}: indisponível agora"
+          "providerOffPlain": "{provider}: indisponível agora",
+          "modelUnavailable": "{target} (indisponível — escolha outro)",
+          "modelSwitchedOff": "Esse modelo está desligado em Configurações → OpenCode. Escolha outro modelo para o rascunho."
         },
         "problem": {
           "prompt": "Descreva a skill ou adicione uma fonte.",
@@ -11971,6 +11983,39 @@
       "done": "concluídos",
       "error": "erro"
     },
+    "summary": {
+      "title": "Continuado a partir de um resumo",
+      "why": {
+        "late": "depois de uma pausa",
+        "account": "outra conta",
+        "move": "{from} → {to}"
+      },
+      "about": "Uma nova sessão começou aqui com este resumo e as mensagens mais recentes. A conversa inteira continua guardada, e o modelo pode pesquisá-la.",
+      "version": "Versão {version} · até a mensagem {covered} · {time}",
+      "startedFrom": "Esta sessão começou com a versão {version}. Abaixo está o resumo como ele está agora.",
+      "none": "Não há resumo desta conversa agora.",
+      "loading": "Lendo o resumo…",
+      "failed": "Não foi possível ler o resumo: {error}",
+      "goal": "Objetivo",
+      "rules": "Suas regras e decisões, palavra por palavra",
+      "rulesOrder": "Mais recentes primeiro. Se duas divergirem, vale a mais nova.",
+      "replaced": "Substituída depois",
+      "open": "Ainda em aberto",
+      "state": "Situação",
+      "tried": "Tentado sem sucesso",
+      "files": "Arquivos alterados",
+      "corrections": "Suas correções",
+      "correctionsHint": "Suas palavras ficam como você as escreve, e nenhuma atualização as altera. Elas valem mais que o resumo. O modelo as recebe com a sua próxima mensagem.",
+      "write": "Escrever uma correção",
+      "edit": "Editar",
+      "save": "Salvar",
+      "cancel": "Cancelar",
+      "saving": "Salvando…",
+      "saved": "Salvo.",
+      "saveFailed": "Não foi salvo: {error}",
+      "changed": "Não foi salvo: suas correções foram alteradas em outra janela. Agora elas dizem: “{text}”. Salve de novo para trocá-las pelas suas.",
+      "changedEmpty": "Não foi salvo: suas correções foram removidas em outra janela. Salve de novo para manter as suas."
+    },
     "automation": {
       "title": "Automação",
       "sum": {
@@ -12391,6 +12436,7 @@
       "modelDefault": "Modelo padrão",
       "modelCustom": "ID de modelo personalizado…",
       "modelDisabled": "{model} está desativado na lista de Modelos do Assistente.",
+      "opencodeUnavailable": "Modelos indisponíveis: o SynaBun não conseguiu ler quais estão desativados. Abra de novo para tentar outra vez.",
       "modelFallback": "{from} está desativado na lista de Modelos do Assistente — iniciado em {to}.",
       "providerFallback": "Todos os modelos de {provider} estão desativados na lista de Modelos do Assistente — iniciado em {to}.",
       "default": "padrão",
@@ -12431,7 +12477,7 @@
       "asAccount": "como {account}",
       "projectHome": "Início",
       "projectNoneTip": "Projeto de trabalho: pasta pessoal",
-      "newConversation": "inicia uma nova conversa",
+      "newConversation": "continua em uma nova sessão",
       "vision": "visão",
       "imageOut": "gera imagens",
       "videoOut": "gera vídeo",
@@ -12485,6 +12531,29 @@
         "pair": "2 workers em tarefas de código, complexas, pesquisa ou revisão. Menos só com justificativa.",
         "team": "4 workers em tarefas de código, complexas, pesquisa ou revisão. Menos só com justificativa.",
         "swarm": "6 workers em tarefas de código, complexas, pesquisa ou revisão. Menos só com justificativa."
+      }
+    },
+    "workerSandbox": {
+      "label": "Sandbox dos agentes",
+      "short": "Sandbox",
+      "shortOff": "Sandbox desativado",
+      "on": "Ativado",
+      "warn": "Ativado, só avisa",
+      "off": "Desativado",
+      "tipOn": "Os agentes despachados ficam limitados ao que a tarefa permite.",
+      "tipWarn": "Nada é bloqueado. O que o sandbox bloquearia é anotado em cada execução.",
+      "tipOff": "Os agentes despachados podem ler e alterar qualquer arquivo que a sua conta de usuário pode.",
+      "statusOn": "Sandbox dos agentes: ativado. Vale para novas execuções.",
+      "statusOff": "Sandbox dos agentes: desativado. Novas execuções em todos os provedores ficam sem sandbox até você ativá-lo de novo.",
+      "saveFailed": "O sandbox dos agentes não foi alterado: {reason}",
+      "noAnswer": "O SynaBun não respondeu. O servidor está em execução?",
+      "confirm": {
+        "title": "Desativar o sandbox dos agentes?",
+        "access": "Os agentes despachados poderão ler e alterar qualquer arquivo que a sua conta de usuário pode, incluindo chaves e os dados do próprio SynaBun, e acessar serviços locais deste computador.",
+        "misuse": "Uma página da web ou um arquivo malicioso lido por um agente pode se aproveitar desse acesso.",
+        "scope": "Vale para novas execuções em todos os provedores até você ativar o sandbox de novo. Execuções definidas como somente leitura continuam somente leitura.",
+        "confirm": "Desativar sandbox",
+        "cancel": "Cancelar"
       }
     },
     "adminSandbox": {
@@ -12835,7 +12904,7 @@
         "here": "Aqui",
         "dispatch": "Agente",
         "hereDesc": "Roda nesta conversa.",
-        "hostOnly": "Esta tarefa precisa de acesso ao host nesta conversa.",
+        "hostOnly": "O sandbox dos agentes mantém esta tarefa aqui: ela precisa de um acesso que o sandbox bloqueia. Para um agente executá-la, desative o sandbox no controle Sandbox dos agentes.",
         "dispatchDesc": "Um agente executa; o resultado volta aqui.",
         "workerOnly": "{taskClass} sempre roda em um agente.",
         "noWorker": "Nenhum modelo de agente pode executar esta tarefa.",
@@ -12852,6 +12921,8 @@
       "runDispatch": "Enviar ao agente",
       "keysSides": "← → Aqui ou Agente · 1–9 escolher · Enter executar · Esc cancelar",
       "otherHereTitle": "Continuar aqui em outro modelo",
+      "hostAccess": "O sandbox dos agentes está desativado: um agente vai executar isto sem sandbox.",
+      "sandboxOnAgain": "O sandbox dos agentes foi ativado de novo, então um agente não pode executar isto. Execute aqui ou desative o sandbox.",
       "computerNote": "Pedido pelo WhatsApp: no celular, um sim para “{option}” também permite que o assistente controle este Mac nesta tarefa. Aprovado aqui, só decide onde a tarefa roda; o celular é então perguntado sobre o Mac.",
       "task": "tarefa",
       "state": {
@@ -14382,6 +14453,10 @@
     "errorUnknown": "O download não terminou.",
     "errorRequest": "O SynaBun não respondeu: {message}"
   },
+  "automationStudio": {
+    "modelOff": "{model} está desligado na lista de Modelos do Assistente — escolha outro modelo",
+    "allModelsOff": "Todos os modelos estão desligados na lista de Modelos do Assistente"
+  },
   "automationApproval": {
     "account": {
       "unknown": "A conta em que roda não é conhecida.",
@@ -14626,6 +14701,17 @@
       "switchLabel": "Executar {name} no cronograma",
       "pause": "Pausar",
       "resume": "Retomar"
+    },
+    "modelOff": {
+      "flag": "Modelo desligado: {model}",
+      "title": "{model} está desligado {place}.",
+      "runs": "Este agendamento continua rodando nele.",
+      "runsWhenActive": "Este agendamento está pausado; quando estiver ativo de novo, roda nele.",
+      "fixOwn": "Escolha outro modelo aqui ou ative-o de novo lá.",
+      "fixGroup": "Ele vem do grupo “{name}”: escolha outro modelo aqui ou nesse grupo, ou ative-o de novo lá.",
+      "fixTemplate": "Ele vem da automação “{name}”: escolha outro modelo aqui ou nessa automação, ou ative-o de novo lá.",
+      "placeAssistant": "na lista de Modelos do Assistente",
+      "placeOpencode": "em Configurações → OpenCode"
     },
     "detail": {
       "runs": "Execuções",
@@ -15044,6 +15130,36 @@
     "profileById": "perfil {id}",
     "dismiss": "Dispensar"
   },
+  "cliCompat": {
+    "label": "Uma ferramenta de linha de comando parou de funcionar com o SynaBun depois de uma atualização",
+    "title": "O {tool} {version} não funciona com este SynaBun.",
+    "titleNoVersion": "O {tool} instalado não funciona com este SynaBun.",
+    "held": "Nada novo começa nele até que passe na verificação. O que já está em execução continua, e as listas de modelos mostram o que a última versão que funcionava informou.",
+    "errorTitle": "O que a verificação encontrou",
+    "fixTitle": "Como voltar",
+    "fixCommands": "Para voltar ao {tool} {version}, que passou na verificação (instalado com {method}), execute em um terminal:",
+    "fixNone": "Não há registro de um {tool} anterior que tenha passado na verificação. Instale uma versão anterior ou escolha outro {tool} em Configurações → Caminhos dos executáveis.",
+    "recheck": "Verificar de novo",
+    "checking": "Verificando…",
+    "dismiss": "Dispensar",
+    "banner": "O {tool} {version} parou de funcionar com o SynaBun depois de uma atualização. Novas execuções nele são recusadas; Configurações → Caminhos dos executáveis mostra como voltar.",
+    "bannerNoVersion": "O {tool} parou de funcionar com o SynaBun depois de uma atualização. Novas execuções nele são recusadas; Configurações → Caminhos dos executáveis mostra como voltar.",
+    "rowLabel": "Verificação do {tool}",
+    "badgePass": "Funciona",
+    "badgeFail": "Não funciona",
+    "badgeChecking": "Verificando",
+    "badgeUnknown": "Ainda não verificado",
+    "badgeOff": "Desligada",
+    "rowPass": "O {tool} {version} passou na verificação em {date} às {time}.",
+    "rowPassToday": "O {tool} {version} passou na verificação hoje às {time}.",
+    "rowFail": "O {tool} {version} não passou na verificação: {error}",
+    "rowChecking": "Iniciando o {tool} em uma pasta descartável para ver se ele ainda funciona com o SynaBun.",
+    "rowUnknown": "O {tool} ainda não foi verificado. Ele é verificado quando o arquivo dele muda e quando você pede.",
+    "rowOff": "A verificação depois de uma atualização está desligada (SYNABUN_CLI_COMPAT=off).",
+    "rowWarning": "Passou com uma observação: {warning}",
+    "rowHelp": "Depois de cada atualização da ferramenta, o SynaBun a inicia uma vez do jeito que faz no trabalho de verdade, em uma pasta descartável e sem conta, e só passa para a versão nova quando isso funciona.",
+    "errorRequest": "Não foi possível pedir a verificação: {message}"
+  },
   "ownerAuthority": {
     "peerUnavailable": "O SynaBun não conseguiu verificar qual programa enviou isto ({reason}), então se recusou a agir como o dono. Recarregue a página para tentar de novo. Se continuar acontecendo, inicie o SynaBun fora de qualquer sandbox, ou desative esta verificação com SYNABUN_PEER_IDENTITY=off em ~/.synabun/.env e reinicie o SynaBun.",
     "proxyRefused": "Seu navegador chega ao SynaBun por meio de {name} (pid {pid}), um proxy ou relay, então o SynaBun não consegue confirmar que é você e recusou isto. Deixe o navegador se conectar diretamente: adicione localhost e 127.0.0.1 à lista de exceções do proxy (macOS: Ajustes do Sistema › Rede › sua rede › Detalhes › Proxies › Ignorar as configurações de proxy para estes Hosts e Domínios; ou a lista do app de proxy ou da extensão do navegador), ou desative o proxy para o SynaBun e recarregue a página."
@@ -15088,7 +15204,8 @@
     "future": "Vale para novos ambientes de execução. Sessões em andamento mantêm suas próprias ferramentas.",
     "servers": "Seus outros servidores MCP",
     "agentAccess": "Agentes podem usá-lo",
-    "agentAccessHelp": "Aplica-se a workers e automações do Codex, OpenCode e Claude, incluindo FleetView, e ao seletor de ferramentas do OpenCode. Outras sessões controladas por você mantêm seus servidores.",
+    "agentAccessDefault": "Disponível para tarefas. O Assistente usa suas próprias configurações. Desative para bloquear o acesso ou desative e reative para incluir o servidor nas próximas sessões do Assistente.",
+    "agentAccessHelp": "Desative para bloquear este servidor para o Assistente, agentes e automações. Ative para incluí-lo em uma nova sessão do Assistente. Cada agente ainda precisa de autorização na tarefa. Os painéis comuns mantêm suas configurações.",
     "loadFailed": "Não foi possível carregar o catálogo de ferramentas. Tente novamente.",
     "saveFailed": "Não foi possível salvar a lista de ferramentas. Tente novamente.",
     "saved": "Ferramentas padrão salvas.",

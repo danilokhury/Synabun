@@ -1,3 +1,4 @@
+import { skillChoices } from './skills/broker.js';
 import { retainExternalRefs } from './mcp-external-servers.js';
 import { readStoredToolListRecord } from './tool-lists.js';
 // ═══════════════════════════════════════════
@@ -33,12 +34,12 @@ import {
 import { MAX_RESUMES, clockTime, endOrphanProcess, endProcessTree, findClaudeTranscript, isInside, isMissingConversationError, readCostState, resumeRefusal } from './worker-resume.js';
 import { mayEndSuspendedRun, stampStopProvenance, systemStopProvenance } from './worker-stop.js';
 import { OPENCODE_RETRY_EVENT, formatOpenCodeRetryNote, normalizeCapability, normalizePermissionPolicy } from './native-loop-providers.js';
-import { WORKER_GUARD_DEFAULT, describeConfinementEvent, normalizeWorkerGuardMode } from './worker-confinement.js';
+import { WORKER_GUARD_DEFAULT, describeConfinementEvent, workerRunGuardMode } from './worker-confinement.js';
 import { draftConfinementSupport } from './skills/draft-confinement.js';
 import { EVAL_CONFINEMENT, EVAL_ROLES, evalConfinementSupport } from './skills/eval-confinement.js';
 import { initOf as evalInitOf, toolCallsOf as evalToolCallsOf } from './skills/eval-trace.js';
 import { contextVariantOf, defaultIsHidden, defaultModelRow, findModel, hiddenListUnknown, hiddenListUnknownError, hiddenModelId, providerAllHidden, providerEmpty, rowMakes } from './assistant-catalog.js';
-import { TASK_CLASS_META, classPlaybook, collectedMedia, describeTarget, designFit, requiredOutput, requiresVision, runContract } from './assistant-router.js';
+import { HOST_SANDBOX_ON_CODE, HOST_SANDBOX_ON_TEXT, TASK_CLASS_META, classPlaybook, collectedMedia, describeTarget, designFit, requiredOutput, requiresVision, runContract } from './assistant-router.js';
 import { MAX_MEDIA_BYTES, MAX_RUN_MEDIA_BYTES, copyRunMedia, mediaType, mediaUrl, servableRunMedia } from './assistant-media.js';
 import { loadPlaybook } from './assistant-playbooks.js';
 import { loadStyleGuideForRun } from './style-guide/store.js';
@@ -426,6 +427,7 @@ function parseJsonObject(text) {
  */
 export function createAssistantDispatcher({
   getRuntime,
+  skillBroker = null,
   resolveExternalTools = () => ({ names: [], disabled: [] }),
   dataDir,
   loopDir = null,
@@ -496,6 +498,9 @@ export function createAssistantDispatcher({
   brainSpend = () => 0,
   brainSpendByProvider = null,
   pricing = null,
+  // cli-compat (lib/cli-compat/monitor.js beforeSpawn): what a new run on `provider` is told when that provider's CLI
+  // was updated to a version that failed SynaBun's check: null (go ahead), or { code, message, version, rollback }.
+  cliGate = () => null,
   // The session budget (assistant-budget-planner.js createBudgetPlanner): the setting, each
   // session's provider shares, the checkpoints that divide what is left again. Without one the
   // dispatcher keeps a planner of its own on the default budget ($25, no Jev).
@@ -1034,7 +1039,14 @@ export function createAssistantDispatcher({
     const conflict = browserSettingsConflict(spec, provider);
     if (conflict) throw new DispatchError('BROWSER_SETTINGS_CONFLICT', conflict, { status: 400 });
     const selection = dispatchTools({ ...spec, taskClass, provider });
-    const externalServers = resolveExternalTools({ ...spec, provider }, selection.servers);
+    if (selection.servers.length) {
+      for (const [key, normalized] of [['permissionPolicy', permissionPolicy], ['capability', capability]]) {
+        const value = spec[key];
+        if (value != null && (typeof value !== 'string' || value.trim().toLowerCase() !== normalized)) {
+          throw new DispatchError('INVALID_MCP_AUTHORITY', 'Invalid worker ' + key + ' for external MCP access.');
+        }
+      }
+    }
     const usesBrowser = spec.usesBrowser === true || selection.groups.some(isBrowserGroup);
     const usesComputer = spec.usesComputer === true || spec.usesComputer === 'true';
     const tags = Array.isArray(spec.tags) ? spec.tags.map((tag) => String(tag).trim()).filter(Boolean).slice(0, 10) : [];
@@ -1045,6 +1057,16 @@ export function createAssistantDispatcher({
     }
     if ((usesBrowser || usesComputer) && capability === 'full' && !tags.includes('user-authorized-full')) {
       throw new DispatchError('QUARANTINE_VIOLATION', `${usesComputer ? 'Computer-use' : 'Browser-reading'} runs must use capability "read-only" or "workspace" unless tagged "user-authorized-full" by explicit user request.`);
+    }
+    // cli-compat: this provider's CLI was updated to a version that failed SynaBun's check. Nothing new is started
+    // on it, and the refusal says which version, what the CLI said and the command that goes back. (A check that is
+    // still running, or that could not run, refuses nothing.)
+    let cliRefusal = null;
+    try { cliRefusal = cliGate(provider) || null; } catch { cliRefusal = null; }
+    if (cliRefusal) {
+      throw new DispatchError(cliRefusal.code || 'CLI_UPDATE_INCOMPATIBLE', cliRefusal.message || `${provider} cannot be started: its CLI failed SynaBun's check after an update.`, {
+        status: 409, provider, cliVersion: cliRefusal.version || null, rollback: cliRefusal.rollback || null,
+      });
     }
     // A skill-drafting run (lib/skills/creation.js): held to its folder by lib/skills/draft-confinement.js, each
     // provider the way it can (draftConfinementSupport); one that cannot is refused, never started unconfined.
@@ -1131,6 +1153,12 @@ export function createAssistantDispatcher({
       if (unusable) throw new DispatchError('ACCOUNT_SIGNED_OUT', unusable);
       if (claudeAccount.id === 'default') claudeAccount = null;
     }
+    const selectedAccount = {
+      accountId: provider === 'codex' ? (codexAccount?.id || 'default') : provider === 'claude-code' ? (claudeAccount?.id || 'default') : null,
+      codexHome: codexAccount ? (codexAccount.home || CODEX_DEFAULT_HOME) : null,
+      claudeConfigDir: claudeAccount ? (claudeAccounts?.homeFor?.(claudeAccount.id) || null) : null,
+    };
+    const externalServers = resolveExternalTools({ ...spec, provider, cwd, ...selectedAccount }, selection.servers);
     const askedMinutes = Number(spec.maxMinutes) || limits.defaultMaxMinutes;
     const maxMinutes = Math.max(MIN_MAX_MINUTES, Math.min(askedMinutes, limits.maxMaxMinutes));
     // A configured default (assistant-config.json limits.defaultMaxMinutes) under the minimum is raised the same way, with its own note.
@@ -1153,12 +1181,11 @@ export function createAssistantDispatcher({
       model, modelContextWindow, pricingModel,
       effort: checked.effort || null, effortCorrection,
       agent, modelInfo, notes,
+      skills: skillChoices(spec.skills),
       toolsRequested: selection.requested, tools: launchTools(selection), externalMcpVersion: 2, externalServers, permissionPolicy, capability, usesBrowser, usesComputer, confinement,
       codexAccountId: codexAccount?.id || null,
-      codexHome: codexAccount ? (codexAccount.home || CODEX_DEFAULT_HOME) : null,
       claudeAccountId: claudeAccount?.id || (provider === 'claude-code' ? 'default' : null),
-      claudeConfigDir: claudeAccount ? (claudeAccounts?.homeFor?.(claudeAccount.id) || null) : null,
-      accountId: provider === 'codex' ? (codexAccount?.id || 'default') : provider === 'claude-code' ? (claudeAccount?.id || 'default') : null,
+      ...selectedAccount,
       maxMinutes, budgetUsd, freeModel, idleTimeoutMs, maxTurns, outputSchema, title, tags,
       focus: spec.focus === true,
       workflowId: spec.workflowId ? String(spec.workflowId) : null,
@@ -1438,7 +1465,7 @@ export function createAssistantDispatcher({
     return {
       provider: spec.provider, model: spec.model, effort: spec.effort, effortCorrection: spec.effortCorrection || null, agent: spec.agent || null, accountId: spec.accountId,
       codexAccountId: spec.codexAccountId, codexHome: spec.codexHome, claudeAccountId: spec.claudeAccountId, claudeConfigDir: spec.claudeConfigDir,
-      cwd: spec.cwd, project: spec.project, toolsRequested: spec.toolsRequested, tools: spec.tools, externalMcpVersion: 2, externalServers: spec.externalServers,
+      cwd: spec.cwd, project: spec.project, skills: spec.skills, toolsRequested: spec.toolsRequested, tools: spec.tools, externalMcpVersion: 2, externalServers: spec.externalServers,
       permissionPolicy: spec.permissionPolicy, capability: spec.capability, usesBrowser: spec.usesBrowser, usesComputer: !!spec.usesComputer,
       confinement: spec.confinement || null,
       title: spec.title, task: spec.task, context: spec.context, tags: spec.tags,
@@ -1562,6 +1589,10 @@ export function createAssistantDispatcher({
   }
 
   function applyRouteAgent(original, input, route, ctx, pinned = null) {
+    if (!Array.isArray(original.skills) && Array.isArray(route.skills)) {
+      original = { ...original, skills: route.skills };
+      input = { ...input, skills: route.skills };
+    }
     // Scope follows the actual worker folder, including team worktrees. Re-read approval
     // at dispatch: the route may have been proposed before the project or revision was known.
     const selected = routedAgent(agents, route.taskClass, input.cwd || input.project || PACKAGE_ROOT, route.agentRequest, pinned);
@@ -1745,6 +1776,8 @@ export function createAssistantDispatcher({
       // A run dispatched again as another run (escalate, which names its parent in `agentOf`) is its parent's agent
       // from the moment its record exists: its first events in the durable log (queued, started) say so too.
       if (agentOf) carryAgentRun(agentOf, entry);
+      // …and works on its parent's task, which may need the host (the run has no route of its own).
+      if (agentOf?.hostAccess || agentOf?.route?.hostAccess) entry.hostAccess = true;
       if (taskClass) entry.taskClass = taskClass;
       if (brief) { entry.brief = brief; entry.notes.push(`carries the user's brief ${brief.briefId || ''}`.trim()); }
       if (routed?.route) entry.route = routed.route;
@@ -1869,6 +1902,7 @@ export function createAssistantDispatcher({
     const selection = dispatchTools({ ...input, taskClass: heldClass });
     entry.externalServers = resolveExternalTools({ ...entry, ...input }, selection.servers);
     entry.externalMcpVersion = 2;
+    entry.skills = skillChoices(input.skills);
     entry.toolsRequested = selection.requested;
     entry.tools = launchTools(selection);
     entry.usesBrowser = input.usesBrowser === true || selection.groups.some(isBrowserGroup);
@@ -1892,15 +1926,15 @@ export function createAssistantDispatcher({
     };
   }
 
-  function workerForRoutePick(entry, target, agentRequest) {
+  function workerForRoutePick(entry, target, agentRequest, skills) {
     const runtime = { provider: target.provider, model: target.model || null, effort: target.effort ?? null,
       accountId: target.accountId || null, codexAccountId: null, claudeAccountId: null };
-    if (!entry.heldAgent) return { input: { ...entry.rawSpec, ...runtime } };
+    if (!entry.heldAgent) return { input: { skills, ...entry.rawSpec, ...runtime } };
     // Keep the role pinned while the card is open. The final provider can deliver a different
     // set of external servers, and the owner can select a proposal with a different agent.
     const original = entry.heldAgent.input;
     const sameRole = agentRequest === entry.route?.agentRequest;
-    const route = { ...entry.route, agentRequest };
+    const route = { ...entry.route, agentRequest, skills };
     const input = { ...original, ...runtime };
     if (entry.rawSpec?.moreloginEnvId && (sameRole || original.moreloginProfile || original.morelogin_profile || original.moreloginEnvId || original.morelogin_env_id)) {
       input.moreloginEnvId = entry.rawSpec.moreloginEnvId;
@@ -1918,7 +1952,7 @@ export function createAssistantDispatcher({
    * catalog as it stands: MODEL_CANNOT_SEE, MODEL_UNAVAILABLE) and, for every run, browser
    * settings on that provider (BROWSER_SETTINGS_CONFLICT). Other refusals still come in resolveRoute.
    */
-  function heldRouteRefusal(runId, target, { agentRequest } = {}) {
+  function heldRouteRefusal(runId, target, { agentRequest, skills } = {}) {
     const entry = entries.get(String(runId || ''));
     if (!entry || entry.state !== 'awaiting_route' || !target?.provider) return null;
     const provider = String(target.provider).trim().toLowerCase();
@@ -1929,7 +1963,7 @@ export function createAssistantDispatcher({
     if (refusal) return refusal;
     if (entry.heldAgent) {
       try {
-        const pick = workerForRoutePick(entry, target, agentRequest);
+        const pick = workerForRoutePick(entry, target, agentRequest, skills);
         const input = clampRemote(pick.input, entry.assistantSessionId);
         const pin = agentPinOf(input);
         normalizeSpec(input, { catalogValue, taskClass: entry.taskClass, builtin: pin?.source === 'builtin' || !!pin?.classDefault });
@@ -1941,7 +1975,7 @@ export function createAssistantDispatcher({
   }
 
   /** The user picked a target for a held run: validate, then start or queue it. */
-  async function resolveRoute(runId, { target, routeId = null, decidedBy = 'user', remembered = false, optionId = null, agentRequest, claim = null } = {}) {
+  async function resolveRoute(runId, { target, routeId = null, decidedBy = 'user', remembered = false, optionId = null, agentRequest, skills, hostAccess = false, claim = null } = {}) {
     const entry = entries.get(runId);
     if (!entry || entry.state !== 'awaiting_route' || !target?.provider) {
       if (claim) router?.releaseRoute?.(routeId, claim);
@@ -1953,7 +1987,7 @@ export function createAssistantDispatcher({
     const remoteNotes = [];
     try {
       if (entry.state !== 'awaiting_route') return { ok: false, code: 'NOT_HELD' };
-      const pick = workerForRoutePick(entry, target, agentRequest);
+      const pick = workerForRoutePick(entry, target, agentRequest, skills);
       let input = pick.input.moreloginProfile || pick.input.morelogin_profile ? await withBrowserProfile(pick.input) : pick.input;
       if (entry.state !== 'awaiting_route') return { ok: false, code: 'NOT_HELD' };
       input = clampRemote(input, entry.assistantSessionId, remoteNotes);
@@ -1983,6 +2017,7 @@ export function createAssistantDispatcher({
     entry.route = {
       ...(entry.route || {}), routeId: routeId || entry.route?.routeId || null, status: 'approved', decidedBy, remembered, optionId,
       target: describeTarget(target, { catalog: catalogValue }), decidedAt: iso(now()),
+      ...(hostAccess ? { hostAccess: true } : {}),
     };
     delete entry.rawSpec;
     delete entry.heldAgent;
@@ -2046,6 +2081,24 @@ export function createAssistantDispatcher({
   /** The Protect workers setting now, or the default when the host cannot say. */
   function safeWorkerGuard() {
     try { return workerGuard?.() ?? WORKER_GUARD_DEFAULT; } catch { return WORKER_GUARD_DEFAULT; }
+  }
+  /**
+   * Why a run whose task needs the host (its route was made for a worker while the sandbox was off: hostAccess) does
+   * not start now, else null: the sandbox is on again. A route says so when it is dispatched; this asks once more as
+   * the run really starts, after a queue, a held card or an escalation.
+   */
+  function hostSandboxRefusal(entry) {
+    if (!(entry.hostAccess || entry.route?.hostAccess) || safeWorkerGuard() === 'off') return null;
+    return new DispatchError(HOST_SANDBOX_ON_CODE, HOST_SANDBOX_ON_TEXT, { status: 409, runId: entry.runId, routeId: entry.route?.routeId || null });
+  }
+  /** End a run that may not start (hostSandboxRefusal): nothing ran, its route is given back, the brain hears why. */
+  function refuseStart(entry, error) {
+    releaseStartupClaim(entry);
+    entry.state = 'failed'; entry.turnState = 'terminal'; entry.completionReason = 'sandbox_on'; entry.finishedAt = iso(now());
+    entry.error = error.message;
+    entry.notes.push(`not started: ${error.message}`);
+    emit(entry, 'failed');
+    throw error;
   }
   /**
    * A run a provider's usage limit stopped (failed, or a turn that ended blocked or without a result):
@@ -2230,6 +2283,8 @@ export function createAssistantDispatcher({
       emit(entry, 'failed');
       throw new DispatchError('RUNTIME_UNAVAILABLE', entry.error, { status: 503 });
     }
+    const sandboxed = hostSandboxRefusal(entry);
+    if (sandboxed) refuseStart(entry, sandboxed);
     // A queued or held run starts under the budget as it is now (its provider's share included).
     refreshLimits();
     try { await fitBudget(entry, { routed: true }); } catch (error) {
@@ -2267,13 +2322,23 @@ export function createAssistantDispatcher({
       browserSessionId = acq.browserSessionId || null;
       browserTabId = acq.browserTabId || null;
     }
+    // The setting may have changed while the budget and the browser tab were waited for: this read is the one the run
+    // starts under and keeps.
+    const sandboxOn = hostSandboxRefusal(entry);
+    if (sandboxOn) {
+      if (browserSessionId) await releaseSharedBrowserTab(browserSessionId, entry.runId).catch(() => {});
+      refuseStart(entry, sandboxOn);
+    }
+    const guardSetting = safeWorkerGuard();
     entry.browserSessionId = browserSessionId;
     entry.browserTabId = browserTabId;
     const liveState = newLiveState(entry);
     live.set(entry.runId, liveState);
     // The guard a read-only / workspace run starts under (never for full, never for a drafting run): the setting
-    // now, and a scratch folder of its own. Recorded on the run so the panel and the brain can see it.
-    entry.guardMode = normalizeWorkerGuardMode(safeWorkerGuard());
+    // now, and a scratch folder of its own. Recorded on the run so the panel and the brain can see it. With the
+    // sandbox off, a restricted run and a skills run keep the sandbox they were given (workerRunGuardMode).
+    entry.guardMode = workerRunGuardMode(guardSetting, entry);
+    if (entry.guardMode === 'enforce' && guardSetting === 'off' && !entry.confinement) entry.notes.push('permission policy "restricted": this run keeps the worker sandbox, although it is off');
     if (entry.provider === 'opencode' && !entry.confinement) resumeInfoOf(entry).persistentOpenCode = true;
     if ((!entry.confinement || isEvalRun(entry)) && entry.guardMode !== 'off' && (entry.capability === 'read-only' || entry.capability === 'workspace')) {
       const scratch = resolve(scratchRoot, entry.runId);
@@ -2288,6 +2353,11 @@ export function createAssistantDispatcher({
     // The project's Style Guide, read now like the rules: its summary and file paths go to the
     // prompt only (never the loop state file). null without a saved guide, or for a class it keeps out.
     const styleGuide = styleGuideFor(entry);
+    let skillHint = '';
+    if (skillBroker && !entry.confinement) {
+      try { skillHint = await skillBroker.hint(entry, entry.task, entry.skills); } catch { /* optional */ }
+      if (liveState.dead || liveState.suspending || TERMINAL_STATES.has(entry.state)) return;
+    }
     entry.startedAt = state.startedAt;
     try {
       const descriptor = await runtime.launch({
@@ -2298,7 +2368,7 @@ export function createAssistantDispatcher({
         title: entry.title,
         // A skill-evaluation run gets its task as written (a case's request, a grader's brief): the worker preamble and
         // the Result contract would change what is measured.
-        buildPrompt: () => (isEvalRun(entry) ? entry.task : buildTaskPrompt({ ...state, ...(playbook ? { playbook } : {}), ...(styleGuide ? { styleGuide } : {}), testDensity: briefTestDensity(entry) })),
+        buildPrompt: () => (isEvalRun(entry) ? entry.task : buildTaskPrompt({ ...state, ...(playbook ? { playbook } : {}), ...(styleGuide ? { styleGuide } : {}), testDensity: briefTestDensity(entry) }) + (skillHint ? '\n\n' + skillHint : '')),
         wrapAdapter: (adapter, ctx) => createTaskAdapter(adapter, ctx, liveState, state),
       });
       entry.runtime = { status: descriptor.status };
@@ -2351,6 +2421,7 @@ export function createAssistantDispatcher({
       ...(entry.usesBrowser && entry.moreloginEnvId ? { moreloginEnvId: entry.moreloginEnvId, moreloginEnvName: entry.moreloginEnvName || null } : {}),
       profile: entry.provider, provider: entry.provider, agent: entry.agent || null,
       model: entry.model, modelContextWindow: entry.modelContextWindow || null, effort: entry.effort, tools: entry.tools,
+      externalServers: entry.externalServers,
       codexAccountId: entry.codexAccountId, codexHome: entry.provider === 'codex' ? (entryCodexHome(entry)) : null,
       claudeAccountId: entry.claudeAccountId, claudeConfigDir: entry.claudeConfigDir,
       driverType: 'native', runtimeType: 'native', surface: 'sidepanel', runId: entry.runId, cwd: entry.cwd,
@@ -2379,7 +2450,7 @@ export function createAssistantDispatcher({
       // The user's brief after a clarification (assistant-task-prompt.js briefBlock).
       brief: entry.brief || null,
       // agents-p4: a team slice's TEAM block (assistant-task-prompt.js teamBlock); null for every other run.
-      team: entry.teamBrief || null,
+      team: entry.teamBrief || entry.team || null,
       // Image / video creation: the prompt's media block and what the adapter collects ('image' | 'video');
       // design collects its screenshots and images the same way ('image').
       taskClass: entry.taskClass || null, collectMedia: collectedMedia(entry.taskClass),
@@ -2546,6 +2617,10 @@ export function createAssistantDispatcher({
     const behavior = response.behavior === 'allow' || response.decision === 'allow' || response.decision === 'answer' ? 'allow' : 'deny';
     // Antigravity saves an "always" answer for every later session of the user's, outside the run: a worker's
     // answer is for this request only.
+    if (behavior === 'allow' && !['user','ui'].includes(origin) &&
+        entry.pending?.some(p => p.requestId === requestId && p.protocol?.broker === true)) {
+      throw new DispatchError('UI_ONLY', 'The owner approves external calls.', { status:403 });
+    }
     const always = entry.provider === 'antigravity' ? false : !!response.always;
     try { validateWorkerReply((entry.pending || []).find((p) => p.requestId === requestId), { ...response, behavior }); }
     catch (error) { throw new DispatchError('INVALID_QUESTION_ANSWER', error.message); }
@@ -2861,12 +2936,14 @@ export function createAssistantDispatcher({
       },
       async abort(reason = 'aborted') {
         liveState.abortReason = reason;
+        abortBroker(liveState);
         if (liveState.waitResolve) liveState.waitResolve({ kind: 'abort' });
         for (const requestId of [...liveState.pendingResolvers.keys()]) finishPending(entry.runId, requestId, { behavior: 'deny', message: 'Run aborted.', resolvedBy: 'abort' });
         try { return await inner.abort?.(reason); } catch { return true; }
       },
       async dispose(options) {
         liveState.dead = true;
+        abortBroker(liveState);
         stopUsagePolling(liveState);
         if (liveState.waitResolve) liveState.waitResolve({ kind: 'abort' });
         try { return await inner.dispose?.(options); } catch { return undefined; }
@@ -2994,6 +3071,11 @@ export function createAssistantDispatcher({
    * with the same wording; a run away for a restart gets it after its resume. The steer goes through the outbox like
    * every follow-up, so a restart in between still delivers it. → { ok, target, interruptedTurn, run }.
    */
+  function abortBroker(state) {
+    for (const request of state?.brokerRequests || []) request.abort();
+    state?.brokerRequests?.clear();
+  }
+
   async function steerRun(runId, text, { from = 'assistant', assistantSessionId = null } = {}) {
     const entry = entries.get(String(runId || ''));
     if (!entry || (assistantSessionId && String(entry.assistantSessionId || '') !== String(assistantSessionId))) {
@@ -3020,6 +3102,7 @@ export function createAssistantDispatcher({
       let settle;
       const settled = new Promise((done) => { settle = done; });
       liveState.steer = { text: message, outboxId: queued.id || null, taskId: item.taskId, at, interrupting: true, settled };
+      abortBroker(liveState);
       // A permission or a question the turn waits on is cancelled first (its tool call is refused).
       for (const requestId of [...liveState.pendingResolvers.keys()]) {
         finishPending(entry.runId, requestId, { behavior: 'deny', message: 'The user steered this run: this request was cancelled and the change follows.', resolvedBy: 'steer' }, { origin: 'steer' });
@@ -4238,6 +4321,7 @@ export function createAssistantDispatcher({
     // waits for this stop to settle (finalizeRun): what the abort gave up on (abandonedCommands) is then on the run.
     let stopSettled = () => {};
     runtimeStops.set(runId, new Promise((resolveStop) => { stopSettled = resolveStop; }));
+    abortBroker(live.get(runId));
     let stopped = false;
     try { stopped = runtime ? await runtime.stop(runId, reason, { stopProvenance: provenance }) : false; }
     finally { runtimeStops.delete(runId); stopSettled(); }
@@ -4776,6 +4860,25 @@ export function createAssistantDispatcher({
   }
 
   return {
+    brokerContext(id) {
+      const entry = entries.get(id), state = live.get(id);
+      if (!entry || !state || state.dead || state.suspending || entry.confinement ||
+          !['running','awaiting_permission'].includes(entry.state) || !['running','awaiting_permission'].includes(entry.turnState)) return null;
+      if (!state.turnOpen || state.steer || runtimeStops.has(id) || state.abortReason) return null;
+      state.brokerLaunch ??= Symbol();
+      return { id, role: 'worker', generation: state.brokerLaunch, turn: state.usageTurn?.n,
+        team: entry.teamBrief || entry.team || null,
+        provider: entry.provider, cwd: entry.cwd, accountId: entry.accountId, agent: entry.agent,
+        track(controller) {
+          state.brokerRequests ??= new Set();
+          state.brokerRequests.add(controller);
+          return () => state.brokerRequests.delete(controller);
+        },
+        ask: (toolName,input,signal) => createBroker(id).request({toolName,input,signal,protocol:{broker:true}}),
+        record: (tool,status) => pushRingLine(state, iso(now()).slice(11,19) + ' tool: ' + tool + ' ' + status),
+        capability: entry.capability, permissionPolicy: entry.permissionPolicy, sessionId: entry.assistantSessionId,
+        servers: entry.externalServers?.names || [] };
+    },
     dispatch, sendTurn, steerRun, complete, completeClosedTab, stop, killAll, get, peek, teamRuns, activeRouteRuns, hasRunAwaitingOwner, list, totals, wait, transcript, pendingPermissions,
     respondPermission, subscribe, shutdown, limits, suspendForShutdown, drainFinalizations,
     flushTranscripts, flushTranscriptsOnExit: tails.flushOnExit,

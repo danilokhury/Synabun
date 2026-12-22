@@ -13,7 +13,7 @@
 
 import * as kit from './settings-kit.js';
 import { chipState, installedToast, lastUndoable, readFoldersStatus, readMigrationOutcome, readMigrationPlan, readRevertOutcome, toggledAssistants } from './settings-skill-folders.js';
-import { fetchClaudeCodeSkills, fetchSkillsConfig, fetchSkillsMigrations, fetchSkillsStatus, planSkillsBridgeMigration, planSkillsBridgeMigrationConfirmed, revertSkillsMigration, runSkillsBridgeMigration, saveSkillsConfig } from '../api.js';
+import { skillAgentAccess, fetchClaudeCodeSkills, fetchSkillsConfig, fetchSkillsMigrations, fetchSkillsStatus, planSkillsBridgeMigration, planSkillsBridgeMigrationConfirmed, revertSkillsMigration, runSkillsBridgeMigration, saveSkillsConfig } from '../api.js';
 import { on } from '../state.js';
 
 export { chipState, installedToast };
@@ -49,6 +49,12 @@ export function skillFoldersHTML() {
               </div>
               <div class="cc-skill-targets"><button type="button" class="cc-skill-target" id="stg-skill-folders-shared-toggle" aria-pressed="false">${kit.te('settings.redesign.skills.folders.sharedOff')}</button></div>
             </div>
+            <details id="stg-agent-skills">
+              <summary>${kit.te('settings.redesign.skills.broker.title')}</summary>
+              <p class="stg-help">${kit.te('settings.redesign.skills.broker.help')}</p>
+              <div data-agent-list></div>
+              <div class="stg-help" role="status"></div>
+            </details>
           </div>`;
 }
 
@@ -88,6 +94,54 @@ export async function wireSkillFolders(root, { toast = () => {}, onChanged = () 
   const box = root.querySelector('#stg-skill-folders');
   if (!box) return;
   const $ = (id) => box.querySelector(`#${id}`);
+  const panel = $('stg-agent-skills');
+  let accessRevision = 0;
+  panel?.addEventListener('toggle', async () => {
+    const revision = ++accessRevision;
+    const current = () => revision === accessRevision && panel.open && !signal?.aborted;
+    if (!panel.open) return;
+    const list = panel.querySelector('[data-agent-list]');
+    const state = panel.querySelector('[role=status]');
+    const say = key => { state.textContent = key ? kit.tx(`settings.redesign.skills.broker.${key}`) : ''; };
+    list.replaceChildren();
+    say('loading');
+    try {
+      const { skills } = await skillAgentAccess();
+      if (!current()) return;
+      say(skills.length ? null : 'empty');
+      for (const { name, enabled } of skills) {
+        const row = document.createElement('div');
+        row.className = 'cc-skill-row';
+        const label = document.createElement('span');
+        label.className = 'cc-skill-info';
+        label.textContent = name;
+        label.style.overflowWrap = 'anywhere';
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'cc-toggle';
+        button.setAttribute('role', 'switch');
+        button.setAttribute('aria-label', name);
+        function show(value) {
+          button.setAttribute('aria-checked', String(value));
+          button.classList.toggle('on', value);
+        }
+        show(enabled);
+        button.onclick = async () => {
+          if (button.getAttribute('aria-busy') === 'true') return;
+          button.setAttribute('aria-busy', 'true');
+          try {
+            const saved = await skillAgentAccess({ name, enabled: !button.classList.contains('on') });
+            if (!current()) return;
+            show(saved.enabled);
+            say(null);
+          } catch { if (current()) say('error'); }
+          finally { button.removeAttribute('aria-busy'); }
+        };
+        row.append(label, button);
+        list.append(row);
+      }
+    } catch { if (current()) say('error'); }
+  });
   const status = $('stg-skill-folders-status');
   const others = $('stg-skill-folders-others');
   const planList = $('stg-skill-folders-plan');

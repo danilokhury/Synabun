@@ -106,6 +106,8 @@ export function createRootResolver({
       if (seenIds.has(rootId)) return;
       seenIds.add(rootId);
       const state = statusOf(spec.path);
+      // Read-only compatibility folders are surfaced when found. They are never install targets.
+      if (spec.existingOnly && state.status === 'absent') return;
       out.push({
         rootId, family: spec.family, kind: spec.kind, layout: spec.kind === 'skills' ? 'skill-folders' : 'md-files',
         runtimes: spec.runtimes, scope: spec.scope, sourceKind: spec.sourceKind,
@@ -213,6 +215,8 @@ export function createRootResolver({
         policy: owner('The project\'s commands.'), discovery: { contract: '.claude/commands/<ns>/<name>.md → /ns:name', verified: 'docs' } });
       add({ family: 'claude', kind: 'agents', scope: 'project', sourceKind: 'native', path: at('.claude', 'agents'), runtimes: ['claude'], ...p,
         policy: owner('The project\'s agents.'), discovery: { contract: '.claude/agents/<name>.md', verified: 'docs' } });
+      add({ family: 'antigravity', kind: 'skills', scope: 'project', sourceKind: 'compat', existingOnly: true, path: at('.agent', 'skills'), runtimes: ['antigravity'], ...p,
+        policy: never('Antigravity reads this project folder.'), discovery: { contract: '.agent/skills/<name>/SKILL.md', verified: 'fixture' } });
       add({ family: 'codex', kind: 'skills', scope: 'project', sourceKind: 'native', path: at('.agents', 'skills'), runtimes: ['codex', 'opencode', 'antigravity'], ...p,
         policy: owner('The project\'s shared skills (Codex\'s repository folder; OpenCode and Antigravity read it too).'), discovery: { contract: '.agents/skills/<name>/SKILL.md', verified: 'fixture codex-cli 0.163.0, opencode 2.0.32; Antigravity: docs' },
         installTarget: { runtime: 'codex', scope: 'project' } });

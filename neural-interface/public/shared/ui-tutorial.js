@@ -17,7 +17,7 @@ import { KEYS } from './constants.js';
 import { t } from './i18n.js';
 import { registerHelpSection } from './registry.js';
 import { ONBOARDING_STEPS, buildExplorePrompt } from './ui-tutorial-steps.js';
-import { CLI_PROFILES, ensureModelsForProfile, modelSelectorValue, formatModelOptionLabel } from './agent-runtime-options.js';
+import { CLI_PROFILES, ensureModelsForProfile, getModelsForProfile, onOpencodeModelsChange, modelSelectorValue, formatModelOptionLabel } from './agent-runtime-options.js';
 import { beginAssistantTour } from './assistant/asst-sidepanel.js';
 import { dropdownHTML, setDropdownDisabled, setDropdownItems, setDropdownValue, wireDropdowns } from './cc-dropdown.js';
 import { showGuestToast } from './ui-sync.js';
@@ -292,8 +292,8 @@ function renderSetup(index) {
     primary.disabled = true;
     const loading = status();
     let settled = false;
-    const finish = (models) => {
-      if (!fresh() || settled) return;
+    const finish = (models, update = false) => {
+      if (!fresh() || (settled && !update)) return;
       settled = true;
       clearTimeout(timeout);
       const saved = storage.getItem(KEYS.ONBOARDING_MODEL) || '';
@@ -303,11 +303,15 @@ function renderSetup(index) {
       setDropdownDisabled(input, false);
       primary.disabled = false;
       loading.textContent = models.length ? tr('catalog') : tr('catalogUnavailable');
-      input.addEventListener('change', () => saveChoice(KEYS.ONBOARDING_MODEL, input.value));
+      input.onchange = () => saveChoice(KEYS.ONBOARDING_MODEL, input.value);
       setup.beforeAdvance = () => saveChoice(KEYS.ONBOARDING_MODEL, input.value);
-      if (!models.length) retry();
+      if (!models.length && !update) retry();
     };
     const timeout = setTimeout(() => finish([]), 8000);
+    if (storage.getItem(KEYS.ONBOARDING_CLI) === 'opencode') {
+      const stop = onOpencodeModelsChange(() => finish(getModelsForProfile('opencode'), true));
+      setup.abort = { abort: stop };
+    }
     ensureModelsForProfile(storage.getItem(KEYS.ONBOARDING_CLI)).then(m => finish(Array.isArray(m) ? m : [])).catch(() => finish([]));
   } else if (step.kind === 'project') {
     const input = field(tr('project'), 'tour-setup-project');

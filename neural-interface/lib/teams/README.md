@@ -161,7 +161,7 @@ A denial's `message` names the owner and says to ask over the team channel.
 A run that works a team slice is confined to the slice's own worktree **and** its owned paths:
 
 - `resolveWorkerConfinement({ …, team })` takes the slice's context. Without `team`, a working directory inside a registered slice's worktree makes the run that slice's: `claims.js` registers every slice of a team under way (`registerTeamSlice`), so an adapter that knows nothing about teams confines a slice all the same. The scheduler only has to start the worker in `started.worktree`.
-- A team slice is **always guarded**: capability `full` is read as `workspace`, and the Protect workers setting does not turn the rule off or down to a warning. `confinement.team` carries the slice.
+- A team slice is **always guarded**: capability `full` is read as `workspace`, and the Protect workers setting does not turn the rule off or down to a warning. `confinement.team` carries the slice. Off lifts only the sandbox around it (`confinement.sandbox === false`): places outside the project and the network are open, what it owns and the git rule are not changed. On Codex, which has no hook, ownership is then checked only when the slice finishes.
 - A write to a file that is not the slice's is refused with rule `team-ownership`. The refusal names the owner and tells the worker to ask it over the team channel. This holds for Claude Code's file tools, redirections and writing programs in the shell, OpenCode's edit asks and Antigravity's edit / delete / move calls. The temp folder and the run's scratch folder stay writable; the rest of the project (the user's checkout, the other slices' worktrees) never is, also for a project kept under a folder a workspace run may write.
 - git is for reading (rule `team-git`): `status`, `diff`, `log`, `show`, `blame`… run; `add`, `commit`, `stash`, `switch`, `push`, `merge` and the rest are refused, and so is the git tool's `commit` action. SynaBun commits the slice's work. `git stash` is shared by every worktree of a repository: a worker's `pop` would take the user's own stash.
 - Runs with no team context are confined exactly as before.
@@ -354,7 +354,7 @@ They ask git under the rules of a read and change nothing. The tool has no actio
 ## For the scheduler phase
 
 - Create one `createTeams({ store })` beside the store in `server.js`, call `await teams.recover()` before the first use, and nothing else needs wiring for the guard: dispatch a slice's worker with `cwd: started.worktree`. The store is the server's one coordination service's own (`_assistantCoordination.store` in `server.js`, `sharedCoordinationService().store` elsewhere; phase P2): never open a second one on the file. `service.team.members(teamId)` then reads the runs out of the journal these modules write, and `service.team.post / read / wait / ack` is the team channel (`tests/agents-integration-seams.test.mjs` runs both on one file).
-- Dispatch slices with capability `workspace`. `full` is read as `workspace` for a slice, and the Protect workers setting does not apply to a team: tell the user so where the setting is shown.
+- Dispatch slices with capability `workspace`. `full` is read as `workspace` for a slice, and the Protect workers setting never switches a slice's ownership rule off: tell the user so where the setting is shown. A route that needs the host starts a team only with the setting off (`ROUTE_NEEDS_SANDBOX_OFF` otherwise, before a worktree is made).
 - A worker of a slice cannot commit. Tell it to leave its changes in the working tree and to report; then call `finishSlice` and `integrate`.
 - The refusals a worker reads say "ask over the team channel (`team:<id>`)". That channel is the scheduler's to provide (the store's events and mailbox, phase P2).
 - `finishSlice` → `rejected` is the scheduler's to route: the report has the files and their owners. A worker cannot undo a stray change itself (the guard refuses writes to files it does not own). Either pass `allowStray: true` (the files stay out), or have the owning slice or the Assistant decide.
@@ -446,3 +446,18 @@ somebody else made (`merged`, `landed.external: true`) before it removes anythin
 cleanup does. The scheduler's `cleanupMerged(teamId, { by: { kind: 'owner' }, userConfirmed: true })` adds the live
 worker check, records the landing on the team, emits `team_cleaned` and removes the team's record. Nothing does this
 at start-up: recovery closes such a team only when its integration branch and worktree are already gone.
+
+The Assistant's `scheduler.cleanup` takes such a team too. It runs the same checks with `tested: true`, which adds
+what the Assistant's own landing would need: every slice `integrated` (`TEAM_NOT_READY`), the integration branch where
+SynaBun left it (`INTEGRATION_MOVED`), and the tests passed on exactly that head (`TESTS_NOT_PASSED`). Work that is not
+on the base branch is `TEAM_NOT_LANDED`: a partial merge, a squash, a rebase. Then every check of a landed team
+applies unchanged.
+
+A merge by hand has no landing time, so the owner's turn must come after SynaBun first saw this integration head on
+the base branch: `record.onTargetSeen` `{ branch, head, at }`. A status, the Studio's list or a refused cleanup
+writes it; another head starts it again, and work that left the branch clears it. A commit's own date is never used:
+it can be older than the moment the work reached the branch, and anybody can set it.
+
+A branch that moves during the removal takes the recorded landing back (the team is `ready` again). Success records
+`landing: { landed, by: 'outside', external: true, targetHead }` and emits only `team_cleaned`, with `external`,
+`targetBranch` and `commit`. The team's record stays, as after a landing.

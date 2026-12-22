@@ -126,7 +126,13 @@ function loadSources() {
   settle('models', async () => {
     const [picker, options] = await Promise.all([import('../../assistant/asst-brain-picker.js'), import('../../agent-runtime-options.js')]);
     src.efforts = (provider, row) => (row ? options.getEffortLevelsForModel(provider, row) : options.getEffortLevelsForProfile(provider));
-    src.models = await picker.loadModelCatalog();
+    if (gen !== S.gen) return;
+    src.modelHidden = picker.hiddenModelFor;
+    src.stopModels = picker.onModelCatalogUpdate(catalog => { src.models = catalog; arrived(); });
+    src.models = picker.cachedModelCatalog();
+    if (src.models) arrived();
+    await picker.loadModelCatalog();
+    src.models = picker.cachedModelCatalog();
     const [claude, codex] = await Promise.allSettled([options.fetchClaudeAccounts(), options.fetchCodexAccounts()]);
     src.accounts = { ...(claude.status === 'fulfilled' ? { 'claude-code': claude.value } : {}), ...(codex.status === 'fulfilled' ? { codex: codex.value } : {}) };
   });
@@ -290,6 +296,7 @@ export function closeStudio() {
   if (!S.panel) return;
   saveView();
   saveFilters();
+  S.sources.stopModels?.();
   S.gen++;   // every answer still on its way belongs to this opening: dropped
   clearTimeout(S.changeTimer);
   closeDialog();

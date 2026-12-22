@@ -9,6 +9,7 @@ import { verifyMemorySources } from './memory-verification.js';
 import { judgeMemory, judgeRelations, DEFAULT_RELATION_THRESHOLDS, type MemoryJudgment, type RelationJudgment, type RelationThresholds } from './memory-judgments.js';
 import { typesafeStats } from './typesafe.js';
 import { typesafeConfig, surfaceConfig, logSessionFromRef } from './typesafe-config.js';
+import { importanceAfterJudgment } from './importance-rule.js';
 
 /**
  * What the relations request asks and how its answers map, read from the
@@ -253,6 +254,7 @@ export function heuristicKind(category: string): string {
 export interface AppliedJudgments {
   relations: { similar: number; possible_conflict: number; duplicate_of: number; supersedes: number };
   disagreement: { kind: boolean; importance: boolean };
+  /** True only when memories.importance was changed; false when the judged value was recorded but not applied. */
   appliedImportance: boolean;
 }
 
@@ -279,11 +281,13 @@ export function applyJudgments(
   const kindFloor=surfaceConfig('importance-kind').minConfidence ?? 0.6;
   const kind=judgment?.kind && judgment.kindConfidence>=kindFloor ? judgment.kind : fallbackKind;
   result.disagreement.kind = Boolean(judgment?.kind) && judgment!.kind !== fallbackKind;
-  result.disagreement.importance = judgment?.importance != null && Math.abs(judgment.importance - Number(row.importance)) >= 2;
+  // The importance that counts is the stored one now, inside the caller's transaction: `row` was read before the judge call.
+  const importance = Number((d.prepare('SELECT importance FROM memories WHERE id=?').get(String(row.id)) as { importance?: number } | undefined)?.importance ?? row.importance);
+  result.disagreement.importance = judgment?.importance != null && Math.abs(judgment.importance - importance) >= 2;
   // importance_judged is recorded beside the caller's importance. It is
   // applied only behind the explicit, bench-gated setting below — agreement
   // has to be measured on real data before anything trusts the model over
-  // the writer.
+  // the writer — and never to lower a memory at PROTECTED_IMPORTANCE or above.
   d.prepare(`INSERT INTO memory_metadata(memory_id,content_hash,project,category,kind,importance_judged,importance_confidence,kind_judged,kind_confidence,judged_at)
     VALUES(?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(memory_id) DO UPDATE SET content_hash=excluded.content_hash,project=excluded.project,category=excluded.category,
@@ -299,8 +303,8 @@ export function applyJudgments(
       judgment ? new Date().toISOString() : null);
   const cfg = typesafeConfig();
   if (cfg.applyJudgedImportance && cfg.benchRunAt && judgment?.importance != null && judgment.importanceConfidence >= cfg.applyMinConfidence && !row.trashed_at) {
-    const next = Math.max(1, Math.min(10, Math.round(judgment.importance)));
-    if (next !== Number(row.importance)) {
+    const next = importanceAfterJudgment(importance, judgment.importance);
+    if (next !== importance) {
       d.prepare('UPDATE memories SET importance=? WHERE id=?').run(next, String(row.id));
       result.appliedImportance = true;
     }

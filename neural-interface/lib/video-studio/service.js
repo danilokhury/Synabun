@@ -10,11 +10,12 @@ import { resolveRenderSize } from '../../../mcp-server/dist/video-studio/core/as
 import { gateApproved, currentGate, gateRows, openGate, requireJobGates } from '../../../mcp-server/dist/video-studio/core/gates.js';
 import { attribute, unitCost } from '../../../mcp-server/dist/video-studio/core/ledger.js';
 import { fixedGrid } from '../../../mcp-server/dist/video-studio/edit/beat-map.js';
-import { beatFrame, buildEdl, patchEdl } from '../../../mcp-server/dist/video-studio/edit/edl.js';
+import { beatFrame, buildEdl, patchEdl, patchShot, restoreEdl, versionRevision } from '../../../mcp-server/dist/video-studio/edit/edl.js';
 import { canonicalInside, readConfinedFile, readConfinedRange, replaceFileAtomic, makeConfinedDir } from '../confined-fs.js';
 import { createVideoStudioStore } from './store.js';
 import { createStudioGates } from './gates.js';
-import { createVideoJobs } from './jobs.js';
+import { editMirrors, editVersion } from './edits.js';
+import { createVideoJobs, retryable } from './jobs.js';
 import { createBrowserDriver } from './browser/driver.js';
 import * as media from './media/index.js';
 
@@ -139,6 +140,14 @@ export function createVideoStudioService({
     }
     return fixedGrid(project.audio.bpm ?? 100, project.audio.gridOffset ?? 0, project.settings.targetSeconds);
   }
+  function editGrid(project, edl) {
+    if (edl.beatMap.source === 'fixed-grid') {
+      return fixedGrid(edl.beatMap.bpm, edl.beatMap.offset, edl.totalFrames / edl.fps + edl.beatMap.offset);
+    }
+    const grid = store.analyzedGrid(project, edl);
+    if (!grid) throw fault('Analyze the original music again to rebuild the archived beat map', 409);
+    return grid;
+  }
   function saveBeatMap(project, grid) {
     const file = 'beat/' + (project.audio.musicAssetId || 'grid') + '-' + digest(JSON.stringify(grid)).slice(0,16) + '.json';
     cache(project, file, grid);
@@ -239,6 +248,29 @@ export function createVideoStudioService({
     return { kind, surface, subject: target.id, attempt, key, mapVersion: map.mapVersion,
       input: { sceneId: args.sceneId, coverageId: args.coverageId, referenceId: args.referenceId, roundNote: args.roundNote, prompt, references, aspect }
     };
+  }
+  // generate without an attempt follows the subject's latest attempt of the same request: that job while it is
+  // queued, running, waiting, done or refused. After a failure resuming cannot repair (submitted, no result located)
+  // it starts the next attempt, which meets the same gates, budget and attempt caps as any other. A failure that
+  // job_resume can finish without submitting again is named instead of generated twice.
+  function nextGeneration(project, kind, args) {
+    const spec = generationSpec(project, kind, args);
+    if (args.action !== 'generate' || args.attempt != null) return spec;
+    const hashes = spec.input.references.map(r => project.assets[r.assetId].sha256);
+    const sameRequest = r => Number.isSafeInteger(r.attempt) &&
+      r.key === jobKey({ surface: spec.surface, prompt: spec.input.prompt, referenceHashes: hashes, aspect: spec.input.aspect, attempt: r.attempt });
+    const latest = jobs.list(project.id).filter(r => r.kind === kind && r.subject === spec.subject && r.surface === spec.surface && sameRequest(r))
+      .sort((a, b) => b.attempt - a.attempt)[0];
+    if (!latest) return spec;
+    if (latest.state !== 'failed') return latest.attempt === spec.attempt ? spec : generationSpec(project, kind, { ...args, attempt: latest.attempt });
+    if (retryable(latest)) {
+      const why = [latest.error?.code, latest.error?.target].filter(Boolean).join(' ') || 'failed';
+      throw Object.assign(fault(`Job ${latest.id} (attempt ${latest.attempt}) failed with ${why}. ` +
+        (latest.generation ? 'Its result is still on the surface: ' : 'Nothing was submitted: ') +
+        `resume it with project job_resume ${latest.id}. To generate again instead, use action "regenerate" with attempt ${latest.attempt + 1}.`,
+      409, 'JOB_RESUMABLE'), { jobId: latest.id, nextAttempt: latest.attempt + 1 });
+    }
+    return generationSpec(project, kind, { ...args, attempt: latest.attempt + 1 });
   }
   function budget(project, job, reading) {
     const lines = store.ledger(project.id);
@@ -467,14 +499,18 @@ export function createVideoStudioService({
       }
       const existing = p.renders.find(r => r.id === renderKind + '-' + number && r.edlRevision === edl.revision);
       if (existing) return existing;
-      const result = await render({ ...args, edl, beatMap: beatMap(p), number, size: input.size, onProgress });
+      const result = await render({ ...args, edl, beatMap: editGrid(p, edl), number, size: input.size, onProgress });
       signal.throwIfAborted();
       const latest = store.get(p.id);
       if (store.readEdl(p.id)?.revision !== edl.revision || renderInputs(latest, edl) !== renderInputs(p, edl)) throw fault('Edit changed during rendering', 409, 'revision_conflict');
       if (edl.tracks.video.some(e => e.source.kind === 'segment')) requireJobGates(latest, 'segment');
       if (job.kind === 'render-final') requireRenderGate(latest, edl);
       result.inputKey = renderInputs(latest, edl);
-      patch(latest, { renders: [...latest.renders, result], ...(renderKind === 'proxy' && { gates: refreshGates(latest, 3) }) });
+      const change = { renders: [...latest.renders, result] };
+      if (renderKind === 'proxy') change.gates = refreshGates(latest, 3);
+      else change.versions = [...latest.versions,
+        editVersion(latest, edl.revision, 'Final ' + result.id.slice(6), result.createdAt, result.id, currentGate(latest, 'cut'))];
+      patch(latest, change);
       if (renderKind === 'proxy') await gates.present(p.id, 'cut', runtime.binding);
       return result;
     }
@@ -528,15 +564,24 @@ export function createVideoStudioService({
     renderFinal: (p, binding) => renderTicket(p, 'final', '1080p', binding),
   });
   function renderInputs(p, edl) {
-    const clipIds = new Set(edl.tracks.video.filter(e => e.source.kind === 'segment').map(e => e.source.clipId));
     const proxy = resolveRenderSize(p.settings, edl, { kind: 'proxy' });
     const final = resolveRenderSize(p.settings, edl, { kind: 'final', size: '1080p' });
-    return digest(JSON.stringify([edl.revision, p.audio, proxy, final, p.styleBible.styleGuide,
-    p.clips.filter(c => clipIds.has(c.id)).map(c => [c.id, c.assetId, c.segments])]));
+    // The revision pins the inputs, including the window and clip audio.
+    return digest(JSON.stringify([edl.revision, p.audio.clipAudio, proxy, final, p.styleBible.styleGuide]));
   }
   function proxyCurrent(p, proxy) {
     const edl = store.readEdl(p.id);
-    return !!edl && edl.revision === proxy.edlRevision && (!proxy.inputKey || proxy.inputKey === renderInputs(p, edl));
+    if (!edl || !proxy || edl.revision !== proxy.edlRevision) return false;
+    if (!proxy.inputKey || proxy.inputKey === renderInputs(p, edl)) return true;
+    // An unchanged v1 proxy has the old digest. Check it only for migrated
+    // edits and only while every pick still agrees with the migration pins.
+    if (edl.change) return false;
+    const segments = edl.tracks.video.filter(e => e.source.kind === 'segment');
+    const clips = p.clips.filter(c => segments.some(e => e.source.clipId === c.id));
+    if (segments.some(e => clips.find(c => c.id === e.source.clipId)?.assetId !== e.source.assetId)) return false;
+    return proxy.inputKey === digest(JSON.stringify([edl.revision, p.audio,
+      resolveRenderSize(p.settings, edl, { kind: 'proxy' }), resolveRenderSize(p.settings, edl, { kind: 'final', size: '1080p' }),
+      p.styleBible.styleGuide, clips.map(c => [c.id, c.assetId, c.segments])]));
   }
   function requireRenderGate(p, edl) {
     requireJobGates(p, 'render-final', edl?.revision);
@@ -552,6 +597,71 @@ export function createVideoStudioService({
     const kind = 'render-' + action;
     const inputKey = renderInputs(p, edl);
     return ticket(jobs.enqueue(p.id, { kind, key: digest([kind, size, inputKey].join('/')), input: { edlRevision: edl.revision, inputKey, size } }, binding));
+  }
+  function editCommand(p, a, binding) {
+    const edl = store.readEdl(p.id);
+    const meta = { by: (binding?.humanOwner ?? binding?.owner) ? 'owner' : 'agent', createdAt: now() };
+    const gatesAfterEdit = refreshGates(p, 3);
+    function commit(next, grid, shots = p.shots) {
+      if (next.tracks.video.some(e => e.source.kind === 'segment')) requireJobGates(p, 'segment');
+      const change = { ...editMirrors({ ...p, shots }, next, grid), gates: gatesAfterEdit };
+      // Validate both revisions and publish head first, all in one writer lock.
+      const result = store.writeEdl(p.id, next, edl?.revision ?? 0, { change, expectedRevision: p.revision });
+      gates.invalidate(p, { ...p, ...change });
+      return result;
+    }
+    if (a.action === 'build') {
+      if (edl?.change && edl.change.rung !== 'build' && a.reset !== true) {
+        throw fault('The edit has changes. Set reset to true to rebuild it.', 409, 'EDIT_HAS_CHANGES');
+      }
+      const shots = materialize(p, storedPlan(p)), grid = beatMap(p);
+      return commit(buildEdl({ ...p, shots }, grid, { ...meta, previous: edl, reset: a.reset }), grid, shots);
+    }
+    if (a.action === 'overlay' || a.action === 'end_card') {
+      const overlay = a.action === 'overlay' && a.overlay && { ...a.overlay, kind: 'text' };
+      if (a.action === 'overlay' ? !overlay : !a.endCard) throw fault('Expected an overlay or end card');
+      const change = overlay ? { overlays: [...p.overlays.filter(o => o.id !== overlay.id), overlay] } : { endCard: a.endCard };
+      normalizeProject({ ...p, ...change }, undefined, 2);
+      if (!edl) return patch(p, { ...change, gates: gatesAfterEdit });
+      const grid = editGrid(p, edl);
+      const frame = beat => beatFrame(grid, beat, edl.fps);
+      let update;
+      if (overlay) {
+        const event = { ...overlay, overlayId: overlay.id, startFrame: frame(overlay.startBeat),
+          frames: frame(overlay.startBeat + overlay.beats) - frame(overlay.startBeat) };
+        update = { tracks: { overlay: [...edl.tracks.overlay.filter(o => o.overlayId !== event.overlayId), event] } };
+      } else {
+        const last = edl.tracks.video.at(-1);
+        let beats = 0;
+        while (frame(beats) < last.startFrame + last.frames) beats++;
+        update = { endCard: a.endCard, totalFrames: frame(beats + a.endCard.beats) };
+      }
+      return commit(patchEdl(edl, update, p, grid, edl.revision, meta), grid);
+    }
+    if (!edl) throw fault('Build the edit first', 409);
+    if (!Number.isSafeInteger(a.expectedRevision)) throw fault('Supply the current edit expectedRevision');
+    if (a.expectedRevision !== edl.revision) {
+      throw Object.assign(fault('EDL revision conflict', 409, 'revision_conflict'), { actualRevision: edl.revision });
+    }
+    if (a.action === 'version') {
+      const label = typeof a.label === 'string' && a.label.trim();
+      if (!label) throw fault('Expected a version label');
+      const version = editVersion(p, edl.revision, label, meta.createdAt);
+      store.patch(p.id, { versions: [...p.versions, version] }, p.revision, edl.revision);
+      return version;
+    }
+    if (a.action === 'restore') {
+      if ((a.versionId === undefined) === (a.revision === undefined)) throw fault('Supply either revision or versionId');
+      const revision = a.versionId === undefined ? a.revision : versionRevision(p, a.versionId);
+      const target = store.readEdlRevision(p.id, revision);
+      if (!target) throw fault('Unknown edit revision ' + revision, 404, 'VERSION_NOT_FOUND');
+      const grid = editGrid(p, target);
+      return commit(restoreEdl(edl, target, p, grid, a.expectedRevision, meta), grid);
+    }
+    const grid = editGrid(p, edl);
+    if (a.action === 'shot') return commit(patchShot(edl, a.shotId, a.patch, p, grid, a.expectedRevision, meta), grid);
+    if (a.action === 'patch') return commit(patchEdl(edl, a.patch, p, grid, a.expectedRevision, meta), grid);
+    throw fault('Unknown edit action');
   }
   async function command(tool, a, binding, signal) {
     const op = tool + '.' + a.action;
@@ -589,8 +699,10 @@ export function createVideoStudioService({
       }
       return { surfaces: results, untrustedPageFields: ['resetText', 'pageText', 'account.plan'] };
     }
+    if (op === 'edit.show') return { edl: store.readEdl(a.projectId, a.expectedRevision) };
+    if (op === 'edit.history') return store.history(a.projectId, a.expectedRevision);
     const p = store.get(a.projectId);
-    if (a.expectedRevision !== undefined && op !== 'edit.patch' && a.expectedRevision !== p.revision) {
+    if (a.expectedRevision !== undefined && !['edit.patch', 'edit.shot', 'edit.restore', 'edit.version'].includes(op) && a.expectedRevision !== p.revision) {
       throw Object.assign(fault('Project revision changed', 409, 'revision_conflict'), { actualRevision: p.revision });
     }
     const apply = change => patch(p, change, a.expectedRevision);
@@ -644,7 +756,7 @@ export function createVideoStudioService({
         return tool === 'clips' ? { clips: p.clips, assets } : { scenes: p.scenes, styleBible: p.styleBible, assets };
       }
       targetOf(p, a, kind);
-      if (['generate','regenerate'].includes(a.action)) return ticket(jobs.enqueue(p.id, generationSpec(p, kind, a), binding));
+      if (['generate','regenerate'].includes(a.action)) return ticket(jobs.enqueue(p.id, nextGeneration(p, kind, a), binding));
       if (a.action === 'pick') {
         const selected = apply(attach(p, kind, a, a.assetId, true));
         await gates.present(p.id, tool, binding);
@@ -671,49 +783,7 @@ export function createVideoStudioService({
     }
     if (op === 'segments.list') return a.clipId ? find(p.clips, a.clipId, 'clip').segments : p.clips.map(({ id, segments }) => ({ clipId: id, segments }));
     if (op === 'segments.set') return (await segmentsFor(p, find(p.clips, a.clipId, 'clip'), a.segments, binding)).clips;
-    if (op === 'edit.show') return { edl: store.readEdl(p.id) };
-    if (op === 'edit.overlay' || op === 'edit.end_card') {
-      const change = op === 'edit.end_card' ? { endCard: a.endCard } : { overlays: [...p.overlays.filter(o => o.id !== a.overlay?.id), a.overlay] };
-      normalizeProject({ ...p, ...change });
-      const edl = store.readEdl(p.id);
-      if (!edl) return apply({ ...change, gates: refreshGates(p, 3) });
-      const grid = beatMap(p);
-      const frame = beat => beatFrame(grid, beat, edl.fps);
-      let update;
-      if (a.overlay) {
-        const event = { ...a.overlay, overlayId: a.overlay.id, startFrame: frame(a.overlay.startBeat),
-          frames: frame(a.overlay.startBeat + a.overlay.beats) - frame(a.overlay.startBeat) };
-        update = { tracks: { overlay: [...edl.tracks.overlay.filter(o => o.overlayId !== event.overlayId), event] } };
-      } else {
-        if (!a.endCard) throw fault('Expected an end card');
-        const videoEnd = edl.tracks.video.at(-1);
-        const frameEnd = videoEnd.startFrame + videoEnd.frames;
-        let beats = 0;
-        while (frame(beats) < frameEnd) beats++;
-        update = { endCard: a.endCard, totalFrames: frame(beats + a.endCard.beats) };
-      }
-      const next = patchEdl(edl, update, p, grid, edl.revision);
-      apply({ ...change, gates: refreshGates(p, 3) });
-      return store.writeEdl(p.id, next, edl.revision);
-    }
-    if (op === 'edit.build') {
-      const shots = materialize(p, storedPlan(p));
-      const edl = buildEdl({ ...p, shots }, beatMap(p));
-      const previous = store.readEdl(p.id);
-      patch(p, { shots, gates: refreshGates(p, 3) });
-      return store.writeEdl(p.id, edl, previous?.revision ?? 0);
-    }
-    if (op === 'edit.patch') {
-      const edl = store.readEdl(p.id);
-      if (!edl) throw fault('Build the edit first', 409);
-      const next = patchEdl(edl, a.patch, p, beatMap(p), a.expectedRevision);
-      if (next.tracks.video.some(e => e.source.kind === 'segment') && !gateApproved(p, 'clips')) {
-        throw Object.assign(fault('Approve the selected clip windows first', 409, 'GATE_OPEN'), { gate: 'clips' });
-      }
-      const result = store.writeEdl(p.id, next, a.expectedRevision);
-      patch(p, { gates: refreshGates(p, 3) });
-      return result;
-    }
+    if (tool === 'edit') return editCommand(p, a, binding);
     if (op === 'render.list') {
       const folder = store.folder(p.id);
       return { renders: p.renders.map(render => withMediaPath(folder, render)) };

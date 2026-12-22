@@ -28,8 +28,9 @@ import {
   getModelsForProfile,
   modelEffortIds,
   modelSelectorValue,
+  onOpencodeModelsChange,
 } from '../agent-runtime-options.js';
-import { getHiddenModels, HIDDEN_MODELS_EVENT, hiddenModelMatch } from '../ocp-hidden-models.js';
+import { acceptOpencodeVisibility, hiddenModelMatch, opencodeModelEnabled, opencodeVisibilityKnown, opencodeVisibilityState, selectorHiddenModels } from '../ocp-hidden-models.js';
 import { effortDescFor } from '../effort-i18n.js';
 import { on } from '../state.js';
 import { registerLaunchPrefetch } from '../launch-prefetch.js';
@@ -106,6 +107,10 @@ function agentsIcon(filled) {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${
     figure(0, [8, 8], 'M4.5 12.5a3.5 3.5 0 0 1 7 0')}${figure(1, [16, 8], 'M12.5 12.5a3.5 3.5 0 0 1 7 0')}${
     figure(2, [8, 15.5], 'M4.5 20a3.5 3.5 0 0 1 7 0')}${figure(3, [16, 15.5], 'M12.5 20a3.5 3.5 0 0 1 7 0')}</svg>`;
+}
+// Worker sandbox: a padlock, shut while the sandbox is on and open while it is off (two shapes, not two colours).
+function sandboxIcon(on) {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="${on ? 'M8 11V8a4 4 0 0 1 8 0v3' : 'M8 11V7a4 4 0 0 1 7.6-1.7'}"/></svg>`;
 }
 // English copy of the Agent density menu (i18n: assistant.agentDensity.levels.* / .cap.* / .desc.*): the level's
 // name, its cap as the menu's tag, and one sentence.
@@ -239,16 +244,6 @@ function normalizeCatalogModel(m, extra = {}) {
   };
 }
 
-/**
- * OpenCode ids disabled in Settings → OpenCode: this window's mirror plus the
- * server's list from the catalog (a window on another origin may lag).
- */
-function hiddenOpencodeIds(remote) {
-  const hidden = getHiddenModels();
-  for (const id of Array.isArray(remote?.hidden?.opencode) ? remote.hidden.opencode : (Array.isArray(remote?.opencodeHidden) ? remote.opencodeHidden : [])) hidden.add(String(id));
-  return hidden;
-}
-
 // The models the user hid (Assistant → Models), per provider, as the last catalog load saw them.
 let _hidden = { 'claude-code': new Set(), codex: new Set(), opencode: new Set(), antigravity: new Set() };
 
@@ -263,7 +258,7 @@ function hiddenSets(remote) {
     const pins = remote?.hiddenPins?.[provider];
     rowOnly[provider] = new Set(pins && typeof pins === 'object' ? Object.keys(pins).map(id => id.toLowerCase()) : []);
   }
-  out.opencode = new Set([...(out.opencode || []), ...hiddenOpencodeIds(remote)]);
+  out.opencode = selectorHiddenModels() || new Set();
   out.rowOnly = rowOnly;
   return out;
 }
@@ -274,15 +269,18 @@ function hiddenSets(remote) {
  * Codex / Antigravity: the id itself and nothing else, so an alias ("default",
  * "opus") is off only when the alias is on the list, whatever model it names,
  * and a concrete model that is off never takes an alias with it. "opus" and
- * "opus[1m]" are separate ids. OpenCode: full or bare id (this window's
- * Settings → OpenCode mirror counts too).
+ * "opus[1m]" are separate ids. OpenCode: full or bare id, after the first
+ * confirmed list in this window.
  * `resolved` is still taken (callers pass what the row resolves to) and no
  * longer decides anything.
  */
 export function hiddenModelFor(provider, id, { resolved: _resolved = null, sets = _hidden } = {}) {
   const want = String(id || '').trim().toLowerCase();
   if (!want || !provider) return null;
-  if (provider === 'opencode') return hiddenModelMatch(want, new Set([...(sets.opencode || []), ...getHiddenModels()]));
+  if (provider === 'opencode') {
+    if (sets === _hidden) return opencodeModelEnabled(want) ? null : want;
+    return hiddenModelMatch(want, sets.opencode || []);
+  }
   return (sets[provider] || new Set()).has(want) ? want : null;
 }
 
@@ -399,57 +397,109 @@ export function maritacaGroupRows(opencodeRows, remoteGroup = null) {
   return out;
 }
 
-/**
- * { 'claude-code': [...], codex: [...], opencode: [...], antigravity: [...] }: the models of every
- * Assistant model menu and of the Routes editor, from GET /api/assistant/catalog
- * (see mergeProviderModels). Models the user hid (Assistant → Models, and
- * Settings → OpenCode for OpenCode) never appear. `force` asks the server for a
- * new build instead of its cached one.
- */
+// Keep candidate rows separate from what a selector may display. The server
+// omits disabled rows, so a just-restored id may be known only to the compact
+// provider cache until the next catalog answer supplies its full metadata.
+let opencodeSource = null;
+let maritacaGroup = null;
+let opencodeWithheld = false; // the server cannot read the switches now and lists no OpenCode model, whatever this window knew
+const updateListeners = new Set();
+export function onModelCatalogUpdate(listener) {
+  updateListeners.add(listener);
+  return () => updateListeners.delete(listener);
+}
+
+function publishCatalog(catalog) {
+  _catalog = catalog;
+  for (const listener of [...updateListeners]) {
+    try { listener(catalog); } catch { /* independent menus */ }
+  }
+  return catalog;
+}
+
+function withOpencode(catalog) {
+  const hidden = selectorHiddenModels();
+  _hidden.opencode = hidden || new Set();
+  const local = getModelsForProfile('opencode');
+  const source = opencodeSource;
+  const rows = source ? [...source.rows] : local;
+  if (Array.isArray(source?.omitted) && source.omitted.length) {
+    const omitted = new Set(source.omitted.map(id => String(id).toLowerCase()));
+    for (const row of local) if (omitted.has(row.id.toLowerCase())) rows.push(row);
+  }
+  const visible = hidden && rows.length ? mergeProviderModels('opencode', rows, local) : [];
+  const maritaca = hidden ? maritacaGroupRows(visible, maritacaGroup).filter(m => opencodeModelEnabled(m.id)) : [];
+  const shown = new Map(maritaca.map(m => [m.id, m]));
+  return { ...catalog, opencode: visible.map(m => shown.get(m.id) || m), maritaca };
+}
+
+onOpencodeModelsChange(() => {
+  const next = withOpencode(_catalog || {});
+  if (_catalog || next.opencode.length) publishCatalog(next);
+  // A restored row may need its capabilities. Ask for the server's already
+  // filtered build in the background, never a forced CLI/provider refresh.
+  _catalogAt = 0;
+  scheduleCatalogReload();
+});
+
+/** One catalog for the toolbar, route card, editor and Studios. */
 export async function loadModelCatalog({ force = false } = {}) {
   if (!force && _catalog && Date.now() - _catalogAt < CATALOG_TTL_MS) return _catalog;
   if (_catalogLoading) return _catalogLoading;
   const epoch = _catalogEpoch;
   const serverForce = force || _catalogForceNext;
   _catalogForceNext = false;
-  _catalogLoading = (async () => {
-    const [remote] = await Promise.all([
-      fetchAssistantCatalog({ force: serverForce }).catch(() => null),
-      ...PROVIDERS.map(p => Promise.resolve(ensureModelsForProfile(p, force)).catch(() => [])),
-    ]);
+  const job = (async () => {
+    // Provider discovery can be slow. It supplements the catalog and never
+    // delays an authoritative answer. Only wait for lists needed as fallback.
+    const warm = new Map(PROVIDERS.map(p => [p, ensureModelsForProfile(p, force && p !== 'opencode').catch(() => [])]));
+    const remote = await fetchAssistantCatalog({ force: serverForce }).catch(() => null);
+    if (epoch !== _catalogEpoch) return loadModelCatalog();
+    const rows = remote?.models?.opencode;
+    const authoritative = Array.isArray(rows) && (rows.length || catalogSaysNone(remote, 'opencode', []));
+    if (authoritative) {
+      const omitted = remote.hidden?.opencode || remote.opencodeHidden;
+      opencodeSource = { rows, omitted: remote.listed?.opencode === 0 || !Array.isArray(omitted) ? [] : omitted };
+    }
+    if (remote) {
+      maritacaGroup = remote.routeGroups?.maritaca;
+      opencodeWithheld = !!remote.hiddenUnknown?.opencode;
+      acceptOpencodeVisibility(remote);
+    }
+    const missing = PROVIDERS.filter(p => {
+      const list = remote?.models?.[p];
+      return remote?.sources?.[p] === 'fallback' || (!list?.length && !catalogSaysNone(remote, p, []));
+    });
+    if (missing.length) {
+      // Don't hold a verified OpenCode list behind another provider's fallback.
+      if (authoritative) publishCatalog(withOpencode(_catalog || {}));
+      await Promise.all(missing.map(p => warm.get(p)));
+      if (epoch !== _catalogEpoch) return loadModelCatalog();
+    }
     const out = {};
-    // No catalog (request failed): the last known disabled lists still apply.
-    const sets = remote ? hiddenSets(remote) : { ..._hidden, opencode: new Set([...(_hidden.opencode || []), ...hiddenOpencodeIds(null)]) };
-    _hidden = sets;
+    if (remote) _hidden = hiddenSets(remote);
     if (remote?.providers) _providerInfo = remote.providers;
     for (const provider of PROVIDERS) {
+      if (provider === 'opencode') continue;
       const local = getModelsForProfile(provider) || [];
-      // An empty list the catalog vouches for is its answer: the window's own rows do not stand in for it.
-      out[provider] = catalogSaysNone(remote, provider, local)
+      out[provider] = remote?.hiddenUnknown?.[provider] || catalogSaysNone(remote, provider, local)
         ? []
-        : mergeProviderModels(provider, remote?.models?.[provider], local, { sets, remoteSource: remote?.sources?.[provider] || null });
+        : mergeProviderModels(provider, remote?.models?.[provider], local, { remoteSource: remote?.sources?.[provider] || null });
     }
-    // The Maritaca group (its rows stay in `opencode` too, for every lookup by the runnable spec; menus list them once).
-    out.maritaca = maritacaGroupRows(out.opencode, remote?.routeGroups?.maritaca || null);
-    // A lookup by the runnable spec (a saved route's label) reads the same row the group shows.
-    if (out.maritaca.length && out.maritaca[0].status !== 'unavailable') {
-      const shown = new Map(out.maritaca.map(m => [m.id, m]));
-      out.opencode = out.opencode.map(m => shown.get(m.id) || m);
-    }
-    _catalog = out;
-    // Not kept when built without the server's catalog, or when the lists changed
-    // while it loaded: the next open asks again.
-    _catalogAt = remote && epoch === _catalogEpoch ? Date.now() : 0;
+    _catalogAt = remote && opencodeVisibilityKnown() && !opencodeWithheld ? Date.now() : 0;
     _catalogPartial = !remote;
-    if (_catalogAt) keepCatalog(out, sets);
-    return out;
-  })().finally(() => { _catalogLoading = null; });
-  return _catalogLoading;
+    const value = withOpencode(out);
+    if (_catalogAt) keepCatalog(value, _hidden);
+    return publishCatalog(value);
+  })().finally(() => { if (_catalogLoading === job) _catalogLoading = null; });
+  _catalogLoading = job;
+  return job;
 }
 
 // The last complete catalog is also kept in sessionStorage (this tab only): after a reload the model menus
 // paint from it at once. Read back, it is due: the first load asks the server again.
-const CATALOG_STORE_KEY = 'synabun:assistant-model-catalog:v1';
+// v1 fallback rows could lack the provider prefix for ids containing a slash.
+const CATALOG_STORE_KEY = 'synabun:assistant-model-catalog:v2';
 function keepCatalog(catalog, sets) {
   try {
     if (typeof sessionStorage === 'undefined') return;
@@ -465,7 +515,8 @@ function keepCatalog(catalog, sets) {
     if (typeof sessionStorage === 'undefined' || _catalog) return;
     const kept = JSON.parse(sessionStorage.getItem(CATALOG_STORE_KEY) || 'null');
     if (!kept?.catalog || typeof kept.catalog !== 'object') return;
-    _catalog = kept.catalog;
+    // Session storage is a source of rows, never proof that they are enabled.
+    opencodeSource = { rows: Array.isArray(kept.catalog.opencode) ? kept.catalog.opencode : [], omitted: kept.hidden?.opencode };
     _catalogAt = 0;
     const sets = { rowOnly: {} };
     for (const provider of PROVIDERS) {
@@ -473,6 +524,7 @@ function keepCatalog(catalog, sets) {
       sets.rowOnly[provider] = new Set(Array.isArray(kept.rowOnly?.[provider]) ? kept.rowOnly[provider] : []);
     }
     _hidden = sets;
+    _catalog = withOpencode(kept.catalog);
   } catch { /* unreadable: the first load builds it */ }
 })();
 
@@ -508,7 +560,7 @@ export function antigravitySignInView(info, t = null) {
 
 /** UI metadata from the same catalog load; no second list or extra endpoint. */
 export function modelCatalogStatus() {
-  return { partial: _catalogPartial, hiddenCounts: Object.fromEntries(PROVIDERS.map(provider => [provider, _hidden[provider]?.size || 0])) };
+  return { partial: _catalogPartial, opencode: opencodeWithheld ? 'unavailable' : opencodeVisibilityState(), hiddenCounts: Object.fromEntries(PROVIDERS.map(provider => [provider, _hidden[provider]?.size || 0])) };
 }
 
 /** The catalog row for provider/model (covers "[1m]" / "[extended]" ids), else null. */
@@ -520,6 +572,10 @@ export function catalogModelRow(provider, model, catalog = _catalog) {
 
 export function invalidateModelCatalog() {
   _catalog = null;
+  opencodeSource = null;
+  maritacaGroup = null;
+  opencodeWithheld = false;
+  _catalogLoading = null;
   _catalogAt = 0;
   _catalogPartial = false;
   _catalogEpoch += 1;
@@ -528,10 +584,9 @@ export function invalidateModelCatalog() {
 }
 
 /**
- * Tells `listener` whenever the lists behind loadModelCatalog() changed: a model
- * hidden or shown, a provider listing other models (the server's
+ * Tells `listener` when discovery is due: a new provider list (the server's
  * `assistant:catalog-changed`), an OpenCode provider connected or removed. The
- * cache is already dropped when it is called. Returns the function that stops it.
+ * kept rows stay visible while the next build is fetched. Returns the function that stops it.
  */
 export function onModelCatalogChange(listener) {
   if (typeof listener !== 'function') return () => {};
@@ -540,7 +595,10 @@ export function onModelCatalogChange(listener) {
 }
 
 function modelListsChanged() {
-  invalidateModelCatalog();
+  // Keep the last filtered rows while replacing the discovery data.
+  _catalogAt = 0;
+  _catalogEpoch += 1;
+  _catalogLoading = null;
   _catalogForceNext = true;
   for (const listener of [..._catalogListeners]) {
     try { listener(); } catch { /* a listener's failure is its own */ }
@@ -578,11 +636,13 @@ export function resolvableModels(provider, keep = '', catalog = _catalog) {
 // A Settings → OpenCode checkbox or an Assistant → Models toggle (this window, or another via
 // sync), an OpenCode provider connected or removed in Settings, a provider listing other models.
 if (typeof document !== 'undefined') {
-  document.addEventListener(HIDDEN_MODELS_EVENT, modelListsChanged);
   document.addEventListener('ocp-providers-changed', modelListsChanged);
 }
-on('sync:opencode:hidden-models-changed', modelListsChanged);
-on('sync:assistant:hidden-models-changed', modelListsChanged);
+on('sync:assistant:hidden-models-changed', msg => {
+  if (msg?.opencodeVisibility) acceptOpencodeVisibility(msg);
+  if (msg?.opencodeVisibility && msg.changed?.length === 1 && msg.changed[0] === 'opencode') return;
+  modelListsChanged();
+});
 on('sync:assistant:catalog-changed', modelListsChanged);
 
 // Launch: the menus' lists are read once the page has painted, so the first model menu opens from them.
@@ -629,30 +689,13 @@ export async function openModelMenu(anchor, opts = {}) {
   } = opts;
   if (!anchor) return null;
   const tr = tf(t);
+  const opencodeUnavailable = () => tr('assistant.brain.opencodeUnavailable', 'Models unavailable: SynaBun could not read which ones are switched off. Reopen to try again.');
   const b = normalizeBrain(brain);
-  // The kept catalog paints the menu at once (it is read again in the background below, and an open menu
-  // follows it in place); only a first open, or a reload the user asked for, waits for the lists.
-  const kept = opts.forceReload === true ? null : cachedModelCatalog();
-  let catalog = {};
-  let failed = false;
-  let loading = null;
-  if (kept) {
-    catalog = kept;
-  } else {
-    anchor.setAttribute('aria-busy', 'true');
-    // Open immediately: a slow provider still has a visible, cancellable state.
-    loading = opts.routingEditor ? openMenu(anchor, {
-      title, className: 'asst-model-menu asst-route-model-menu',
-      items: [{ kind: 'info', label: tr('assistant.routes.editorState.loadingModels', 'Loading models…') }],
-      width: 380, zIndex: opts.zIndex ?? null, repositionOnResize: true,
-    }) : null;
-    if (loading) loading.el.setAttribute('aria-busy', 'true');
-    if (loading) { loading.el.setAttribute('role', 'dialog'); anchor.setAttribute('aria-haspopup', 'dialog'); }
-    try { catalog = await loadModelCatalog({ force: opts.forceReload === true }); } catch { failed = true; } finally { anchor.removeAttribute('aria-busy'); }
-    if (!anchor.isConnected || (loading && currentMenu() !== loading.el)) return null;
-  }
   if (opts.shouldOpen && !opts.shouldOpen()) return null;
-  const items = buildModelMenuItems(catalog);
+  const kept = cachedModelCatalog();
+  let items = kept ? buildModelMenuItems(kept)
+    : [{ kind: 'info', label: tr('assistant.routes.editorState.loadingModels', 'Loading models…') }];
+  let stop, stopFilter;
   const menu = openMenu(anchor, {
     title: title || tr('assistant.brain.model', 'Model'),
     items,
@@ -661,28 +704,35 @@ export async function openModelMenu(anchor, opts = {}) {
     placement,
     width: opts.routingEditor ? 380 : 300,
     role: 'menu',
+    onClose: () => { stop?.(); stopFilter?.(); },
     className: `asst-model-menu${opts.routingEditor ? ' asst-route-model-menu' : ''}`,
     zIndex: opts.zIndex ?? null,
     repositionOnResize: true,
     filterEmptyLabel: tr('assistant.routes.menu.noMatches', 'No matching models. Check Models for hidden choices.'),
   });
-  if (opts.routingEditor && menu) decorateRouteMenu(menu, failed);
-  // Painted from the kept catalog: read it again (fresh within its minute, else a background request) and
-  // redraw the open menu in place when the lists changed, leaving the filter, the scroll and the focus alone.
-  if (kept && menu && !opts.routingEditor) {
-    loadModelCatalog().then((next) => {
-      if (!next || next === kept || currentMenu() !== menu.el || !anchor.isConnected) return;
-      const nextItems = buildModelMenuItems(next);
-      if (menuItemsSignature(nextItems) !== menuItemsSignature(items)) menu.update({ items: nextItems, keepPlace: true });
-    }).catch(() => { /* the kept list stays */ });
+  if (!menu) return null;
+  if (!kept) menu.el.setAttribute('aria-busy', 'true');
+  if (opts.routingEditor) decorateRouteMenu(menu);
+  function redraw(next) {
+    if (!next || currentMenu() !== menu.el || !anchor.isConnected) return;
+    const nextItems = buildModelMenuItems(next);
+    menu.el.removeAttribute('aria-busy');
+    if (menuItemsSignature(nextItems) === menuItemsSignature(items)) return;
+    items = nextItems;
+    menu.update({ items, keepPlace: true });
+    if (opts.routingEditor) decorateRouteMenu(menu);
   }
+  stop = onModelCatalogUpdate(redraw);
+  loadModelCatalog({ force: opts.forceReload === true }).catch(() => redraw(cachedModelCatalog() || {}));
+  opts.accountsReady?.then(() => redraw(cachedModelCatalog()));
   return menu;
 
   function buildModelMenuItems(catalog) {
     const metadata = modelCatalogStatus();
     const items = [];
-    if (Array.isArray(opts.accountItems) && opts.accountItems.length) {
-      items.push({ kind: 'header', label: opts.accountTitle || tr('assistant.brain.account', 'Account profile') }, ...opts.accountItems, { kind: 'separator' });
+    const accounts = typeof opts.accountItems === 'function' ? opts.accountItems() : opts.accountItems;
+    if (accounts?.length) {
+      items.push({ kind: 'header', label: opts.accountTitle || tr('assistant.brain.account', 'Account profile') }, ...accounts, { kind: 'separator' });
     }
     if (includeHere) {
       items.push({ kind: 'radio', id: '__here', label: hereLabel || tr('assistant.routes.brainDecides', 'Let the brain decide'), selected: !current, onSelect: () => onSelect?.({ here: true }) });
@@ -691,8 +741,18 @@ export async function openModelMenu(anchor, opts = {}) {
     // Assistant can run on (BRAIN_PROVIDERS, Antigravity included); a route or a dispatch names its own providers.
     const list = withViaGroups(Array.isArray(providers) && providers.length ? PROVIDERS.filter(p => providers.includes(p)) : BRAIN_PROVIDERS);
     let listed = 0;
+    let withheld = false;
     for (const provider of list) {
       const run = runnableProvider(provider);
+      if (run === 'opencode' && metadata.opencode !== 'known') {
+        if (provider !== run) continue;
+        withheld = metadata.opencode === 'unavailable';
+        if (withheld) {
+          const meta = providerMeta(provider);
+          items.push({ kind: 'header', label: meta.label, icon: meta.icon, color: meta.color }, { kind: 'info', label: opencodeUnavailable() });
+        } else items.push({ kind: 'info', label: tr('assistant.routes.editorState.loadingModels', 'Loading models…') });
+        continue;
+      }
       // A row listed in a group (Maritaca) is shown there only, never twice.
       const rows = (catalog[provider] || []).filter(m => !(provider === 'opencode' && Array.isArray(catalog.maritaca) && isMaritacaOpenCodeId(m?.id)));
       const models = rows.filter(m => m.status === 'unavailable' || typeof accept !== 'function' || accept(run, m));
@@ -701,7 +761,7 @@ export async function openModelMenu(anchor, opts = {}) {
       listed += models.length;
       const meta = providerMeta(provider);
       const hiddenCount = metadata.hiddenCounts[provider] || 0;
-      const note = opts.routingEditor && provider === run ? tr('assistant.routes.menu.hiddenCount', '{count} hidden in Models', { count: hiddenCount }) : warnSwitch && run !== b.provider ? tr('assistant.brain.newConversation', 'starts a new conversation') : '';
+      const note = opts.routingEditor && provider === run ? tr('assistant.routes.menu.hiddenCount', '{count} hidden in Models', { count: hiddenCount }) : warnSwitch && run !== b.provider ? tr('assistant.brain.newConversation', 'continues in a new session') : '';
       items.push({ kind: 'header', label: meta.label, icon: meta.icon, color: meta.color, note });
       const rowBrand = provider === 'maritaca' ? { icon: meta.icon, color: meta.color } : {};
       const unavailable = models.filter(m => m.status === 'unavailable');
@@ -728,8 +788,8 @@ export async function openModelMenu(anchor, opts = {}) {
       if (opts.routingEditor && !models.length) items.push({ kind: 'info', label: typeof accept === 'function' ? tr('assistant.routes.menu.noCompatible', 'No compatible models shown for this provider.') : tr('assistant.routes.menu.providerEmpty', 'No models shown for this provider.') });
     }
     // Nothing passes the filter (e.g. no model makes video yet): say so instead of an empty list.
-    if (!listed && typeof accept === 'function' && emptyLabel) items.push({ kind: 'info', label: emptyLabel });
-    if (opts.routingEditor && !listed && typeof accept !== 'function') items.push({ kind: 'info', label: tr('assistant.routes.editorState.modelsEmpty', 'No models are available. Check Models or connect a provider, then reload.') });
+    if (!listed && !withheld && typeof accept === 'function' && emptyLabel) items.push({ kind: 'info', label: emptyLabel });
+    if (opts.routingEditor && !listed && !withheld && typeof accept !== 'function') items.push({ kind: 'info', label: tr('assistant.routes.editorState.modelsEmpty', 'No models are available. Check Models or connect a provider, then reload.') });
     if (allowCustom) {
       items.push({ kind: 'separator' });
       items.push({
@@ -737,6 +797,7 @@ export async function openModelMenu(anchor, opts = {}) {
         placeholder: tr('assistant.brain.modelCustom', 'Custom model id…'),
         onSubmit: (v) => {
           const provider = current?.provider || b.provider;
+          if (provider === 'opencode' && modelCatalogStatus().opencode === 'unavailable') { onToast?.(opencodeUnavailable()); return; }
           const disabled = hiddenModelFor(provider, v);
           if (disabled) {
             onToast?.(tr('assistant.brain.modelDisabled', "{model} is disabled in the Assistant's Models list.", { model: disabled }));
@@ -752,7 +813,7 @@ export async function openModelMenu(anchor, opts = {}) {
     return items;
   }
 
-  function decorateRouteMenu(menu, failed) {
+  function decorateRouteMenu(menu) {
     const metadata = modelCatalogStatus();
     // Search and a custom-id input belong to a dialog; choices are a radio group.
     // A menu role cannot contain these form fields or recovery buttons.
@@ -767,14 +828,23 @@ export async function openModelMenu(anchor, opts = {}) {
       menu.list.setAttribute('role', visible.length ? 'radiogroup' : 'group');
       menu.list.setAttribute('aria-labelledby', `${menu.el.id}-title`);
     };
-    groupRole(); menu.el.querySelector('.asst-dd-filter')?.addEventListener('input', groupRole);
-    // Outside the filter's scroller: recovery stays visible, including zero results.
-    const footer = document.createElement('div'); footer.className = 'asst-route-menu-foot';
-    const note = document.createElement('div'); note.className = 'asst-dd-info';
-    note.textContent = failed || metadata.partial ? tr('assistant.routes.menu.failed', 'Model list could not be refreshed. Provider lists may be out of date.') : tr('assistant.routes.menu.hiddenHelp', 'Missing a model? Your Models list controls what is shown.');
-    note.setAttribute('role', 'status'); footer.append(note);
+    stopFilter?.();
+    const filter = menu.el.querySelector('.asst-dd-filter');
+    groupRole();
+    filter?.addEventListener('input', groupRole);
+    stopFilter = () => filter?.removeEventListener('input', groupRole);
+    // Keep the existing footer and custom input (including any typed id) across updates.
+    const previous = menu.el.querySelector('.asst-route-menu-foot');
+    const footer = previous || el('div', 'asst-route-menu-foot');
+    const note = footer.querySelector('.asst-dd-info') || el('div', 'asst-dd-info');
+    note.textContent = metadata.partial ? tr('assistant.routes.menu.failed', 'Model list could not be refreshed. Provider lists may be out of date.') : tr('assistant.routes.menu.hiddenHelp', 'Missing a model? Your Models list controls what is shown.');
+    if (!previous) { note.setAttribute('role', 'status'); footer.append(note); }
     const customInput = menu.list.querySelector('.asst-dd-input');
-    if (customInput) footer.append(customInput);
+    if (customInput) {
+      if (footer.querySelector('.asst-dd-input')) customInput.remove();
+      else note.after(customInput);
+    }
+    if (previous) { menu.reposition(); return; }
     for (const [label, action] of [
       ...(typeof opts.onManageModels === 'function' ? [[tr('assistant.models.manage', 'Manage models…'), () => { closeMenu(); opts.onManageModels(); }]] : []),
       [tr('assistant.routes.reloadModels', 'Reload models'), () => { closeMenu(); openModelMenu(anchor, { ...opts, forceReload: true }); }],
@@ -807,8 +877,10 @@ function menuItemsSignature(items) {
 // `tests` is the session's Test density, not a brain field: it shows only while the host supplies a level.
 // `agents` (agents-p4) is the session's Agent density, next to it, under the same rule.
 const FIELDS = ['model', 'effort', 'variant', 'mode', 'tests', 'agents', 'account', 'project'];
+// Not one of these menus: the global worker sandbox, a switch right after `agents` in a host that offers it.
+const SANDBOX = 'sandbox';
 // Slot of each field: the composer row (the brain and how it acts) · the toolbar (where it works).
-const FIELD_GROUP = { model: 'brain', effort: 'brain', variant: 'brain', mode: 'brain', tests: 'brain', agents: 'brain', account: 'brain', project: 'context', mcp: 'context' };
+const FIELD_GROUP = { model: 'brain', effort: 'brain', variant: 'brain', mode: 'brain', tests: 'brain', agents: 'brain', [SANDBOX]: 'brain', account: 'brain', project: 'context', mcp: 'context' };
 
 /**
  * createBrainPicker(host, hooks) — `host` is either one element (all fields in
@@ -819,6 +891,7 @@ const FIELD_GROUP = { model: 'brain', effort: 'brain', variant: 'brain', mode: '
  *          menuPlacement: 'below' (default) | 'above' | 'auto',
  *          getTestDensity() → level | null (null hides the field), onTestDensity(level),
  *          getAgentDensity() → level | null (null hides the field), onAgentDensity(level),
+ *          getWorkerSandbox() → describeWorkerSandbox(…) + { busy } | null (null hides the switch), onWorkerSandbox(),
  *          onProjects(projects) — the registered projects were (re)loaded }
  */
 export function createBrainPicker(host, hooks = {}) {
@@ -831,15 +904,22 @@ export function createBrainPicker(host, hooks = {}) {
   if (single) host.appendChild(root);
 
   const buttons = {};
-  for (const field of FIELDS) {
+  const hasSandbox = typeof hooks.getWorkerSandbox === 'function';
+  for (const field of hasSandbox ? FIELDS.flatMap((f) => (f === 'agents' ? [f, SANDBOX] : [f])) : FIELDS) {
     const btn = el('button', `asst-dd asst-dd-${field}`);
     btn.type = 'button';
     btn.dataset.field = field;
-    btn.setAttribute('aria-haspopup', 'menu');
-    btn.setAttribute('aria-expanded', 'false');
-    btn.innerHTML = `<span class="asst-icon" aria-hidden="true"></span><span class="asst-dd-label"></span><span class="asst-dd-caret" aria-hidden="true">${ICON_CARET}</span>`;
+    const isSwitch = field === SANDBOX;
+    if (isSwitch) btn.setAttribute('role', 'switch');
+    else {
+      btn.setAttribute('aria-haspopup', 'menu');
+      btn.setAttribute('aria-expanded', 'false');
+    }
+    btn.innerHTML = `<span class="asst-icon" aria-hidden="true"></span><span class="asst-dd-label"></span>${isSwitch ? '' : `<span class="asst-dd-caret" aria-hidden="true">${ICON_CARET}</span>`}`;
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
+      // Safari does not focus a clicked button: the alert gives the keyboard back to what had it.
+      if (isSwitch) { closeMenu(); btn.focus({ preventScroll: true }); openField(field, btn); return; }
       if (isMenuOpen(btn)) { closeMenu(); return; }
       openField(field, btn);
     });
@@ -1026,6 +1106,11 @@ export function createBrainPicker(host, hooks = {}) {
     return level ? normalizeAgentDensity(level) : null;
   }
 
+  /** The worker sandbox as the host describes it, or null while its state is not known. */
+  function workerSandbox() {
+    return (hasSandbox && hooks.getWorkerSandbox()) || null;
+  }
+
   function setBtn(field, { label, icon, color, hidden, disabled, tooltip, aria }) {
     const btn = buttons[field];
     if (!btn) return;
@@ -1182,6 +1267,16 @@ export function createBrainPicker(host, hooks = {}) {
     const agentsLabel = agents ? agentDensityLabel(agents, hooks.t) : '';
     setBtn('agents', { label: agentsLabel, icon: agentsIcon(agentDensityFigures(agents)), hidden: !agents, tooltip: agents ? `${t('assistant.agentDensity.title', 'Agent density')}: ${agentsLabel} (${agentDensityCap(agents, hooks.t)})` : '' });
     if (agents) buttons.agents.dataset.level = agents; else delete buttons.agents.dataset.level;
+    // The worker sandbox, right after it: a switch whose name stays the same; its state is aria-checked, the padlock
+    // and the word "off" on the label.
+    if (hasSandbox) {
+      const sandbox = workerSandbox();
+      setBtn(SANDBOX, { label: sandbox?.short || '', icon: sandboxIcon(sandbox?.on !== false), hidden: !sandbox, tooltip: sandbox?.tip || '', aria: sandbox?.label });
+      buttons.sandbox.setAttribute('aria-checked', sandbox?.on ? 'true' : 'false');
+      buttons.sandbox.setAttribute('aria-description', sandbox ? `${sandbox.value}. ${sandbox.hint}` : '');
+      buttons.sandbox.classList.toggle('asst-dd-warn', sandbox?.on === false);
+      if (sandbox?.busy) buttons.sandbox.setAttribute('aria-busy', 'true'); else buttons.sandbox.removeAttribute('aria-busy');
+    }
     renderTools(brain);
     renderEmptyProject(brain);
   }
@@ -1251,6 +1346,7 @@ export function createBrainPicker(host, hooks = {}) {
       { field: 'tests', label: t('assistant.tests.title', 'Test density'), value: testDensity() ? testDensityLabel(testDensity(), hooks.t) : '', icon: testsIcon(testDensityBars(testDensity())), hidden: !testDensity() },
       // agents-p4
       { field: 'agents', label: t('assistant.agentDensity.title', 'Agent density'), value: agentDensity() ? `${agentDensityLabel(agentDensity(), hooks.t)} (${agentDensityCap(agentDensity(), hooks.t)})` : '', icon: agentsIcon(agentDensityFigures(agentDensity())), hidden: !agentDensity() },
+      { field: SANDBOX, label: workerSandbox()?.label || '', value: workerSandbox()?.value || '', icon: sandboxIcon(workerSandbox()?.on !== false), hidden: !workerSandbox(), checked: workerSandbox()?.on === true },
       { field: 'account', label: t('assistant.brain.accountShort', 'Account'), value: accountValue(brain), icon: ICON_ACCOUNT, hidden: !ACCOUNT_PROVIDERS.has(brain.provider) },
     ];
   }
@@ -1283,7 +1379,7 @@ export function createBrainPicker(host, hooks = {}) {
   async function refresh(force = false) {
     const brain = currentBrain();
     if (loading) await loading;
-    if (force) invalidateModelCatalog();
+    if (force) _catalogAt = 0;
     loading = ensureLoaded(brain.provider, { force }).finally(() => { loading = null; });
     await loading;
     if (destroyed) return;
@@ -1312,11 +1408,8 @@ export function createBrainPicker(host, hooks = {}) {
     if (field === 'model') {
       // The account rows come from the kept lists; they are read again in the background once loaded.
       // Antigravity has no SynaBun account: its sign-in state comes with the catalog.
-      if (ACCOUNT_PROVIDERS.has(brain.provider) || brain.provider === 'antigravity') {
-        if (_warmProviders.has(brain.provider)) ensureLoaded(brain.provider).catch(() => {});
-        else await ensureLoaded(brain.provider);
-      }
       const antigravity = brain.provider === 'antigravity';
+      const accountsReady = ACCOUNT_PROVIDERS.has(brain.provider) || antigravity ? ensureLoaded(brain.provider).catch(() => {}) : null;
       await openModelMenu(anchor, {
         brain,
         shouldOpen,
@@ -1324,7 +1417,8 @@ export function createBrainPicker(host, hooks = {}) {
         placement,
         current: { provider: brain.provider, model: brain.model },
         warnSwitch: true,
-        accountItems: ACCOUNT_PROVIDERS.has(brain.provider) ? accountItems(brain) : antigravity ? antigravitySignInItems() : [],
+        accountsReady,
+        accountItems: () => ACCOUNT_PROVIDERS.has(brain.provider) ? accountItems(brain) : antigravity ? antigravitySignInItems() : [],
         accountTitle: antigravity ? t('assistant.brain.antigravitySignIn', 'Antigravity sign-in') : accountText('menuTitle', {}, accountProvider(brain)),
         onToast: hooks.onToast,
         onManageModels: hooks.onManageModels,
@@ -1350,6 +1444,10 @@ export function createBrainPicker(host, hooks = {}) {
         })),
         placement, role: 'menu', className: 'asst-tests-menu',
       });
+      return;
+    }
+    if (field === SANDBOX) {
+      if (workerSandbox()) hooks.onWorkerSandbox?.();
       return;
     }
     // agents-p4: the session's own setting too: nothing to load. A radio menu, each level with its cap.

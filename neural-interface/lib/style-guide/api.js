@@ -36,6 +36,7 @@
 // `compat=v1` and gets the v1 keys mirrored into `config` (schema.js withV1Mirror).
 
 import express from 'express';
+import { isAgentCall } from '../owner-authority.js';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
@@ -69,7 +70,7 @@ function fail(res, error) {
   return res.status(status).json({ ok: false, error: error?.message || String(error), code: known ? error.code : status === 400 ? 'BAD_REQUEST' : 'INTERNAL_ERROR' });
 }
 
-export function registerStyleGuideRoutes(app, { store, fetchImpl = null, log = () => {} } = {}) {
+export function registerStyleGuideRoutes(app, { store, ownerPage = req => !isAgentCall(req), refuseOwner, fetchImpl = null, log = () => {} } = {}) {
   if (!app || !store) throw new Error('registerStyleGuideRoutes requires an app and a store');
 
   /** The registered project a request names, or null after answering 400 / 403. */
@@ -229,13 +230,19 @@ export function registerStyleGuideRoutes(app, { store, fetchImpl = null, log = (
     res.json({ ok: true, id: result.id, pending: result.pending, ignored: result.ignored, diff: result.diff });
   }));
 
-  app.post('/api/style-guide/proposals/:id/accept', route((req, res) => {
+  function requireDecisionOwner(req, res, next) {
+    if (ownerPage(req)) return next();
+    const error = 'Review proposals on your Style Guide page.';
+    if (refuseOwner) return refuseOwner(req, res, error);
+    return res.status(403).json({ ok: false, code: 'UI_ONLY', error });
+  }
+  app.post('/api/style-guide/proposals/:id/accept', requireDecisionOwner, route((req, res) => {
     const project = projectOf(res, req.body?.projectPath);
     if (!project) return;
     res.json(saved(project, store.acceptProposal(project.path, req.params.id)));
   }));
 
-  app.post('/api/style-guide/proposals/:id/reject', route((req, res) => {
+  app.post('/api/style-guide/proposals/:id/reject', requireDecisionOwner, route((req, res) => {
     const project = projectOf(res, req.body?.projectPath);
     if (!project) return;
     store.rejectProposal(project.path, req.params.id);

@@ -1,6 +1,7 @@
 import { buildClaudeMcpEntry } from './mcp-client-config.js';
 // External definitions stay at the launch boundary. Public views contain names and availability only.
 import { existsSync, realpathSync, readFileSync, mkdirSync, writeFileSync, renameSync, chmodSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseJsonc, mcpServersOf, mergedOpencodeConfig, readOpencodeConfigDocuments } from './opencode-config.js';
@@ -13,6 +14,8 @@ const external = name => name !== 'SynaBun';
 export const EXTERNAL_SERVER_LIMITATIONS = Object.freeze({ codex: 'Plugin-provided MCP servers cannot be enumerated from config.toml', 'claude-code': 'claude.ai connectors are unavailable under strict MCP configuration', antigravity: 'A project\'s own .agents/mcp_config.json still loads into an Antigravity session; managed brains, workers and restricted panel sessions refuse enabled project servers before starting agy' });
 /** Where Antigravity keeps its MCP servers: { mcpServers: { name: { command, args, env, disabled } | { serverUrl, headers, disabled } } }. */
 export function antigravityMcpConfigPath(home = homedir()) { return join(home, '.gemini', 'config', 'mcp_config.json'); }
+export const reservedBrokerName = name => typeof name === 'string' && /(?:^|[._:-])synabun$/i.test(name);
+export const reservedBrokerHint = 'This server name is reserved for SynaBun. Rename the external server to remove the SynaBun suffix.';
 export const externalServerName = name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(name) && external(name);
 // `reason` and `errno` say what went wrong without the path or a byte of the file; they reach the page.
 const discoveryFailure = (message, reason, errno = null) => Object.assign(new Error(message), { code: 'MCP_DISCOVERY_FAILED', reason, ...(errno ? { errno } : {}) });
@@ -26,8 +29,8 @@ function document(path) {
   try { return object(parseJsonc(text)); }
   catch { throw discoveryFailure('Could not parse an MCP configuration source', 'unparseable'); }
 }
-/** Names/kinds/enabled only: Codex keeps definitions and secrets in its own TOML. Quoted dotted names stay whole. */
-export function parseCodexMcpServers(text = '') {
+/** Public rows expose names, kinds and enabled state only. Optional broker definitions stay in a caller-local map. */
+export function parseCodexMcpServers(text = '', definitions = null) {
   // Structural TOML reader: supports tables, dotted/quoted keys and inline maps without copying definitions.
   const tokens = []; let at = 0;
   const input = String(text);
@@ -107,11 +110,18 @@ export function parseCodexMcpServers(text = '') {
     if (path[0] !== 'mcp_servers') return;
     if (path.length === 1 && item && typeof item === 'object') { for (const [name, entry] of Object.entries(item)) observe(['mcp_servers', name], entry); return; }
     const name = path[1]; if (name === undefined) return;
+    // Optional private sink for an execution. Never put credentials on a catalog row.
+    if (definitions && item !== undefined) {
+      const entry = definitions.get(name) || Object.create(null);
+      if (path.length === 2) Object.assign(entry, item);
+      else put(entry, path.slice(2), item);
+      definitions.set(name, entry);
+    }
     if (!rows.has(name)) rows.set(name, { kind: 'stdio', enabled: true });
     const info = rows.get(name);
-    if (path.length === 2 && item && typeof item === 'object') { if (typeof item.url === 'string') info.kind = 'http'; if (item.enabled === false) info.enabled = false; }
+    if (path.length === 2 && item && typeof item === 'object') { if (typeof item.url === 'string') info.kind = 'http'; if ('enabled' in item && item.enabled !== true) info.enabled = false; }
     if (path.length === 3 && path[2] === 'url') info.kind = 'http';
-    if (path.length === 3 && path[2] === 'enabled') info.enabled = item !== false;
+    if (path.length === 3 && path[2] === 'enabled') info.enabled = item === true;
   }
   while (index < tokens.length) {
     skipLines(); if (!tokens[index]) break;
@@ -147,23 +157,54 @@ export function claudePluginDefinitions(pluginRoot, manifest = document(join(plu
 }
 function claudeEntry(entry) { return structuredClone(entry); }
 
-/** This is the only filesystem discovery boundary; definitions never escape through servers/catalogView. */
-export function externalServerInventory({ provider, cwd = process.cwd(), codexHome, home = homedir(), dataHome, registry, opencodeConfig, antigravityConfigPath = antigravityMcpConfigPath(home), readProject = true, env = process.env } = {}) {
-  const reg = registry || (dataHome ? document(join(dataHome, 'data', 'mcp-registry.json')) : {});
+// A missing access file is different from a valid registry with an unset switch.
+// Keep ordinary panels independent. Managed tasks can still run without external servers.
+export function managedRegistry(dataHome, supplied) {
+  const bad = () => { throw discoveryFailure('Invalid MCP access policy', 'unparseable'); };
+  let reg = supplied;
+  if (reg === undefined) {
+    const text = dataHome && read(join(dataHome, 'data', 'mcp-registry.json'));
+    if (text == null) return null;
+    try { reg = JSON.parse(text); } catch { bad(); }
+  }
+  if (object(reg) !== reg) bad();
+  if ('agentAccess' in reg && (object(reg.agentAccess) !== reg.agentAccess ||
+      Object.values(reg.agentAccess).some(flag => typeof flag !== 'boolean'))) bad();
+  if ('servers' in reg && (object(reg.servers) !== reg.servers ||
+      Object.values(reg.servers).some(entry => !validFlags(entry)))) bad();
+  if (!('agentAccess' in reg) && reg.activeProfile &&
+      !Array.isArray(reg.profiles?.[reg.activeProfile]?.servers)) bad();
+  return reg;
+}
+
+function validFlags(entry) {
+  return object(entry) === entry && ['enabled','disabled','builtin'].every(key =>
+    !(key in entry) || typeof entry[key] === 'boolean');
+}
+
+/** Definitions never escape through servers/catalogView. */
+export function externalServerInventory({ managed = false, provider, cwd = process.cwd(), codexHome, home = homedir(), dataHome, registry, opencodeConfig, antigravityConfigPath = antigravityMcpConfigPath(home), readProject = true, env = process.env } = {}) {
+  const policy = managed ? managedRegistry(dataHome, registry) : null;
+  const reg = managed ? policy || {} : registry || (dataHome ? document(join(dataHome, 'data', 'mcp-registry.json')) : {});
+  const privateCodex = new Map();
   const access = agentAccessFrom(reg), definitions = new Map(), rows = new Map();
   function add(name, entry, source, deliverable = true, reason = null, kind = null) {
     if (!external(name)) return;
+    const denied = managed && (!policy || !validFlags(entry) || reg.servers?.[name]?.disabled === true ||
+      reg.servers?.[name]?.enabled === false || reg.servers?.[name]?.builtin === true ||
+      !externalServerName(name) || reservedBrokerName(name) || /__/.test(name) || name === 'codex_apps' ||
+      source === 'project' || source === 'local');
     const enabled = entry.enabled !== false && entry.disabled !== true;
     const transport = provider === 'codex' || (entry.url ? typeof entry.url === 'string' : Array.isArray(entry.command) ? entry.command.length > 0 : typeof entry.command === 'string' && !!entry.command);
     const supported = provider !== 'claude-code' || (entry.url ? ['http', 'streamable-http', 'sse', 'ws'].includes(entry.type) : entry.type === undefined || entry.type === 'stdio');
     const reserved = provider === 'claude-code' && Object.hasOwn(Object.prototype, name);
     const available = deliverable && enabled && transport && supported && !reserved;
-    rows.set(name, { name, provider, source, kind: kind || (entry.url ? entry.type === 'ws' ? 'ws' : entry.type === 'sse' ? 'sse' : 'http' : 'stdio'), deliverable: available, selectable: externalServerName(name), ...(available ? {} : { reason: reason || (!enabled ? 'disabled-in-provider' : 'unsupported-definition') }), blocked: access[name] === false });
+    rows.set(name, { name, provider, source, kind: kind || (entry.url ? entry.type === 'ws' ? 'ws' : entry.type === 'sse' ? 'sse' : 'http' : 'stdio'), deliverable: available, selectable: externalServerName(name), ...(available ? {} : { reason: reason || (!enabled ? 'disabled-in-provider' : 'unsupported-definition') }), ...(managed && reservedBrokerName(name) ? { reason: 'reserved-name' } : {}), blocked: denied || access[name] === false });
     definitions.set(name, entry);
   }
   if (provider === 'codex') {
     for (const [path, source] of [[join(codexHome || env.CODEX_HOME || join(home, '.codex'), 'config.toml'), 'user'], [join(cwd, '.codex', 'config.toml'), 'project']]) {
-      for (const [name, info] of parseCodexMcpServers(read(path, ''))) add(name, info, source, true, null, info.kind);
+      for (const [name, info] of parseCodexMcpServers(read(path, ''), managed ? privateCodex : null)) add(name, info, source, true, null, info.kind);
     }
   } else if (provider === 'opencode') {
     const configDir = env.OPENCODE_CONFIG_DIR || join(env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode');
@@ -185,14 +226,18 @@ export function externalServerInventory({ provider, cwd = process.cwd(), codexHo
     }
   } else if (provider === 'claude-code') {
     const configDir = env.CLAUDE_CONFIG_DIR || join(home, '.claude');
-    const settings = { ...document(join(configDir, 'settings.json')), ...document(join(cwd, '.claude', 'settings.json')), ...document(join(cwd, '.claude', 'settings.local.json')) };
+    const layers = [join(configDir,'settings.json'),join(cwd,'.claude','settings.json'),join(cwd,'.claude','settings.local.json')].map(file => document(file));
+    const settings = Object.assign({}, ...layers);
+    for (const layer of layers) {
+      if ('enabledPlugins' in layer && object(layer.enabledPlugins) !== layer.enabledPlugins) throw discoveryFailure('Invalid plugin settings','unparseable');
+    }
     // Registry entries are a compatibility fallback for FleetView's pre-Phase-2 registry-only servers.
     for (const [name, entry] of Object.entries(object(reg.servers))) if (!entry.builtin) {
       add(name, buildClaudeMcpEntry(entry), 'registry');
     }
     const user = document(env.CLAUDE_CONFIG_DIR ? join(configDir, '.claude.json') : join(home, '.claude.json'));
     for (const [name, entry] of Object.entries(object(user.mcpServers))) add(name, claudeEntry(entry), 'user');
-    const disabled = new Set([...(settings.disabledMcpjsonServers || []), ...(claudeProject(user, cwd)?.disabledMcpjsonServers || [])]);
+    const disabled = new Set([...layers.flatMap(layer => layer.disabledMcpjsonServers || []), ...(claudeProject(user, cwd)?.disabledMcpjsonServers || [])]);
     for (const [name, entry] of Object.entries(object(document(join(cwd, '.mcp.json')).mcpServers))) {
       const approved = !disabled.has(name) && (settings.enableAllProjectMcpServers === true || claudeProject(user, cwd)?.enableAllProjectMcpServers === true || settings.enabledMcpjsonServers?.includes(name) || claudeProject(user, cwd)?.enabledMcpjsonServers?.includes(name));
       add(name, claudeEntry(entry), 'project', !!approved, 'project-not-approved');
@@ -200,7 +245,7 @@ export function externalServerInventory({ provider, cwd = process.cwd(), codexHo
     for (const [name, entry] of Object.entries(object(claudeProject(user, cwd)?.mcpServers))) add(name, claudeEntry(entry), 'local');
     const installed = document(join(configDir, 'plugins', 'installed_plugins.json'));
     for (const [key, installs] of Object.entries(object(installed.plugins))) {
-      if (settings.enabledPlugins?.[key] === false) continue;
+      if (layers.some(layer => layer.enabledPlugins?.[key] === false)) continue;
       const install = (Array.isArray(installs) ? installs : [installs]).filter(row => row?.installPath && (!row.projectPath || canonical(row.projectPath) === canonical(cwd))).at(-1);
       if (!install) continue;
       const manifest = document(join(install.installPath, '.claude-plugin', 'plugin.json'));
@@ -215,13 +260,24 @@ export function externalServerInventory({ provider, cwd = process.cwd(), codexHo
     for (const name of disabled) if (rows.has(name)) Object.assign(rows.get(name), { deliverable: false, reason: 'disabled-in-provider' });
   }
   const servers = [...rows.values()].sort((a, b) => a.name.localeCompare(b.name));
-  return { provider, servers, definitionFor(name) {
-    const definition = definitions.get(name);
-    if (!definition) return undefined;
-    const entry = structuredClone(definition);
-    if (provider === 'claude-code' && dataHome && object(reg.servers)[name] && !entry.url) entry.env = { ...object(entry.env), ...document(join(dataHome, 'data', 'mcp', name, 'env.json')) };
-    return entry;
-  }, isBlocked(name) { return access[name] === false; } };
+  return { provider, servers,
+    nativeEntry(name) { return structuredClone(privateCodex.get(name)); },
+    disabledToolsFor(name) {
+      const disabled = privateCodex.get(name)?.disabled_tools ?? [];
+      if (!Array.isArray(disabled) || disabled.some(tool => typeof tool !== 'string')) throw discoveryFailure('Invalid Codex exclusions','unparseable');
+      return [...disabled];
+    },
+    definitionFor(name) {
+      const definition = definitions.get(name);
+      if (!definition) return undefined;
+      const entry = structuredClone(definition);
+      if (provider === 'claude-code' && dataHome && object(reg.servers)[name] && !entry.url) {
+        entry.env = { ...object(entry.env), ...document(join(dataHome, 'data', 'mcp', name, 'env.json')) };
+      }
+      return entry;
+    },
+    isBlocked(name) { return access[name] === false; },
+  };
 }
 export function discoverExternalServers(options) { return externalServerInventory(options).servers; }
 
@@ -245,7 +301,8 @@ export function selectExternalServers(tools, inventory) {
     const reason = row?.blocked || known?.blocked || inventory.isBlocked?.(name) === true ? 'blocked'
       : row?.selectable === false || !externalServerName(name) ? 'non-selectable'
         : !row ? known ? 'absent-for-provider' : 'unknown-server' : !row.deliverable ? 'unavailable' : null;
-    const hint = reason === 'blocked' ? `${ref} is blocked for workers by the owner's MCP access setting${context}.`
+    const hint = row?.reason === 'reserved-name' ? `${ref} ${reservedBrokerHint}`
+      : reason === 'blocked' ? `${ref} is blocked for workers by the owner's MCP access setting${context}.`
       : reason === 'non-selectable' ? `${ref} cannot be selected by name; external names must start with a letter or digit and contain only letters, digits, dots, underscores, colons or hyphens (at most 64 characters).`
         : reason === 'absent-for-provider' ? `${ref} is not configured${context}. Configure it there or choose a provider where it is available.`
           : reason === 'unknown-server' ? `Unknown external MCP server ${ref}${context}; use an exact, case-sensitive name from tools.servers.`
@@ -289,11 +346,47 @@ export function mergeExternalAvailability(previous, next) {
   if (previous === 'unknown' && next !== 'absent') return next;
   return previous;
 }
+// OpenCode supplies only a flat server_tool action. Give a shorter overlapping
+// name its own namespace before OpenCode builds the tool list. No tool catalog
+// or longest-prefix guess can distinguish demo/x_echo from demo_x/echo later.
+export function openCodeWorkerNames(names) {
+  const result = new Map();
+  for (const name of names) {
+    const overlap = names.some(other => other.startsWith(name + '_'));
+    const wire = overlap || /[.:]/.test(name)
+      ? 'sbmcp-' + createHash('sha256').update(name).digest('hex').slice(0, 16)
+      : name;
+    if (wire !== name && names.some(other => other === wire || other.startsWith(wire + '_'))) {
+      throw Error('Ambiguous OpenCode MCP server name');
+    }
+    result.set(name, wire);
+  }
+  if (new Set(result.values()).size !== names.length) throw Error('Ambiguous OpenCode MCP server name');
+  return result;
+}
+
 /** Complete validated disabled entries, proved on 2.1.4. No owner env/header/URL payload in the disabled copy. */
-export function scopeOpenCodeServers(config, tools, inventory, { node = process.execPath } = {}) {
+export function scopeOpenCodeServers(config, tools, inventory, { node = process.execPath, managed = false } = {}) {
   const scope = selectExternalServers(tools, inventory);
-  const servers = new Map(Object.entries(mcpServersOf(config)));
-  for (const row of inventory.servers) servers.set(row.name, scope.names.includes(row.name) ? inventory.definitionFor(row.name) : { type: 'local', command: [node, '-e', 'process.exit(0)'], disabled: true });
+  // A server removed between building the base config and fresh discovery
+  // must not survive in the copied config.
+  const original = mcpServersOf(config);
+  const servers = new Map(Object.entries(original).filter(([name]) => name === 'SynaBun'));
+  for (const row of inventory.servers) {
+    const mode = original[row.name]?.codemode;
+    servers.set(row.name, scope.names.includes(row.name) ? inventory.definitionFor(row.name) : {
+      type: 'local', command: [node, '-e', 'process.exit(0)'], disabled: true,
+      ...(typeof mode === 'boolean' ? { codemode: mode } : {}),
+    });
+  }
+  if (managed) {
+    for (const [name, wire] of openCodeWorkerNames(scope.names)) {
+      if (wire === name) continue;
+      if (servers.has(wire)) throw Error('OpenCode MCP server alias already configured');
+      servers.set(wire, servers.get(name));
+      servers.delete(name);
+    }
+  }
   return { scope, config: { ...config, mcp: { ...object(config.mcp), servers: Object.fromEntries(servers) } }, overlay: { mcp: { servers: Object.fromEntries(inventory.servers.filter(row => !scope.names.includes(row.name)).map(row => [row.name, servers.get(row.name)])) } } };
 }
 /** Secret values go only into the CLI environment; the SDK serializes reference strings into argv. */
@@ -326,6 +419,13 @@ export function writePrivateMcpConfig(path, mcpServers) {
   const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, JSON.stringify({ mcpServers }) + '\n', { mode: 0o600 }); chmodSync(temporary, 0o600); renameSync(temporary, path); chmodSync(path, 0o600);
   return path;
+}
+
+// Resolve the wildcard only within the names frozen for this worker.
+export function bindWorkerServers(tools, externalServers) {
+  if (!tools.includes('mcp:*')) return tools;
+  const names = externalServers?.names || [];
+  return [...tools.filter(item => !item.startsWith('mcp:')), ...names.map(name => 'mcp:' + name)];
 }
 
 /** Keep external grants fixed when an MCP child reports only SynaBun group changes. */
@@ -376,8 +476,10 @@ export function mcpSecretValues(servers, { env = null, exclude = ['SynaBun'] } =
   const strings = value => typeof value === 'string' ? [value] : Array.isArray(value) ? value.flatMap(strings) : value && typeof value === 'object' ? Object.values(value).flatMap(strings) : [];
   const expand = value => env ? value.replace(/\{env:([A-Za-z_][A-Za-z0-9_]*)\}|\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (whole, a, b) => env[a || b] ?? whole) : value;
   const values = Object.entries(servers || {}).filter(([name]) => !exclude.includes(name)).flatMap(([, entry]) => entry && typeof entry === 'object' ? [
-    ...['env', 'environment', 'headers', 'oauth', 'authToken'].flatMap(field => strings(entry[field])).flatMap(value => { const bare = /^(?:Bearer|Basic|Token|Bot)\s+(\S.*)$/i.exec(value); return bare ? [value, bare[1]] : [value]; }),
+    ...['env_vars','env_http_headers'].flatMap(field => strings(entry[field])).map(key => env?.[key]),
+    env?.[entry.bearer_token_env_var],
+    ...['env', 'environment', 'headers', 'http_headers', 'oauth', 'authToken'].flatMap(field => strings(entry[field])).flatMap(value => { const bare = /^(?:Bearer|Basic|Token|Bot)\s+(\S.*)$/i.exec(value); return bare ? [value, bare[1]] : [value]; }),
     ...urlSecretValues(entry.url),
-  ] : []).map(expand);
+  ] : []).filter(value => typeof value === 'string').map(expand);
   return [...new Set(values)].filter(value => value.length >= MIN_MCP_SECRET_LENGTH);
 }

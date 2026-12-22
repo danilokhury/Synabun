@@ -133,8 +133,9 @@ const OPENCODE_BROWSER_TOOL = new RegExp(`^([a-z0-9-]*?(?:${BROWSER_SERVER_WORD}
 // (snake case: navigatePage and navigate-page are navigate_page).
 const PAGE_TOOL = /^(?:browser_.+|navigate(?:_(?:page|to|to_url|url|back|forward))?|go_?to(?:_(?:url|page))?|go_(?:back|forward)|open_(?:url|page|link|website|webpage|browser|in_browser)|new_page|launch_browser|(?:take|capture)_(?:page_|full_page_|web_?page_|website_)?screenshot|(?:page|full_page|web_?page|website)_screenshot|screenshot(?:_(?:page|url|website|webpage))?)$/;
 const snakeName = (text) => String(text || '').replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[-.\s]+/g, '_').toLowerCase();
-// Web search / fetch outside the SynaBun browser: Claude's, OpenCode's, Codex's.
-const WEB_TOOLS = new Set(['websearch', 'webfetch', 'web_search', 'web_fetch', 'web_search_preview', 'search_web', 'read_url_content', 'execute_url']);
+// Web search / fetch outside the SynaBun browser: Claude's, OpenCode's, Codex's, Antigravity's (search_web,
+// read_url_content, and read_url / execute_url: agy's permission names for URL reading and its browser).
+const WEB_TOOLS = new Set(['websearch', 'webfetch', 'web_search', 'web_fetch', 'web_search_preview', 'search_web', 'read_url_content', 'read_url', 'execute_url']);
 // Antigravity's own browser and browser subagent (its tools' own names, lib/antigravity/tool-call.js).
 const ANTIGRAVITY_BROWSER_TOOLS = new Set(['open_browser_url', 'read_browser_page', 'browser_subagent', 'list_browser_pages', 'capture_browser_screenshot', 'capture_browser_console_logs', 'execute_browser_javascript', 'click_browser_pixel']);
 // Shell tools: Claude's Bash / PowerShell, Codex's shell family, OpenCode's bash.

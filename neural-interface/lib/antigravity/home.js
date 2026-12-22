@@ -26,17 +26,24 @@ import { acpReadOnlyKind, acpToolPaths } from './tool-call.js';
 // Plugins of the user's are not loaded (they can bring MCP servers and hooks of their own).
 // A home is kept while its brain or run may resume; pruneAntigravityHomes removes the rest.
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import nodeFs, { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import nodePath, { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { ownSpilledFile } from '../assistant-spilled-output.js';
+import { ownFileUnder, ownSpilledFile } from '../assistant-spilled-output.js';
 
 /** The settings keys of the user's own Antigravity settings a SynaBun home keeps: how they sign in and which models they get. */
 export const KEPT_USER_SETTINGS = Object.freeze(['modelProvider', 'customModelsConfig', 'gcp', 'useG1Credits']);
-/** Antigravity's own web reading and browser: denied in every SynaBun home (the SynaBun browser policy). */
-export const SYNABUN_HOME_DENY = Object.freeze(['read_url_content(*)', 'execute_url(*)']);
+/**
+ * Antigravity's own web reading and browser: denied in every SynaBun home (the SynaBun browser policy).
+ * agy's permission rules name a permission, not a tool: `read_url(<domain>)` is URL reading (the tool is
+ * `read_url_content`) and `execute_url(<domain>)` its browser (the grammar in agy 1.6.0's own texts; its ACP sessions
+ * offer neither tool, so no refusal was measured). `read_url_content(*)` stays for an older agy that may read a rule
+ * by the tool's name: next to it the other rules still apply (measured on agy 1.6.0). No rule here stops
+ * `search_web` (measured too): the policy hook refuses it (lib/browser-tool-policy.js).
+ */
+export const SYNABUN_HOME_DENY = Object.freeze(['read_url(*)', 'execute_url(*)', 'read_url_content(*)']);
 /** The hook's time limit, in seconds (Antigravity's default is 30). */
 export const POLICY_HOOK_TIMEOUT_S = 20;
 
@@ -172,9 +179,13 @@ export function prepareAntigravityHome({ dir, mcpServers = {}, hookCommand = nul
   // The user's skills folder, read in place (Skills Studio installs Antigravity skills there).
   const skillsTarget = join(configDir, 'skills.json');
   const skillsSource = join(userGemini, 'config', 'skills');
-  let hasSkills = false;
-  try { hasSkills = skills && statSync(skillsSource).isDirectory(); } catch { hasSkills = false; }
-  if (hasSkills) writePrivate(skillsTarget, `${JSON.stringify({ entries: [{ path: resolve(skillsSource) }] }, null, 2)}\n`);
+  // A brain can name individual installed folders. Worker callers keep the whole root or none.
+  const paths = Array.isArray(skills) ? skills.map(name => join(skillsSource, name)) : skills ? [skillsSource] : [];
+  const entries = paths.filter(path => {
+    try { return statSync(path).isDirectory() && (!Array.isArray(skills) || statSync(join(path, 'SKILL.md')).isFile()); }
+    catch { return false; }
+  }).map(path => ({ path: resolve(path) }));
+  if (entries.length) writePrivate(skillsTarget, `${JSON.stringify({ entries }, null, 2)}\n`);
   else rmSync(skillsTarget, { force: true });
   return { dir, configDir, appDir };
 }
@@ -249,16 +260,37 @@ export function assertSafeAntigravityProject(cwd) {
 // ("The tool's output was truncated due to being too long. You can find the full output in a file at file://…").
 // Measured on agy 1.4.12: outputs above about 10 KB (a SynaBun recall, agent_list or agent_dispatch among them).
 const SPILLED_OUTPUT_RE = /^antigravity-cli[\\/]brain[\\/][A-Za-z0-9_-]{1,128}[\\/]\.system_generated[\\/]steps[\\/]\d{1,9}[\\/]output\.txt$/;
-const SCHEMA_RE = /^antigravity-cli[\\/]mcp[\\/][^\\/]+[\\/][^\\/]+\.json$/;
+// What Antigravity lists of an MCP server once it is connected: one schema file per tool (<tool>.json) and, since agy
+// 1.6.0, the server's own instructions (instructions.md). Its MCP tools are lazy-loaded: the model is told to read a
+// tool's schema file before it calls the tool ("Call a lazy-loaded MCP tool. Read the tool's schema file to
+// understand the tool's arguments and usage."), and it reads several in one answer (measured on agy 1.6.0 with
+// Gemini 4 Neon: eight for "Test SynaBun memory tools").
+// The path is resolved first, so it holds its platform's own separator only: a backslash is one on Windows alone.
+const MCP_DESCRIPTOR_RE = Object.freeze({
+  '/': /^antigravity-cli\/mcp\/[^\\/]+\/(?:[^\\/]+\.json|instructions\.md)$/,
+  '\\': /^antigravity-cli\\mcp\\[^\\/]+\\(?:[^\\/]+\.json|instructions\.md)$/,
+});
 
-/** Every path a call names, absolute: `~`, `$HOME` and `file://` URLs read as the model meant them, the rest from cwd. */
-function homeCallPaths(call, cwd) {
+/** A `file://` URL as a path. One node refuses (an encoded slash, a host on macOS / Linux) is read decoded all the same, so it cannot hide where it leads. */
+function fileUrlPath(url, windows) {
+  try { return fileURLToPath(url, { windows }); } catch { /* read below */ }
+  try {
+    const path = decodeURIComponent(url.replace(/^file:\/\/[^\\/]*/i, ''));
+    return windows ? path.replace(/^[\\/]+(?=[A-Za-z]:)/, '') : path;
+  } catch { return url; }
+}
+
+/**
+ * Every path a call names, absolute: `~`, `$HOME` and `file://` URLs read as the model meant them, the rest from cwd.
+ * `pathApi`: node:path, or `path.win32` / `path.posix` (a test asks the Windows question on another system).
+ */
+function homeCallPaths(call, cwd, pathApi = nodePath) {
+  const windows = pathApi.sep === '\\';
   return acpToolPaths(call).map((raw) => {
     const path = raw.trim();
-    if (path === '~' || path.startsWith('~/')) return resolve(homedir(), path.slice(2));
-    if (/^\$\{?HOME\}?(\/|$)/.test(path)) return resolve(homedir(), path.replace(/^\$\{?HOME\}?\/?/, ''));
-    if (/^file:\/\//i.test(path)) { try { return resolve(fileURLToPath(path)); } catch { /* not a local file URL: read as written */ } }
-    return resolve(cwd || process.cwd(), path);
+    if (path === '~' || path.startsWith('~/') || (windows && path.startsWith('~\\'))) return pathApi.resolve(homedir(), path.slice(2));
+    if (/^\$\{?HOME\}?(\/|$)/.test(path)) return pathApi.resolve(homedir(), path.replace(/^\$\{?HOME\}?\/?/, ''));
+    return pathApi.resolve(cwd || process.cwd(), /^file:\/\//i.test(path) ? fileUrlPath(path, windows) : path);
   });
 }
 
@@ -282,14 +314,69 @@ export function antigravitySpilledOutputRead(call, { homeDir, cwd } = {}) {
   return paths.length > 0 && paths.every((path) => isAntigravitySpilledOutput(path, homeDir));
 }
 
-/** The only automatic reads in a managed home are MCP tool schemas and the tool outputs Antigravity spilled there.
- * Config/settings copy credentials. null for a call outside the home; deny mixed reads so a safe file cannot mask another.
+/**
+ * Whether `path` is what Antigravity lists of an MCP server in the home: <home>/antigravity-cli/mcp/<server>/<tool>.json
+ * or …/instructions.md, with no link on the way (a regular file with one name; a name that is not there yet passes,
+ * so a tool the server does not have is Antigravity's "no such file", never a refusal that reads like a policy).
+ * The home's configuration, a link to it, or the same shape in another folder is not one. Two limits: the disk is
+ * looked at before Antigravity opens the file, and the rule goes by the path, so a file the model itself wrote there
+ * reads back as a descriptor.
  */
-export function antigravityHomeReadPolicy(call, { homeDir, cwd } = {}) {
+export function isAntigravityMcpDescriptor(path, homeDir, { pathApi = nodePath, fsApi } = {}) {
+  return ownFileUnder(path, homeDir, MCP_DESCRIPTOR_RE[pathApi.sep], { missing: true, pathApi, ...(fsApi ? { fsApi } : {}) });
+}
+
+/**
+ * Whether a call only reads MCP descriptors of the home (every path it names is one). The route gate lets it
+ * through, like a spilled output: Antigravity's MCP tools are lazy-loaded, so this read is how the model learns the
+ * arguments of a tool it is about to call, the memory and agent_* tools included, which need no route. Refused, every
+ * memory call started with a failed read, and eight of them in one answer ended the turn in the route gate's loop
+ * guard. The call a schema describes is still checked as itself.
+ */
+export function antigravityMcpDescriptorRead(call, { homeDir, cwd, pathApi = nodePath, fsApi } = {}) {
+  if (!homeDir || !call || call.mcp || (call.kind !== 'read' && call.kind !== 'search')) return false;
+  const paths = homeCallPaths(call, cwd, pathApi);
+  return paths.length > 0 && paths.every((path) => isAntigravityMcpDescriptor(path, homeDir, { pathApi, fsApi }));
+}
+
+/**
+ * A Windows path as the system opens it: without the `\\?\` prefix, an administrative share (`\\host\C$`) as its drive,
+ * and each name without a stream or trailing dots and spaces. Only to recognise the home, never to allow a read.
+ */
+function plainWindowsPath(path) {
+  const plain = path
+    .replace(/^\\\\[?.]\\UNC\\/i, '\\\\')
+    .replace(/^\\\\[?.]\\(?=[A-Za-z]:)/, '')
+    .replace(/^\\\\[^\\]+\\([A-Za-z])\$(?=\\|$)/, '$1:');
+  return plain.split('\\').map((name, i) => (i ? name.replace(/:.*$/, '').replace(/[. ]+$/, '') : name)).join('\\');
+}
+
+/** Where a path leads: the real path of its closest part that exists, then the rest as written. */
+function realPlace(path, { pathApi, fsApi }) {
+  const realOf = fsApi.realpathSync.native || fsApi.realpathSync;
+  const start = pathApi.sep === '\\' ? plainWindowsPath(path) : path;
+  const rest = [];
+  for (let dir = start; ; dir = pathApi.dirname(dir)) {
+    try { return pathApi.join(realOf(dir), ...rest); } catch { /* not there: its parent */ }
+    if (pathApi.dirname(dir) === dir) return start;
+    rest.unshift(pathApi.basename(dir));
+  }
+}
+
+/** The only automatic reads in a managed home are what Antigravity lists of its MCP servers (tool schemas, a server's
+ * instructions) and the tool outputs it spilled there. Config/settings copy credentials. null for a call outside the
+ * home; deny mixed reads so a safe file cannot mask another. A path is in the home as written or by where it leads
+ * (another letter case, a link, a Windows spelling of the same folder), so a spelling cannot pass for the project's.
+ */
+export function antigravityHomeReadPolicy(call, { homeDir, cwd, pathApi = nodePath, fsApi } = {}) {
   if (!homeDir || !acpReadOnlyKind(call.kind)) return null;
-  const paths = homeCallPaths(call, cwd);
-  const inside = (path) => { const rel = relative(resolve(homeDir), path); return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel)); };
+  const paths = homeCallPaths(call, cwd, pathApi);
+  const apis = { pathApi, fsApi: fsApi || nodeFs };
+  const base = pathApi.resolve(homeDir);
+  const realBase = realPlace(base, apis);
+  const under = (dir, path) => { const rel = pathApi.relative(dir, path); return rel === '' || (!rel.startsWith('..') && !pathApi.isAbsolute(rel)); };
+  const inside = (path) => under(base, path) || under(realBase, realPlace(path, apis));
   if (!paths.some(inside)) return null;
-  if (paths.every((path) => inside(path) && (SCHEMA_RE.test(relative(resolve(homeDir), path)) || isAntigravitySpilledOutput(path, homeDir)))) return { decision: 'allow' };
-  return { decision: 'deny', reason: 'SynaBun refuses reads of its Antigravity home configuration: it can contain MCP credentials and sign-in settings. Only tool schemas and the tool outputs Antigravity saved under brain/<conversation>/.system_generated/steps/ may be read here.' };
+  if (paths.every((path) => inside(path) && (isAntigravityMcpDescriptor(path, homeDir, { pathApi, fsApi }) || isAntigravitySpilledOutput(path, homeDir)))) return { decision: 'allow' };
+  return { decision: 'deny', reason: 'SynaBun refuses reads of its Antigravity home configuration: it can contain MCP credentials and sign-in settings. Only what Antigravity lists of its MCP servers under antigravity-cli/mcp/<server>/ (tool schemas, instructions.md) and the tool outputs it saved under brain/<conversation>/.system_generated/steps/ may be read here.' };
 }

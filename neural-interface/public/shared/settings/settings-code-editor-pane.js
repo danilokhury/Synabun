@@ -13,6 +13,8 @@
 // The endpoint's key is write-only here: the field is always empty, and the page only ever learns whether a key
 // is set.
 
+import { onOpencodeModelsChange } from '../agent-runtime-options.js';
+import { hydrateHiddenModels, opencodeModelEnabled, opencodeVisibilityKnown, opencodeVisibilityState } from '../ocp-hidden-models.js';
 import { on } from '../state.js';
 import * as kit from './settings-kit.js';
 import { getSettingsPage, pageKeys } from './settings-ia.js';
@@ -230,7 +232,9 @@ export function wireCodeEditorTab(overlay, { fetchImpl = (...args) => fetch(...a
   function drawModels() {
     const box = $('edt-ai-models');
     if (!box) return;
-    const list = view.ready ? describeEditorModels(models, view.model, { tx, providersPage }) : { state: 'unavailable', message: '', canStart: false, rows: [] };
+    const unread = opencodeVisibilityState() === 'unavailable';
+    const list = view.ready && !unread ? describeEditorModels(opencodeVisibilityKnown() ? models : null, view.model, { tx, providersPage })
+      : { state: 'unavailable', message: view.ready ? tx('assistant.brain.opencodeUnavailable') : '', canStart: false, rows: [] };
     box.dataset.edtModels = list.state;
     const fastest = $('edt-ai-fastest');
     if (fastest) fastest.disabled = !view.ready || busy;
@@ -251,17 +255,19 @@ export function wireCodeEditorTab(overlay, { fetchImpl = (...args) => fetch(...a
     const message = list.message
       ? `<div class="stg-help edt-models-message">${kit.esc(list.message)}${list.canStart ? ` <button type="button" class="cc-copy-btn stg-text-btn" id="edt-ai-models-start">${c('models.start')}</button>` : ''}</div>`
       : '';
-    box.innerHTML = list.rows.map(row).join('') + message;
+    box.innerHTML = list.rows.filter(m => opencodeModelEnabled(m.id)).map(row).join('') + message;
   }
 
   // ── Loading ──
 
+  let modelRequest = 0;
   async function loadModels({ start = false } = {}) {
     if (view.engine !== 'opencode' && !start) return;
-    models = null;
+    if (!opencodeVisibilityKnown()) hydrateHiddenModels();
+    const mine = ++modelRequest;
     drawModels();
     const answer = await request('GET', `${COMPLETE_URL}/models${start ? '?start=1' : ''}`);
-    if (!alive()) return;
+    if (!alive() || mine !== modelRequest) return;
     models = answer;
     drawModels();
   }
@@ -404,7 +410,8 @@ export function wireCodeEditorTab(overlay, { fetchImpl = (...args) => fetch(...a
     reading = { ...reading, config: message.config, hasEndpointKey: typeof message.hasEndpointKey === 'boolean' ? message.hasEndpointKey : reading.hasEndpointKey };
     draw();
   });
-  overlay.addEventListener('settings-close', off, { once: true });
+  const stopModels = onOpencodeModelsChange(() => { if (alive() && view.ready) loadModels(); });
+  overlay.addEventListener('settings-close', () => { off(); stopModels(); }, { once: true });
 
   drawEditing();
   draw();

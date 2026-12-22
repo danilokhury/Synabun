@@ -270,6 +270,7 @@ export function applyAgent(rawSpec = {}, definition, ctx = {}) {
   const corrections = [];
   const filled = [];
   const fill = (key, value) => { spec[key] = value; filled.push(key); };
+  if (!Array.isArray(rawSpec.skills) && def.skills.length) spec.skills = [...def.skills];
   const tags = Array.isArray(rawSpec.tags) ? rawSpec.tags.map((tag) => String(tag).trim()) : [];
   const name = def.name || def.id;
 

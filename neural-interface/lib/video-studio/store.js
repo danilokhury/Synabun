@@ -2,14 +2,15 @@
 // OS-backed writer lock is held; copying and probing large originals run outside it.
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { constants, closeSync, fstatSync, ftruncateSync, fsyncSync, lstatSync, openSync, readdirSync, writeFileSync } from 'node:fs';
+import { constants, closeSync, fstatSync, ftruncateSync, fsyncSync, lstatSync, openSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
-import { ID_PREFIXES, isAssetId, isJobId, isProjectId, VIDEO_STUDIO_LIMITS } from '../../../mcp-server/dist/video-studio/contracts.js';
+import { ID_PREFIXES, isAssetId, isJobId, isProjectId, VIDEO_STUDIO_LIMITS_V2 } from '../../../mcp-server/dist/video-studio/contracts.js';
+import { canPruneEdlRevision, migrateEdl } from '../../../mcp-server/dist/video-studio/edit/edl.js';
 import { isLedgerLine } from '../../../mcp-server/dist/video-studio/core/ledger.js';
 import { normalizeProject, applyPatch, requireRevision } from '../../../mcp-server/dist/video-studio/core/manifest.js';
 import { isInside, realPathOf, PathConfineError } from '../path-confine.js';
@@ -18,6 +19,7 @@ import { createWriterLock } from '../rulesets/lock.js';
 import { ensureExcluded } from '../git-exclude.js';
 import { osPath } from '../os-path.js';
 import { parseWorktreePath, WORKTREES_DIR } from '../teams/schema.js';
+import { editMirrors } from './edits.js';
 
 const exec = promisify(execFile);
 const idFor = kind => ID_PREFIXES[kind] + randomBytes(8).toString('hex');
@@ -40,10 +42,96 @@ function json(root, name, fallback) {
   return JSON.parse(readConfinedFile(root, file, { encoding: 'utf8' }));
 }
 
-function writeJson(root, name, value) {
+function encoded(value) {
   const bytes = Buffer.from(JSON.stringify(value, null, 2) + '\n');
   if (bytes.length > MAX_FILE_BYTES) throw new PathConfineError(413, 'Video Studio record exceeds its read limit');
-  replaceFileAtomic(child(root, name), bytes);
+  return bytes;
+}
+
+function writeJson(root, name, value) {
+  replaceFileAtomic(child(root, name), encoded(value));
+}
+
+const archiveName = revision => 'edl.' + revision + '.json';
+function revisions(dir) {
+  return readdirSync(dir).filter(name => /^edl\.[1-9]\d*\.json$/.test(name))
+    .map(name => Number(name.split('.')[1])).filter(Number.isSafeInteger).sort((a, b) => b - a);
+}
+
+function readEdit(dir, project, revision, undo) {
+  const name = revision ? archiveName(revision) : 'edl.json';
+  // Until the v2 manifest is committed the undo copy is the visible edit.
+  // Read-only callers can inspect that snapshot without replaying the journal.
+  if (undo) {
+    const copy = child(undo, name);
+    if (entryKind(copy) === 'file') {
+      if (!lstatSync(copy).size) return null;
+      dir = undo;
+    }
+  }
+  if (entryKind(child(dir, name)) === 'absent') return null;
+  const raw = json(dir, name);
+  if (revision && raw.revision !== revision) throw new Error('EDL revision does not match its file');
+  return migrateEdl(raw, project);
+}
+
+// The manifest rename commits a migration. Until then every replaced file has a
+// byte-for-byte undo copy (empty means it didn't exist). Renaming it back works
+// even on a full disk. All readers enter the same writer lock before recovery.
+function finishMigration(dir, committed) {
+  const undo = child(dir, '.edl-migration');
+  if (entryKind(undo) === 'absent') return;
+  for (const name of readdirSync(undo)) {
+    if (/^\.(?:edl(?:\.[1-9]\d*)?|project\.v1)\.json\.[a-f0-9]{24}\.tmp$/.test(name)) {
+      unlinkSync(child(undo, name));
+      continue;
+    }
+    if (!/^edl(?:\.[1-9]\d*)?\.json$/.test(name) && name !== 'project.v1.json') continue;
+    const copy = child(undo, name), dest = child(dir, name);
+    if (entryKind(copy) !== 'file') throw new Error('Invalid EDL migration journal');
+    if (!committed && lstatSync(copy).size) renameSync(copy, dest);
+    else {
+      if (!committed && entryKind(dest) === 'file') unlinkSync(dest);
+      unlinkSync(copy);
+    }
+  }
+  try { rmdirSync(undo); } catch (err) { if (err.code !== 'ENOTEMPTY') throw err; }
+}
+
+function publish({ dir, project, original, head }, after, edits = new Map()) {
+  const manifest = after && encoded(after);
+  if (original) {
+    // Pin the entire retained history against the *old* picks, including when
+    // the triggering action changes a clip. Validate it all before any write.
+    if (head && !edits.has('edl.json')) edits.set('edl.json', encoded(head));
+    for (const revision of revisions(dir)) {
+      const name = archiveName(revision);
+      if (edits.has(name)) continue;
+      const edl = readEdit(dir, project, revision);
+      if (edl) edits.set(name, encoded(edl));
+    }
+    const backup = child(dir, 'project.v1.json');
+    if (entryKind(backup) === 'absent') edits = new Map([['project.v1.json', original], ...edits]);
+    else if (!readConfinedFile(dir, backup).equals(original)) throw new Error('Different project.v1.json already exists');
+  }
+  try {
+    const undo = original && makeConfinedDir(dir, child(dir, '.edl-migration'));
+    for (const [name, bytes] of edits) {
+      const path = child(dir, name);
+      if (undo) replaceFileAtomic(child(undo, name), entryKind(path) === 'absent' ? Buffer.alloc(0) : readConfinedFile(dir, path));
+      replaceFileAtomic(path, bytes);
+    }
+    if (manifest) replaceFileAtomic(child(dir, 'project.json'), manifest);
+  } catch (err) {
+    if (original) finishMigration(dir, false);
+    throw err;
+  }
+  if (original) {
+    // Never report an import as unpublished (and delete its original) after
+    // the manifest commit. The next read also finishes journal cleanup.
+    try { finishMigration(dir, true); }
+    catch (err) { process.emitWarning('Video Studio migration cleanup deferred: ' + err.message); }
+  }
 }
 
 function refuseTeamPath(path) {
@@ -103,11 +191,48 @@ export function createVideoStudioStore({ dataHome, registeredProjects, importRoo
     if (path === join(studio, id)) return child(base, 'data', 'video-studio', id);
     throw new PathConfineError(403, 'Indexed project folder is outside the registered roots');
   }
-  function get(id) {
-    const project = normalizeProject(json(folder(id), 'project.json'));
-    if (project.id !== id) throw new Error('Indexed manifest id mismatch');
-    return project;
+  // Analysis caches are content-addressed. After a new soundtrack or grid,
+  // the earlier revision still needs the onsets that its beats were cut to.
+  function analyzedGrid(project, edit) {
+    checkId(project.id, isProjectId);
+    const dir = child(work, project.id);
+    const { bpm, offset } = edit.beatMap;
+    function matching(file) {
+      const grid = json(dir, file, null);
+      return grid?.source === 'analyzed' && grid.bpm === bpm && grid.offset === offset ? grid : null;
+    }
+    const music = edit.tracks.music[0]?.assetId;
+    const current = project.audio.musicAssetId === music && project.audio.beatMap && matching(project.audio.beatMap);
+    if (current) return current;
+    const beat = child(dir, 'beat');
+    if (!isAssetId(music) || entryKind(beat) !== 'dir') return null;
+    for (const name of readdirSync(beat)) {
+      if (!name.startsWith(music + '-') || !/^vsa_[0-9a-f]{16}-[0-9a-f]{16}\.json$/.test(name)) continue;
+      const grid = matching(join('beat', name));
+      if (grid) return grid;
+    }
+    return null;
   }
+  function load(id, { inspect = false, expectedRevision } = {}) {
+    const dir = folder(id);
+    const bytes = readConfinedFile(dir, child(dir, 'project.json'));
+    const raw = JSON.parse(bytes.toString('utf8'));
+    const project = normalizeProject(raw, undefined, 2);
+    if (project.id !== id) throw new Error('Indexed manifest id mismatch');
+    if (expectedRevision !== undefined) requireRevision(project.revision, expectedRevision);
+    if (!inspect) finishMigration(dir, raw.schemaVersion === 2);
+    const journal = inspect && raw.schemaVersion === 1 && child(dir, '.edl-migration');
+    const undo = journal && entryKind(journal) === 'dir' && journal;
+    const head = readEdit(dir, project, undefined, undo);
+    if (head && project.editRevision !== head.revision) {
+      const grid = head.beatMap?.source === 'analyzed' ? analyzedGrid(project, head) : undefined;
+      Object.assign(project, editMirrors(project, head, grid));
+      // A crash after the head rename must never revive the old cut approval.
+      if (raw.schemaVersion === 2) project.gates = project.gates.filter(g => g.id !== 'cut');
+    }
+    return { dir, project, head, undo, original: raw.schemaVersion === 1 ? bytes : null };
+  }
+  function get(id) { return locked(() => load(id).project); }
   function createWorkFolder(id) {
     const dir = makeConfinedDir(base, child(base, 'data', 'video-studio-work', id));
     for (const name of ['conform', 'stills', 'segments', 'overlays', 'beat', 'tmp']) makeConfinedDir(dir, child(dir, name));
@@ -134,7 +259,7 @@ export function createVideoStudioStore({ dataHome, registeredProjects, importRoo
       const entries = index();
       const dir = root ? child(root, 'video-studio', id) : child(base, 'data', 'video-studio', id);
       const home = root ? { kind: 'project', projectPath: root } : { kind: 'data-home' };
-      const project = normalizeProject({ id, title, brief, home, settings });
+      const project = normalizeProject({ id, title, brief, home, settings }, undefined, 2);
       const cache = child(work, id);
       if (entryKind(dir) !== 'absent' || entryKind(cache) !== 'absent') throw new Error('Generated project folder already exists');
       const first = root && !Object.values(entries).some(p => dirname(p) === dirname(dir));
@@ -154,12 +279,13 @@ export function createVideoStudioStore({ dataHome, registeredProjects, importRoo
       return { project, folder: dir, reason: root ? 'registered-project' : projectPath ? 'outside-registered-projects' : 'no-project-path', excluded };
     });
   }
-  function patch(id, change, expectedRevision) {
+  function patch(id, change, expectedRevision, expectedEditRevision) {
     return locked(() => {
-      const before = get(id);
+      const record = load(id), before = record.project;
+      if (expectedEditRevision !== undefined) requireRevision(record.head?.revision ?? 0, expectedEditRevision);
       const after = applyPatch(before, change, expectedRevision);
       if (Object.keys(after.assets).some(key => !Object.hasOwn(before.assets, key))) throw new Error('Add original assets through importAsset');
-      writeJson(folder(id), 'project.json', after);
+      publish(record, after);
       return after;
     });
   }
@@ -187,7 +313,7 @@ export function createVideoStudioStore({ dataHome, registeredProjects, importRoo
       const sha256 = hash.digest('hex');
       const meta = await probeMedia(child(dir, file), kind);
       return locked(() => {
-        const before = get(id);
+        const record = load(id), before = record.project;
         const existing = Object.entries(before.assets).find(([, a]) => a.sha256 === sha256);
         if (existing) {
           if (existing[1].kind !== kind) throw new Error('Asset has a different media kind');
@@ -198,7 +324,7 @@ export function createVideoStudioStore({ dataHome, registeredProjects, importRoo
           ...(contentType ? { contentType } : {}), ...(provenance ? { provenance } : {})
         };
         const project = applyPatch(before, { assets: { [assetId]: asset } }, expectedRevision ?? before.revision);
-        writeJson(folder(id), 'project.json', project);
+        publish(record, project);
         published = true;
         return { project, assetId, asset };
       });
@@ -250,17 +376,47 @@ export function createVideoStudioStore({ dataHome, registeredProjects, importRoo
       return record;
     });
   }
-  function readEdl(id) { return json(folder(id), 'edl.json', null); }
-  function writeEdl(id, edl, expectedRevision) {
+  function readEdl(id, expectedRevision) {
+    return locked(() => load(id, { inspect: true, expectedRevision }).head);
+  }
+  function readEdlRevision(id, revision) {
+    if (!Number.isSafeInteger(revision) || revision < 1) throw new PathConfineError(400, 'Expected a positive edit revision');
+    return locked(() => {
+      const { dir, project, head, undo } = load(id, { inspect: true });
+      if (!head || revision > head.revision) return null;
+      return revision === head.revision ? head : readEdit(dir, project, revision, undo);
+    });
+  }
+  function history(id, expectedRevision) {
+    return locked(() => {
+      const { dir, project, head, undo } = load(id, { inspect: true, expectedRevision });
+      const line = ({ revision, parent, createdAt, change }) => ({ revision, parent, createdAt, change });
+      const lines = head ? [line(head)] : [];
+      if (head) for (const n of revisions(dir)) {
+        if (n >= head.revision) continue;
+        const edit = readEdit(dir, project, n, undo);
+        if (edit) lines.push(line(edit));
+      }
+      return { revision: head?.revision ?? 0, revisions: lines, versions: project.versions };
+    });
+  }
+  function writeEdl(id, edl, expectedRevision, manifest) {
     if (edl?.projectId !== id) throw new Error('EDL belongs to a different project');
     return locked(() => {
-      const dir = folder(id), old = readEdl(id), revision = old?.revision ?? 0;
+      const record = load(id), { dir, project, head: old } = record;
+      const revision = old?.revision ?? 0;
       requireRevision(revision, expectedRevision);
-      const next = { ...edl, revision: revision + 1 };
-      if (old) writeJson(dir, 'edl.' + revision + '.json', old);
-      writeJson(dir, 'edl.json', next);
-      const expired = revision - VIDEO_STUDIO_LIMITS.edlHistory;
-      if (expired > 0) removeConfinedEntry(dir, child(dir, 'edl.' + expired + '.json'));
+      const next = migrateEdl({ ...edl, revision: revision + 1, parent: revision || null }, project);
+      const after = manifest ? applyPatch(project, manifest.change, manifest.expectedRevision) : record.original && project;
+      const edits = new Map();
+      if (old) edits.set(archiveName(revision), encoded(old));
+      edits.set('edl.json', encoded(next));
+      publish(record, after, edits);
+      if (next.revision > VIDEO_STUDIO_LIMITS_V2.edlHistory) {
+        for (const n of revisions(dir)) {
+          if (canPruneEdlRevision(project, n, next.revision)) unlinkSync(child(dir, archiveName(n)));
+        }
+      }
       return next;
     });
   }
@@ -275,7 +431,8 @@ export function createVideoStudioStore({ dataHome, registeredProjects, importRoo
     return child(folder(id), asset.file);
   }
   return {
-    create, list: () => Object.keys(index()).map(get), get, patch, folder, workFolder, archive, importAsset, assetPath,
-    ledger, appendLedger, getJob, listJobs, saveJob, newJobId, readEdl, writeEdl
+    create, list: () => Object.keys(index()).map(id => locked(() => load(id, { inspect: true }).project)),
+    get, patch, folder, workFolder, archive, importAsset, assetPath,
+    ledger, appendLedger, getJob, listJobs, saveJob, newJobId, readEdl, readEdlRevision, history, writeEdl, analyzedGrid
   };
 }

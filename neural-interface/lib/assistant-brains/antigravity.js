@@ -5,7 +5,7 @@
 // One `agy acp` process and one ACP session per Assistant session (lib/antigravity/acp-connection.js), started in
 // the brain's own Antigravity home (lib/antigravity/home.js: `--gemini-dir`): SynaBun's MCP server (its child gets
 // the assistant role, the session pin, the desktop grant and the brain's credential from the agent's environment)
-// beside the user's own servers, the user's global rules and skills, and the policy hook that asks this process
+// beside selected servers, the user's global rules and selected skills, and the policy hook that asks this process
 // about every tool call before it runs (lib/antigravity/policy.js → deps.policyCheck: the browser policy, plan mode,
 // a remote session's read-only rules and the route gate; a refusal reaches the model with its reason and the turn
 // goes on). The persona rides as the session's appended system prompt (_meta.antigravity.systemPrompt.append, which
@@ -18,7 +18,7 @@
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { acpErrorInfo, createAcpConnection, isAuthRequired } from '../antigravity/acp-connection.js';
-import { assertSafeAntigravityProject, antigravityHomeReadPolicy, antigravityHomeSettings, antigravitySpilledOutputRead, homeMcpTools, policyHookCommand, prepareAntigravityHome, toAntigravityMcpEntry, userAntigravityMcpServers, userAntigravitySettings, userGeminiDir } from '../antigravity/home.js';
+import { assertSafeAntigravityProject, antigravityHomeReadPolicy, antigravityHomeSettings, antigravityMcpDescriptorRead, antigravitySpilledOutputRead, homeMcpTools, policyHookCommand, prepareAntigravityHome, toAntigravityMcpEntry, userAntigravityMcpServers, userAntigravitySettings, userGeminiDir } from '../antigravity/home.js';
 import { acpCall, acpReadOnlyKind, acpToolPaths, acpUiToolName } from '../antigravity/tool-call.js';
 import { splitAntigravityModel } from '../antigravity/catalog.js';
 import { acpTurnUsage } from '../antigravity/usage.js';
@@ -62,16 +62,15 @@ function permissionOption(options, wanted) {
 }
 
 /**
- * The MCP servers of a brain's home: SynaBun's own entry, then every enabled server of the user's own Antigravity
- * configuration (a brain keeps the user's servers, as a Claude brain keeps the user's settings).
+ * The MCP servers of a brain's home: SynaBun's own entry, then selected enabled Antigravity servers.
  */
-export function antigravityBrainServers({ synabunMcpEntry = null, userGemini = userGeminiDir() } = {}) {
+export function antigravityBrainServers({ synabunMcpEntry = null, userGemini = userGeminiDir(), selected = null } = {}) {
   const servers = {};
   const user = userAntigravityMcpServers(userGemini);
   const own = synabunMcpEntry || user.SynaBun || null;
   if (own) servers.SynaBun = toAntigravityMcpEntry(own);
   for (const [name, entry] of Object.entries(user)) {
-    if (name === 'SynaBun' || entry?.disabled === true) continue;
+    if (name === 'SynaBun' || entry?.disabled === true || (selected && !selected.has(name))) continue;
     servers[name] = toAntigravityMcpEntry(entry);
   }
   return servers;
@@ -92,7 +91,8 @@ export function createAntigravityBrain({ session, sink, deps = {}, persona = '' 
   let resumeWanted = !!sessionId;
   let registration = null;
   let configOptions = [];
-  let turn = null; // { planned, cancelled, cancelTimer, model }
+  let turn = null; // { planned, cancelled, cancelTimer, seq, answers }
+  let turnSeq = 0;
   let lastSessionUsage = deps.sessionUsageBase && typeof deps.sessionUsageBase === 'object' ? deps.sessionUsageBase : null;
   let startPromise = null;
   let disposed = false;
@@ -130,9 +130,16 @@ export function createAntigravityBrain({ session, sink, deps = {}, persona = '' 
    */
   function policyCheck(call) {
     let verdict = null;
-    // A read of a tool output Antigravity spilled into this brain's home: the route gate lets it through (the runtime's other checks still apply).
+    // A read of a tool output Antigravity spilled into this brain's home, or of what it lists there of an MCP server
+    // (a lazy-loaded tool's schema, read before the tool is called): the route gate lets it through (the runtime's
+    // other checks still apply).
     const spilledOutput = antigravitySpilledOutputRead(call, { homeDir, cwd });
-    try { verdict = typeof deps.policyCheck === 'function' ? deps.policyCheck(call, { spilledOutput }) : null; } catch (error) { return { decision: 'deny', reason: `SynaBun could not check this call (${error?.message || error}).` }; }
+    const mcpDescriptor = !spilledOutput && antigravityMcpDescriptorRead(call, { homeDir, cwd });
+    // The model answer this call belongs to: Antigravity reports each with a usage_update, before its tool calls. A
+    // turn always has a key, so calls before the first report are one answer too. The route gate counts one answer's
+    // refusals once; its limit on refused calls is what stops a model whose answers are never reported.
+    const batch = turn ? `${turn.seq}:${turn.answers}` : null;
+    try { verdict = typeof deps.policyCheck === 'function' ? deps.policyCheck(call, { spilledOutput, mcpDescriptor, batch }) : null; } catch (error) { return { decision: 'deny', reason: `SynaBun could not check this call (${error?.message || error}).` }; }
     if (verdict?.decision === 'deny') return verdict;
     const homeRead = antigravityHomeReadPolicy(call, { homeDir, cwd });
     if (homeRead) return homeRead;
@@ -248,7 +255,8 @@ export function createAntigravityBrain({ session, sink, deps = {}, persona = '' 
       if (deps.policy?.register && deps.policyUrl) hookCommand = policyHookCommand({ script: deps.policyHookScript || ANTIGRAVITY_BRAIN_POLICY_HOOK });
       prepareAntigravityHome({
         dir: homeDir,
-        mcpServers: antigravityBrainServers({ synabunMcpEntry: typeof deps.synabunMcpEntry === 'function' ? deps.synabunMcpEntry() : deps.synabunMcpEntry, userGemini }),
+        mcpServers: antigravityBrainServers({ synabunMcpEntry: typeof deps.synabunMcpEntry === 'function' ? deps.synabunMcpEntry() : deps.synabunMcpEntry, userGemini, selected: deps.inventory?.servers }),
+        skills: deps.inventory?.skills ?? true,
         hookCommand,
         settings: antigravityHomeSettings({ userSettings: userAntigravitySettings(userGemini) }),
         userGemini,
@@ -277,6 +285,9 @@ export function createAntigravityBrain({ session, sink, deps = {}, persona = '' 
         if (disposed || replaying || !params?.update || !sessionId || params.sessionId !== sessionId) return;
         // Between turns only titles and the like count: a stray message of a turn that already ended is not shown.
         if (!turn && params.update.sessionUpdate !== 'session_info_update') return;
+        // One usage_update per model answer, after its text and before its tool calls; a session's first turn also
+        // opens with one of 0 tokens (measured on agy 1.6.0).
+        if (turn && params.update.sessionUpdate === 'usage_update') turn.answers += 1;
         translator.handle(params.update);
       },
       onPermission,
@@ -347,7 +358,8 @@ export function createAntigravityBrain({ session, sink, deps = {}, persona = '' 
 
   async function runPrompt(blocks, { planned = false } = {}) {
     translator.reset();
-    turn = { planned, cancelled: false, cancelTimer: null };
+    turnSeq += 1;
+    turn = { planned, cancelled: false, cancelTimer: null, seq: turnSeq, answers: 0 };
     const mine = turn;
     conn.request('session/prompt', { sessionId, prompt: blocks }, { timeoutMs: 0 })
       .then((answer) => { if (turn === mine) finishTurn(answer); })

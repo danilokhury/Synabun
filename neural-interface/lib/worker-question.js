@@ -2,7 +2,10 @@
 import { codexControlRequestFromServerRequest, codexControlResponse } from './assistant-envelope.js';
 import { validateCodexServerResponse } from './codex-compat-rpc.js';
 
-export const CODEX_QUESTIONS = new Set(['item/tool/requestUserInput', 'tool/requestUserInput', 'mcpServer/elicitation/request']);
+export function isCodexQuestion(packet) {
+  const { kind } = codexControlRequestFromServerRequest(packet).request;
+  return kind === 'question' || kind === 'elicitation';
+}
 
 export function workerQuestions(params = {}) {
   if (Array.isArray(params.questions)) return params.questions;

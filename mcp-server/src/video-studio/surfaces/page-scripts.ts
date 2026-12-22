@@ -185,6 +185,38 @@ export function openMenu(selector: string, focusSelector?: string, whenSelector?
   `,
   );
 }
+// The menu a trigger opened, found through the trigger's own aria-controls (Base UI renders it in a portal
+// outside the response). 'open' marks the menu with data-vs; 'closed' when the trigger controls no open menu.
+export function controlledMenu(selector: string, token: string, hosts: string[], url?: string) {
+  return expression(
+    'controlledMenu',
+    { target: { selector }, token, hosts, url },
+    `
+    if (location.protocol !== 'https:' || location.port || !p.hosts.includes(location.hostname) || (p.url && location.href !== p.url)) return 'missing';
+    const trigger = document.querySelector(p.target.selector);
+    if (!trigger) return 'missing';
+    const id = trigger.getAttribute('aria-controls');
+    const menu = trigger.getAttribute('aria-expanded') === 'true' && id ? document.getElementById(id) : null;
+    if (!menu || menu.getAttribute('role') !== 'menu') return 'closed';
+    const by = menu.getAttribute('aria-labelledby');
+    if (by && trigger.id && by !== trigger.id) return 'closed';
+    menu.setAttribute('data-vs', p.token);
+    return 'open';
+  `,
+  );
+}
+// The index of the last response that holds a result, or -1.
+export function lastResult(selector: string, mediaSelector: string) {
+  return expression(
+    'lastResult',
+    { selector, mediaSelector },
+    `
+    const all = Array.from(document.querySelectorAll(p.selector));
+    for (let i = all.length - 1; i >= 0; i--) if (all[i].querySelector(p.mediaSelector)) return i;
+    return -1;
+  `,
+  );
+}
 export function count(selector: string, readyOnly = false) {
   return expression(
     'count',

@@ -10,7 +10,7 @@
 // or a write actually follows.
 
 import { existsSync, realpathSync, lstatSync } from 'node:fs';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep, win32 } from 'node:path';
 
 export class PathConfineError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -21,6 +21,11 @@ export const isSessionId = (id) => typeof id === 'string' && SESSION_ID_RE.test(
 
 const foldForPlatform = (platform = process.platform) => (platform === 'win32' ? (s) => s.toLowerCase() : (s) => s);
 const fold = foldForPlatform();
+
+/** Compare paths after the caller resolves links. Keep the original spelling for I/O. */
+export function sameResolvedPath(a, b, platform = process.platform) {
+  return platform === 'win32' ? win32.normalize(a).toLowerCase() === win32.normalize(b).toLowerCase() : a === b;
+}
 
 /** True when `target` is below `root` (or is `root` itself, with allowRoot). Lexical: both are resolved first. */
 export function isInside(root, target, { allowRoot = false, platform = process.platform } = {}) {

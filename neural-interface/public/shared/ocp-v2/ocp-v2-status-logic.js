@@ -237,9 +237,11 @@ export function sessionModelOf(sessionInfo) {
   return providerID && modelID ? { providerID, modelID } : null;
 }
 
-// Catalog events after which the provider list should be read again.
+// Catalog events after which the provider list should be read again. Every name any OpenCode 2 has used for it:
+// 2.6 says `provider.updated` / `model.updated` where earlier releases said `catalog.updated`. The server keeps the
+// same list (lib/opencode-provider-view.js PROVIDER_CATALOG_EVENTS).
 export const PROVIDER_CATALOG_EVENTS = Object.freeze([
-  'catalog.updated', 'models-dev.refreshed', 'integration.updated', 'integration.connection.updated',
+  'catalog.updated', 'models-dev.refreshed', 'provider.updated', 'model.updated', 'integration.updated', 'integration.connection.updated',
 ]);
 
 export function isProviderCatalogEvent(eventType) {

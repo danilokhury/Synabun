@@ -8,11 +8,12 @@ import { OPENCODE_BRAIN_TOOLS } from '../assistant-tools.js';
 // (`agents.assistant.system`) in the per-serve opencode.json so the model sees
 // it as its system prompt; SSE events are translated to the unified envelope.
 
+import { assistantOpenCodeEnv, filterOpenCodeInventory, openCodeSkillRules } from '../assistant-inventory.js';
 import { chmodSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { normalizeOpenCodeModel } from '../native-loop-providers.js';
-import { agentOf, mcpServersOf, opencodeConfigFilePath, readOpencodeConfigDocument, setAgent, setMcpServer, withPlugin, withoutPlugin } from '../opencode-config.js';
+import { agentOf, mcpServersOf, opencodeConfigFilePath, readOpencodeConfigDocument, removeMcpServer, setAgent, setMcpServer, withPlugin, withoutPlugin } from '../opencode-config.js';
 import { createOpenCodeEnvelopeTranslator, opencodeControlResponse, opencodeShellView } from '../assistant-envelope.js';
 import { opencodePlanPermission, opencodeReadOnlyPermission, planDenyMessage, readOnlyDenyMessage } from '../assistant-plan-permissions.js';
 import { planModeInstructions } from '../assistant-persona.js';
@@ -88,14 +89,20 @@ export function assistantConfigProblem(xdgRoot) {
  * isolated serve's opencode.json only (assistant brains; never the shared
  * sidepanel setup). Everything is written in OpenCode 2's schema.
  */
-export function patchOpenCodeAssistantConfig(xdgRoot, { persona = '', role = 'assistant', model = null, desktopGrant = null, routeGate = null, brainCredential = null } = {}) {
+export function patchOpenCodeAssistantConfig(xdgRoot, { persona = '', role = 'assistant', inventory = null, cwd = null, customAgent = null, model = null, desktopGrant = null, routeGate = null, brainCredential = null } = {}) {
   const configPath = opencodeConfigFilePath(resolve(xdgRoot, 'opencode'));
   const doc = readOpencodeConfigDocument(configPath);
   if (!doc.exists || doc.error) return false;
   const config = doc.config;
+  if (inventory) {
+    filterOpenCodeInventory(config, inventory, cwd);
+    for (const name of Object.keys(mcpServersOf(config))) {
+      if (name !== 'SynaBun' && !inventory.servers.has(name)) removeMcpServer(config, name);
+    }
+  }
   const synabun = mcpServersOf(config).SynaBun;
   if (synabun) {
-    const env = { ...(synabun.environment || {}), SYNABUN_ROLE: role };
+    const env = { ...(synabun.environment || {}), SYNABUN_ROLE: role, SYNABUN_COMPACT_TOOLS: 'opencode' };
     // Computer use: an unforgeable per-brain grant unlocks the `computer` group.
     if (desktopGrant) env.SYNABUN_DESKTOP_GRANT = desktopGrant;
     else delete env.SYNABUN_DESKTOP_GRANT;
@@ -118,6 +125,10 @@ export function patchOpenCodeAssistantConfig(xdgRoot, { persona = '', role = 'as
   // list stays as it is when the config is patched again.
   const withOurRules = (agent, ours) => [...(agent.permissions || []).filter((own) => !ours.some((r) => r.action === own?.action)), ...ours];
   const withoutExecute = OPENCODE_BRAIN_DENIED_TOOLS.map((name) => rule(name, 'deny'));
+  const scoped = (agent, rules) => withOurRules(agent, inventory ? [
+    ...rules.filter(r => r.action !== 'subagent'), rule('subagent', 'deny'),
+    ...openCodeSkillRules(config, agent, inventory.skills),
+  ] : rules);
   const assistant = agentOf(config, 'assistant');
   setAgent(config, 'assistant', {
     ...assistant,
@@ -125,7 +136,7 @@ export function patchOpenCodeAssistantConfig(xdgRoot, { persona = '', role = 'as
     description: 'SynaBun central assistant',
     ...(persona ? { system: persona } : {}),
     ...(model ? { model } : {}),
-    permissions: withOurRules(assistant, withoutExecute),
+    permissions: scoped(assistant, withoutExecute),
   });
   // SynaBun's plan agent (desktop plan turns): no code changes, anything else as the approval mode says.
   const synabunPlan = agentOf(config, OPENCODE_PLAN_AGENT);
@@ -136,13 +147,17 @@ export function patchOpenCodeAssistantConfig(xdgRoot, { persona = '', role = 'as
     description: 'SynaBun plan mode: explore, run commands and use every tool; no code changes',
     ...(persona ? { system: persona } : {}),
     ...(model ? { model } : {}),
-    permissions: withOurRules(synabunPlan, [...withoutExecute, rule('edit', 'deny'), rule('shell', 'ask'), rule('question', 'allow'), rule('subagent', 'deny', 'general')]),
+    permissions: scoped(synabunPlan, [...withoutExecute, rule('edit', 'deny'), rule('shell', 'ask'), rule('question', 'allow'), rule('subagent', 'deny', 'general')]),
   });
   // OpenCode's own plan agent (a WhatsApp session's read-only brain) refuses only
   // edits and runs any command without asking: here every command asks, so the
   // read-only classifier decides on the whole line.
   const plan = agentOf(config, 'plan');
-  setAgent(config, 'plan', { ...plan, permissions: withOurRules(plan, [rule('shell', 'ask')]) });
+  setAgent(config, 'plan', { ...plan, permissions: scoped(plan, [rule('shell', 'ask')]) });
+  if (inventory && customAgent && !['assistant', 'plan', OPENCODE_PLAN_AGENT].includes(customAgent)) {
+    const custom = agentOf(config, customAgent);
+    setAgent(config, customAgent, { ...custom, permissions: scoped(custom, withoutExecute) });
+  }
   withoutPlugin(config, OPENCODE_ROUTE_GATE_PLUGIN);
   // `remote`: a WhatsApp session's serve — the plugin refuses a call it could not check (fail closed).
   if (routeGate?.url && routeGate?.session && routeGate?.token) {
@@ -355,16 +370,16 @@ export function createOpenCodeBrain({ session, sink, deps = {}, persona = '' } =
       // A brain whose config could not be patched would start with Code Mode on: SynaBun's tools only behind
       // `execute`, which the route gate refuses before routing, so agent_route is unreachable. Refuse to start.
       let patchError = null;
-      try { personaInstalled = patchOpenCodeAssistantConfig(xdgRoot, { persona, model: null, desktopGrant: deps.desktopGrant || null, routeGate: deps.routeGate || null, brainCredential: deps.brainCredential || null }); } catch (err) { personaInstalled = false; patchError = err; }
+      try { personaInstalled = patchOpenCodeAssistantConfig(xdgRoot, { persona, inventory: deps.inventory, cwd, customAgent: brain.agent, model: null, desktopGrant: deps.desktopGrant || null, routeGate: deps.routeGate || null, brainCredential: deps.brainCredential || null }); } catch (err) { personaInstalled = false; patchError = err; }
       const unready = assistantConfigProblem(xdgRoot);
-      if (unready) {
-        throw new Error(`OpenCode Assistant could not start: ${unready}${patchError?.message ? ` (${patchError.message})` : ''}. Check Settings → OpenCode, or switch the Assistant to another provider.`);
+      if (unready || (deps.inventory && !personaInstalled)) {
+        throw new Error(`OpenCode Assistant could not start: ${unready || 'the Assistant configuration could not be applied'}${patchError?.message ? ` (${patchError.message})` : ''}. Check Settings → OpenCode, or switch the Assistant to another provider.`);
       }
       // Its turns go out once SynaBun's tools are on the model's list (waitForSynabunTools).
       synabunExpected = assistantSynabunConfigured(xdgRoot);
       // An inherited OPENCODE_CONFIG_DIR would replace this isolated configuration (route-gate plugin,
       // the assistant and plan agents): the brain's serve never reads it.
-      entry = await deps.ensureIsolatedServe(termId, { xdgRoot, keepAlive: true, tools: brain.tools ?? OPENCODE_BRAIN_TOOLS, brainCredential: deps.brainCredential || null, extraEnv: { OPENCODE_CONFIG_DIR: null } });
+      entry = await deps.ensureIsolatedServe(termId, { xdgRoot, keepAlive: true, tools: brain.tools ?? OPENCODE_BRAIN_TOOLS, brainCredential: deps.brainCredential || null, extraEnv: deps.inventory ? assistantOpenCodeEnv : { OPENCODE_CONFIG_DIR: null } });
       if (!entry?.client) throw new Error('OpenCode isolated serve failed to start');
       entry.proc?.once?.('exit', onServeExit);
       client = entry.client;
@@ -416,7 +431,10 @@ export function createOpenCodeBrain({ session, sink, deps = {}, persona = '' } =
         const system = [persona, turnPlanned ? OPENCODE_PLAN_INSTRUCTIONS : ''].filter(Boolean).join('\n\n');
         if (system) request.system = system;
       }
-      else if (personaInstalled) request.agent = brain.agent || 'assistant';
+      else if (personaInstalled) {
+        request.agent = brain.agent || 'assistant';
+        if (request.agent !== 'assistant' && request.agent !== OPENCODE_PLAN_AGENT && persona) request.system = persona;
+      }
       else { request.agent = brain.agent || 'build'; if (persona) request.system = persona; }
       if (entry) entry.lastUsed = Date.now();
       // SynaBun's tools on the model's list first (a fresh serve may still be connecting them); the route gate

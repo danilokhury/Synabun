@@ -2,13 +2,13 @@
   "$comment": "Video Studio surface map, shipped (step 0): docs/video-studio/surface-map.draft.json normalised to surface-map.schema.json, every finding kept. Written by Phase 0 on 2026-12-05 from live checks in the owner's default AI browser (Browser Bridge extension in Edge, UI locale pt-BR). 'verified' says what was seen on the page; 'documented' what Google's help pages said that day; anything under 'unverified' must be checked before code depends on it. Selectors and labels are data: a surface that changes is repaired here, not in code. See SURFACES.md.",
   "schema": "synabun.video-studio.surface-map",
   "schemaVersion": 1,
-  "mapVersion": "2026.12.09-1",
-  "checkedAt": "2026-12-09",
+  "mapVersion": "2026.12.20-2",
+  "checkedAt": "2026-12-20",
   "checkedWith": {
     "browser": "extension",
     "browserApp": "Microsoft Edge 158",
     "locale": "pt-BR",
-    "runs": ["58afc592", "fa14e742b36935314d8817026ec70801", "e541343385999c32432a30df4727d91f", "54b73f2cb26b78d0763a0d32a9689ba8"]
+    "runs": ["58afc592", "fa14e742b36935314d8817026ec70801", "e541343385999c32432a30df4727d91f", "54b73f2cb26b78d0763a0d32a9689ba8", "301cf5d1869b023ee5daada889e72729"]
   },
   "conventions": {
     "text": "A text match is an object of locale → exact string or /regex/. The adapter tries the page's own locale (document.documentElement.lang) first, then every other one.",
@@ -50,7 +50,9 @@
         "original-size download: JPEG 2752x1536, 3.1 to 3.4 MB, fetched by the page",
         "usage page with two percent meters (read three times)",
         "the send button accepts an untrusted click",
-        "2026-12-09 redesign remap: Lexical composer, Base UI menus, collapsible pill, 9:16 original download (1530x2720 JPEG, 2,326,100 bytes, +1 point of current window) via rd-gg-dl fetch-tee"
+        "2026-12-09 redesign remap: Lexical composer, Base UI menus, collapsible pill, 9:16 original download (1530x2720 JPEG, 2,326,100 bytes, +1 point of current window) via rd-gg-dl fetch-tee",
+        "2026-12-20 (pt): the image download is the overflow menu's 'Baixar' item (icon 'download'); one click on an existing image fetched the rd-gg-dl original (JPEG 1512x2688, 2,721,518 bytes) through the same request chain, and the menu closed itself",
+        "2026-12-20 (pt): the active-mode chips read 'Desmarcar a opção de criar imagens' and 'Desmarcar a opção de criar vídeos'; each mode pattern matched only its own chip; the format button has no aria-label until chosen and is found by its text"
       ],
       "unverified": [
         "whether the mode '4 Neon' changes the image result",
@@ -87,7 +89,7 @@
           { "do": "click", "target": "composer.toolsButton" },
           { "do": "clickMenuItem", "in": "composer.toolsMenu", "role": "menuitemcheckbox", "text": { "pt": "/\\bCri(?:ar|e) imagens?\\b/i", "en": "/\\bCreate images?\\b/i" } }
         ],
-        "activeWhen": { "selector": "[data-chat-composer-dock] button[aria-label]", "label": { "pt": "/^Desmarcar (Criar )?Imagens?$/i", "en": "/^Deselect (Create )?Images?$/i" } },
+        "activeWhen": { "selector": "[data-chat-composer-dock] button[aria-label]", "label": { "pt": "/^Desmarcar (a op[çc][ãa]o de )?(Criar )?Imagens?$/i", "en": "/^Deselect (the option to )?(Create )?Images?$/i" } },
         "placeholder": { "pt": "Descreva sua imagem", "en": "Describe your image" }
       },
       "models": {
@@ -137,6 +139,11 @@
       },
       "download": {
         "needsVisible": true,
+        "menu": {
+          "button": { "selector": "[data-testid=\"image-media-container\"] button[data-test-id=\"image-overflow-menu-button\"][aria-haspopup=\"menu\"]" },
+          "item": { "selector": "[role=\"menuitem\"]", "text": { "any": "/^(?:download(?![a-z_])|(?:[a-z_]+\\s*)?(?:Baixar|Download)$)/" } },
+          "note": "2026-12-20: the original-size download moved into the image's overflow menu ('Mais opções'). The menu is a Base UI portal outside the response: it is found through the trigger's aria-controls (role=menu, aria-labelledby = the trigger's id) while aria-expanded is true. Items have no label or test id; their text is an icon name then a label ('download Baixar', 'content_copy Copiar', 'upload Compartilhar', 'play_arrow Animar'), so the icon name 'download' is the key and the label 'Baixar' / 'Download' the fallback. Clicking the item closes the menu. The old single button below stays as a fallback."
+        },
         "button": { "selector": "[data-testid=\"image-media-container\"] button[aria-label]", "label": { "pt": "/^Baixar (imagem )?no tamanho original$/i", "en": "/^Download full size( image)?$/i" } },
         "label": { "pt": "Baixar no tamanho original", "en": "Download full size" },
         "capture": {
@@ -182,7 +189,7 @@
       "probe": {
         "required": ["composer.editor", "composer.toolsButton", "composer.modeButton"],
         "afterToolsMenu": ["mode.enter[1]"],
-        "afterMode": ["references.input", "aspect.button"]
+        "afterMode": ["references.input", "aspect.button", "format.button"]
       }
     },
     "gemini-video": {
@@ -214,7 +221,7 @@
           { "do": "click", "target": "composer.toolsButton" },
           { "do": "clickMenuItem", "in": "composer.toolsMenu", "role": "menuitemcheckbox", "text": { "pt": "/\\bCri(?:ar|e) v[ií]deos?\\b/i", "en": "/\\bCreate videos?\\b/i" } }
         ],
-        "activeWhen": { "selector": "[data-chat-composer-dock] button[aria-label]", "label": { "pt": "/^Desmarcar (Criar )?V[ií]deos?$/i", "en": "/^Deselect (Create )?Videos?$/i" } },
+        "activeWhen": { "selector": "[data-chat-composer-dock] button[aria-label]", "label": { "pt": "/^Desmarcar (a op[çc][ãa]o de )?(Criar )?V[ií]deos?$/i", "en": "/^Deselect (the option to )?(Create )?Videos?$/i" } },
         "placeholder": { "pt": "Descreva seu vídeo", "en": "Describe your video" }
       },
       "models": { "picker": null, "reported": "Gemini Omni" },
@@ -254,6 +261,7 @@
       },
       "download": {
         "needsVisible": false,
+        "menu": null,
         "button": { "selector": "button[data-test-id=\"download-button\"]", "label": { "pt": "Baixar vídeo", "en": "Download video" } },
         "capture": { "method": "video-src-range-fetch", "source": "video.currentSrc", "credentials": "include", "rangeBytes": 700000, "contentTypes": ["video/mp4"] },
         "fileNamePattern": "^gemini_generated_video_[0-9a-f]{8}( \\(\\d+\\))?\\.mp4$",

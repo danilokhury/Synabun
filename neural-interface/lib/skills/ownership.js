@@ -19,7 +19,7 @@
 import { chmodSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
-import { PathConfineError, isPlainName, realPathOf } from '../path-confine.js';
+import { PathConfineError, isPlainName, realPathOf, sameResolvedPath } from '../path-confine.js';
 import { listConfined, makeConfinedDir, readConfinedFile, removeConfinedEntry, replaceFileAtomic, writeConfinedFile } from '../confined-fs.js';
 import { SYSTEM_NAMES, fileEntry, manifestDigest, readManifest, shortDigest } from './digest.js';
 
@@ -49,7 +49,7 @@ const STATE_WORDS = {
  * @param {() => string} [o.now] ISO time
  * @param {() => string} [o.random] a short random tag for backup names
  */
-export function createSkillInstaller({ dataDir, now = () => new Date().toISOString(), random = () => randomBytes(4).toString('hex') }) {
+export function createSkillInstaller({ dataDir, platform = process.platform, now = () => new Date().toISOString(), random = () => randomBytes(4).toString('hex') }) {
   const ledgerPath = join(dataDir, 'installs.json');
   const backupsDir = join(dataDir, 'backups');
 
@@ -99,8 +99,14 @@ export function createSkillInstaller({ dataDir, now = () => new Date().toISOStri
     cached = at ? { key: at.key, ledger: { schemaVersion: LEDGER_VERSION, records: out.records.map((r) => ({ ...r })), journal: [...out.journal] }, state: 'ok' } : null;
   }
 
-  const keyOf = (destination) => resolve(String(destination));
-  const recordOf = (ledger, destination) => ledger.records.find((r) => keyOf(r.destination) === keyOf(destination)) || null;
+  // Match aliases of a root while keeping the final entry itself distinct
+  // (the installer treats a symlink at the destination as a separate object).
+  const keyOf = destination => {
+    const file = resolve(String(destination));
+    return join(realPathOf(dirname(file)), basename(file));
+  };
+  const matches = (record, destination) => sameResolvedPath(keyOf(record.destination), keyOf(destination), platform);
+  const recordOf = (ledger, destination) => ledger.records.find((r) => matches(r, destination)) || null;
 
   function journal(ledger, entry) {
     ledger.journal.push({ at: now(), ...entry });
@@ -284,7 +290,7 @@ export function createSkillInstaller({ dataDir, now = () => new Date().toISOStri
     const ledger = readLedger({ forWrite: true });
     const record = { target, name, destination: keyOf(destination), kind: payload.kind, digest: payload.digest, source, installedAt: now() };
     if (state === 'identical') {
-      ledger.records = ledger.records.filter((r) => keyOf(r.destination) !== keyOf(destination)).concat([{ ...(recordOf(ledger, destination) || {}), ...record }]);
+      ledger.records = ledger.records.filter((r) => !matches(r, destination)).concat([{ ...(recordOf(ledger, destination) || {}), ...record }]);
       journal(ledger, { action: 'install', target, name, destination: record.destination, result: 'already-installed', digest: payload.digest });
       writeLedger(ledger);
       return { ok: true, changed: false, state, backupId: null, digest: payload.digest };
@@ -308,7 +314,7 @@ export function createSkillInstaller({ dataDir, now = () => new Date().toISOStri
       if (backupId) { try { restore(backupId, { root }); } catch { /* the backup stays where it is */ } }
       throw err;
     }
-    ledger.records = ledger.records.filter((r) => keyOf(r.destination) !== keyOf(destination)).concat([{ ...record, backupId }]);
+    ledger.records = ledger.records.filter((r) => !matches(r, destination)).concat([{ ...record, backupId }]);
     journal(ledger, { action: 'install', target, name, destination: record.destination, result: state === 'absent' ? 'installed' : `replaced-${state}`, digest: payload.digest, backupId });
     writeLedger(ledger);
     return { ok: true, changed: true, state, backupId, digest: payload.digest };
@@ -326,7 +332,7 @@ export function createSkillInstaller({ dataDir, now = () => new Date().toISOStri
     const ledger = readLedger({ forWrite: true });
     if (state === 'absent') {
       const had = ledger.records.length;
-      ledger.records = ledger.records.filter((r) => keyOf(r.destination) !== keyOf(destination));
+      ledger.records = ledger.records.filter((r) => !matches(r, destination));
       if (ledger.records.length !== had) { journal(ledger, { action: 'uninstall', target, name, destination: keyOf(destination), result: 'already-absent' }); writeLedger(ledger); }
       return { ok: true, changed: false, state, backupId: null };
     }
@@ -336,7 +342,7 @@ export function createSkillInstaller({ dataDir, now = () => new Date().toISOStri
     const again = readManifest(destination);
     if (again.digest !== current.digest) throw new PathConfineError(409, 'That folder changed while it was being removed. Nothing was removed.');
     removeConfinedEntry(root, destination);
-    ledger.records = ledger.records.filter((r) => keyOf(r.destination) !== keyOf(destination));
+    ledger.records = ledger.records.filter((r) => !matches(r, destination));
     journal(ledger, { action: 'uninstall', target, name, destination: keyOf(destination), result: `removed-${state}`, backupId });
     writeLedger(ledger);
     return { ok: true, changed: true, state, backupId };
@@ -345,7 +351,7 @@ export function createSkillInstaller({ dataDir, now = () => new Date().toISOStri
   /** Record something SynaBun wrote by another way (an import, a customised copy): its provenance, for later updates. */
   function recordWrite({ target, name, destination, digest, kind, source }) {
     const ledger = readLedger({ forWrite: true });
-    ledger.records = ledger.records.filter((r) => keyOf(r.destination) !== keyOf(destination)).concat([{ target, name, destination: keyOf(destination), kind, digest, source, installedAt: now() }]);
+    ledger.records = ledger.records.filter((r) => !matches(r, destination)).concat([{ target, name, destination: keyOf(destination), kind, digest, source, installedAt: now() }]);
     journal(ledger, { action: source?.kind || 'write', target, name, destination: keyOf(destination), result: 'written', digest });
     writeLedger(ledger);
   }
@@ -357,7 +363,7 @@ export function createSkillInstaller({ dataDir, now = () => new Date().toISOStri
   function forget({ destination, target = null, name = null, reason = 'released' }) {
     const ledger = readLedger({ forWrite: true });
     const had = ledger.records.length;
-    ledger.records = ledger.records.filter((r) => keyOf(r.destination) !== keyOf(destination));
+    ledger.records = ledger.records.filter((r) => !matches(r, destination));
     if (ledger.records.length === had) return false;
     journal(ledger, { action: 'release', target, name, destination: keyOf(destination), result: reason });
     writeLedger(ledger);

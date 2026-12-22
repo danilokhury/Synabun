@@ -1,21 +1,16 @@
-import { z } from 'zod/v3';
 import { restoreMemory, getMemory } from '../services/sqlite.js';
 import type { MemoryPayload } from '../types.js';
 import { text } from './response.js';
+import { memoryIdSchema, resolveMemoryId, type MemoryIdArgs } from './memory-id.js';
 
-export const restoreSchema = {
-  memory_id: z
-    .string()
-    .describe(
-      'The memory ID to restore from trash. Use the full UUID.'
-    ),
-};
+export const restoreSchema = memoryIdSchema('The memory ID to restore from trash. Use the full UUID.');
 
 export const restoreDescription =
-  'Restore a trashed memory by ID. Use this to undo a forget operation.';
+  'Restore a trashed memory by memory_id (or its alias id). Use this to undo a forget operation.';
 
-export async function handleRestore(args: { memory_id: string }) {
-  const memoryId = args.memory_id;
+export async function handleRestore(args: MemoryIdArgs) {
+  const { memoryId, error } = resolveMemoryId(args);
+  if (error) return error;
 
   const existing = await getMemory(memoryId);
   if (!existing) {

@@ -158,9 +158,10 @@ const SUBJECT_FIELDS = ['query', 'q', 'url', 'text', 'content', 'title', 'prompt
 
 const BY_TOOL = Object.freeze({
   remember: (i) => [i.category, i.content].map(line).filter(Boolean).join(': '),
-  reflect: (i) => line(i.content) || (i.memory_id ? `Update ${String(i.memory_id).slice(0, 8)}` : ''),
-  forget: (i) => line(String(i.memory_id || '').slice(0, 8)),
-  restore: (i) => line(String(i.memory_id || '').slice(0, 8)),
+  // `id` is the alias the memory tools accept for `memory_id`.
+  reflect: (i) => line(i.content) || (i.memory_id || i.id ? `Update ${String(i.memory_id || i.id).slice(0, 8)}` : ''),
+  forget: (i) => line(String(i.memory_id || i.id || '').slice(0, 8)),
+  restore: (i) => line(String(i.memory_id || i.id || '').slice(0, 8)),
   sync: () => '',
   shopping: (i) => line(i.query || i.domain || i.text || i.offers?.[0]?.title || i.set || i.country || i.profile?.country || i.request || i.request_id || i.requestId || i.id),
   shopping_extract: (i) => [i.kind, i.url].map(line).filter(Boolean).join(' · '),

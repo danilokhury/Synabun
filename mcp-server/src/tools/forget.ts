@@ -1,22 +1,17 @@
-import { z } from 'zod/v3';
 import { softDeleteMemory, getMemory } from '../services/sqlite.js';
 import type { MemoryPayload } from '../types.js';
 import { invalidateCache } from '../services/neural-interface.js';
 import { text } from './response.js';
+import { memoryIdSchema, resolveMemoryId, type MemoryIdArgs } from './memory-id.js';
 
-export const forgetSchema = {
-  memory_id: z
-    .string()
-    .describe(
-      'The memory ID to move to trash. Use the full UUID from recall results.'
-    ),
-};
+export const forgetSchema = memoryIdSchema('The memory ID to move to trash. Use the full UUID from recall results.');
 
 export const forgetDescription =
-  'Move a specific memory to trash by ID. The memory can be restored from the Neural Interface trash panel or via the restore tool. Use this to clean up outdated, incorrect, or superseded information.';
+  'Move a specific memory to trash by memory_id (or its alias id). The memory can be restored from the Neural Interface trash panel or via the restore tool. Use this to clean up outdated, incorrect, or superseded information.';
 
-export async function handleForget(args: { memory_id: string }) {
-  const memoryId = args.memory_id;
+export async function handleForget(args: MemoryIdArgs) {
+  const { memoryId, error } = resolveMemoryId(args);
+  if (error) return error;
 
   const existing = await getMemory(memoryId);
   if (!existing) {

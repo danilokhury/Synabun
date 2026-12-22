@@ -8,6 +8,7 @@
 // Mounted from server.js with `app.use('/api/assistant', createAssistantApi(deps))`.
 
 import { assistantStopProvenance, pageStopProvenance, personAskedToStop } from './worker-stop.js';
+import { assistantGuide } from './assistant-persona.js';
 import { dispatchInput } from './assistant-tools.js';
 import { expandAgentProposals, getAgentResolver } from './agents/resolve.js'; // agents-p1
 import { Router } from 'express';
@@ -21,7 +22,7 @@ import { clampPlanDispatch, PLAN_DISPATCH_NOTE, runCanChangeCode } from './assis
 import { noStore, requireJson, requireLocal, requireLocalHost, sendGuardError } from './http-guards.js';
 import { setUntrustedFileHeaders } from './untrusted-file-headers.js';
 import { PEER_VERDICT, peerAuthority } from './peer-identity.js';
-import { sendPeerUnavailable } from './owner-authority.js';
+import { isAgentCall, sendPeerUnavailable } from './owner-authority.js';
 import { fromAutomationBrowser } from './page-session.js';
 import { registerAssistantTeamRoutes } from './teams/api.js'; // agents-p4
 import { sharedTeamScheduler } from './teams/scheduler.js'; // agents-p4
@@ -220,10 +221,11 @@ export function createAssistantApi({
     const bodySession = req.body?.assistantSessionId || req.body?.assistant_session_id || req.query?.assistantSessionId || null;
     if (!pin) {
       // The page: this boot's page secret cookie (the browser sends it by itself). Without a page session wired
-      // (a test, an older host) every pinless request is the page, as before. A request whose peer could not be
+      // (a test, an older host) an unmarked request is the page. A request whose peer could not be
       // identified (macOS, the lookup failed) never verifies: it is nobody here, and its refusals say 503
       // PEER_UNAVAILABLE (uiOnly, refuseRunRead) rather than a 403 the page could not cure.
-      if (pageSession && typeof pageSession.verify === 'function' && !pageSession.verify(req)) return { kind: 'unknown', assistantSessionId: bodySession ? String(bodySession) : null, pin: '', pageless: true };
+      // A role, grant or token without a terminal id still rules out the UI. A brain proves itself below.
+      if (isAgentCall(req) || (pageSession && typeof pageSession.verify === 'function' && !pageSession.verify(req))) return { kind: 'unknown', assistantSessionId: bodySession ? String(bodySession) : null, pin: '', pageless: true };
       return { kind: 'ui', verifiedPage: typeof pageSession?.verify === 'function', assistantSessionId: bodySession ? String(bodySession) : null };
     }
     // The pin counts only with its proof: a forged one names nobody here, not even for attribution.
@@ -449,6 +451,15 @@ export function createAssistantApi({
   // ── catalog ────────────────────────────────────────────────────────────────
   router.get('/catalog', async (req, res) => {
     try {
+      // Static, read-only procedures. Never start discovery, refresh accounts or resolve a file path.
+      if (req.query.guide !== undefined) {
+        // Small models sometimes send only the topic. Use the verified launch,
+        // never a claimed session id or the router (which may create a task).
+        const caller = req.query.provider == null && runtime ? brainCaller(req) : null;
+        const provider = caller ? runtime.brainProvider?.(caller.assistantSessionId) : req.query.provider;
+        const guide = assistantGuide(req.query.guide, provider);
+        return guide ? res.json({ ok: true, guide }) : res.status(400).json({ error: 'Unknown Assistant guide' });
+      }
       // Quotas are shown as last read and read again in the background (the probe can take seconds; the
       // dispatcher and the router read them fresh before they choose an account).
       accountUsage?.refresh()?.catch?.(() => {});
@@ -814,8 +825,6 @@ export function createAssistantApi({
     res.status(503).json({ ok: false, code: 'ROUTE_CHANGES_UNAVAILABLE', error: 'Route change proposals are not available on this server.' });
     return false;
   }
-  /** Every header an agent's call carries (the MCP server, a brain, a worker, the desktop grant): a card answer has none. */
-  const AGENT_ANSWER_HEADERS = ['x-synabun-terminal', 'x-synabun-terminal-token', 'x-synabun-assistant', 'x-synabun-role', 'x-synabun-brain-token', 'x-synabun-run', 'x-synabun-desktop-grant'];
   router.post('/route-changes', orchestrationGuard, async (req, res) => {
     if (!requireProposals(res)) return;
     // The Assistant's own brain only: the page has the routes editor, and nothing else proposes.
@@ -852,7 +861,7 @@ export function createAssistantApi({
     // Only the user's own approval applies a proposal: the owner's page (this boot's page secret), with none of the
     // headers an agent's call carries. Not a brain (its credential proves it is one, which is exactly why not), not
     // a worker, not a local program, and no socket or chat bridge reaches this at all.
-    if (AGENT_ANSWER_HEADERS.some((name) => req.get(name) !== undefined) || callerContext(req).kind !== 'ui') {
+    if (callerContext(req).kind !== 'ui') {
       return uiOnly(req, res, 'A route change is approved or declined by the user, on its card in the Assistant panel.');
     }
     // Never from SynaBun's automation browser, even while the owner lets that browser act as the owner: a page an agent
@@ -997,6 +1006,17 @@ export function createAssistantApi({
       res.json({ ok: true, ...out });
     } catch (error) { sendError(res, error); }
   });
+  // The Assistant's own conversation, for its model (agent_read format "chat"): the messages of the chat whose brain
+  // asks, older provider sessions included. The brain's launch credential says which chat; nothing in the request does.
+  router.get('/chat-history', noStore, async (req, res) => {
+    if (!requireRuntime(res)) return;
+    const caller = brainCaller(req);
+    if (!caller?.assistantSessionId) return peerDown(req) ? sendPeerUnavailable(res, req, peerDown(req)) : res.status(403).json({ ok: false, code: 'ASSISTANT_ONLY', error: 'Only the Assistant reads its own conversation here.' });
+    try {
+      const { query = '', from = null, maxChars } = req.query;
+      res.json({ ok: true, ...await runtime.chatHistory(caller.assistantSessionId, { query: typeof query === 'string' ? query : '', from: typeof from === 'string' ? from : null, maxChars: clampInt(maxChars, 500, 20_000, 8_000) }) });
+    } catch (error) { sendError(res, error); }
+  });
   // The images / videos an image or video creation run generated: only files the
   // dispatcher recorded for that run (copied under data/media/<runId>/), never a
   // path from the request; owner-only like everything here. sendFile answers
@@ -1099,7 +1119,7 @@ export function createAssistantApi({
       if (caller.kind !== 'ui') return res.status(403).json({ ok: false, code: 'UI_ONLY', error: 'Only the user\'s page steers the Assistant itself; a brain steers a worker with runId.' });
       if (!sessionId) return res.status(400).json({ ok: false, code: 'SESSION_REQUIRED', error: 'assistantSessionId is required' });
       if (typeof runtime?.steerBrain !== 'function') return res.status(503).json({ ok: false, code: 'STEER_UNAVAILABLE', error: 'This server cannot steer the Assistant yet; restart it.' });
-      const out = await runtime.steerBrain(String(sessionId), { text, origin: 'ui' });
+      const out = await runtime.steerBrain(String(sessionId), { text, origin: 'ui', ...(fromAutomationBrowser(pageSession, req) ? { automation: true } : {}) });
       if (!out?.ok) {
         const status = out?.code === 'SESSION_NOT_FOUND' ? 404 : out?.code === 'MESSAGE_REQUIRED' ? 400 : 409;
         return res.status(status).json({ ok: false, code: out?.code || 'STEER_FAILED', error: out?.message || 'The steer did not reach the Assistant.', interruptedTurn: !!out?.interruptedTurn });
@@ -1125,8 +1145,13 @@ export function createAssistantApi({
       if (brain && humanApprovalRequired(runSession)) {
         return res.status(403).json({ ok: false, code: 'HUMAN_APPROVAL_REQUIRED', error: 'This run belongs to a WhatsApp session with strict worker approvals: the user answers its permission requests (on their phone or in SynaBun). Tell the user it is waiting for them.' });
       }
-      // Who resolved it is the caller: only the UI may name another origin.
-      const origin = req.assistantCaller.kind === 'ui' ? (body.origin || 'user') : 'assistant';
+      // A browser under agent control can answer ordinary questions, never a tool card.
+      const automation = fromAutomationBrowser(pageSession, req);
+      if (automation && !dispatcher.pendingPermissions?.(req.params.runId).some(p =>
+        p.requestId === requestId && p.kind === 'question' && !p.protocol?.broker)) {
+        return res.status(403).json({ ok: false, code: 'WORKER_BROWSER', error: 'Answer tool requests in your own browser or the app.' });
+      }
+      const origin = automation ? 'automation' : req.assistantCaller.kind === 'ui' ? 'user' : 'assistant';
       res.json({ ok: true, run: dispatcher.respondPermission(req.params.runId, requestId, body, { origin }) });
     } catch (error) { sendError(res, error); }
   });
@@ -1236,8 +1261,7 @@ export function createAssistantApi({
   // worker gets it here, and with it nothing of it reaches a model's context. The session in the path is the one
   // whose own brain is asked, and that brain reads only a command it ran itself (runtime.shellOutput).
   function shellReader(req, res) {
-    const agent = ['x-synabun-terminal', 'x-synabun-assistant', 'x-synabun-role', 'x-synabun-brain-token', 'x-synabun-desktop-grant'].some((name) => req.get(name));
-    if (agent || isGuestRequest(req) || callerContext(req).kind !== 'ui') { uiOnly(req, res, 'A command\'s output is shown in the user\'s own Assistant panel only.'); return false; }
+    if (isGuestRequest(req) || callerContext(req).kind !== 'ui') { uiOnly(req, res, 'A command\'s output is shown in the user\'s own Assistant panel only.'); return false; }
     // The automation browser verifies as the owner while the owner's setting lets it act as owner; it still never
     // reads what a command printed (review S4): a page an agent drives would hand it to that agent's model.
     if (fromAutomationBrowser(pageSession, req)) { res.status(403).json({ ok: false, code: 'WORKER_BROWSER', error: 'A command\'s output is shown in the owner\'s own browser or the app, never in SynaBun\'s automation browser.' }); return false; }
@@ -1317,21 +1341,31 @@ export function createAssistantApi({
     if (!session) return res.status(404).json({ ok: false, code: 'SESSION_NOT_FOUND', error: `Unknown assistant session ${req.params.id}` });
     res.json({ ok: true, session });
   });
+  // The summary a new provider session of this chat starts from (docs/assistant-chat-summary.md): read like the chat
+  // itself. The owner's corrections to it are written from the owner's own page alone: no agent, no brain, and not
+  // from the automation browser, whatever the setting that lets it act as the owner says.
+  router.get('/sessions/:id/summary', noStore, async (req, res) => {
+    if (!requireRuntime(res)) return;
+    try { res.json({ ok: true, ...await runtime.chatSummary(req.params.id) }); } catch (error) { sendError(res, error); }
+  });
+  router.put('/sessions/:id/summary', noStore, requireJson, (req, res) => {
+    if (!requireRuntime(res)) return;
+    if (fromAutomationBrowser(pageSession, req)) return res.status(403).json({ ok: false, code: 'WORKER_BROWSER', error: 'Correct the summary in your own browser or the app, not in SynaBun\'s automation browser.' });
+    if (callerContext(req).kind !== 'ui') return uiOnly(req, res, 'Only the user corrects the summary of a chat.');
+    const { corrections, revision } = req.body || {};
+    if (typeof corrections !== 'string' || !Number.isInteger(revision)) return res.status(400).json({ ok: false, code: 'CORRECTIONS_INVALID', error: 'corrections (text) and revision (the one that was shown) are required' });
+    try { res.json({ ok: true, corrections: runtime.correctChatSummary(req.params.id, corrections, revision) }); } catch (error) { sendError(res, error); }
+  });
   router.patch('/sessions/:id', async (req, res) => {
     if (!requireRuntime(res)) return;
-    // The computer toggle belongs to the user, never to an agent.
-    if (req.body && 'computerUse' in req.body && (req.get('x-synabun-terminal') || req.get('x-synabun-desktop-grant'))) {
-      return res.status(403).json({ ok: false, code: 'UI_ONLY', error: 'Only the user can switch computer use on or off.' });
-    }
-    // Test density is the user's setting too: an agent cannot raise or lower it.
-    if (req.body && 'testDensity' in req.body && (req.get('x-synabun-terminal') || req.get('x-synabun-desktop-grant'))) {
-      return res.status(403).json({ ok: false, code: 'UI_ONLY', error: 'Only the user can change the Test density.' });
-    }
-    // agents-p4: Agent density is the user's setting as well: no agent raises the number of workers it may be given.
-    // Any agent header refuses it, and so does a caller that is not the owner's own page (callerContext: the page
-    // secret where one is wired; a worker's or a brain's pin is never the page).
-    if (req.body && 'agentDensity' in req.body && (req.get('x-synabun-terminal') || req.get('x-synabun-desktop-grant') || req.get('x-synabun-role') || req.get('x-synabun-brain-token') || callerContext(req).kind !== 'ui')) {
-      return uiOnly(req, res, 'Only the user can change the Agent density.');
+    // Like route approvals, session permissions stay with the user even during visual QA.
+    if (fromAutomationBrowser(pageSession, req)) return res.status(403).json({ ok: false, code: 'WORKER_BROWSER', error: 'Change session settings in your own browser or the app.' });
+    if (callerContext(req).kind !== 'ui') {
+      const patch = req.body || {};
+      return uiOnly(req, res, Object.hasOwn(patch, 'computerUse') ? 'Only the user can switch computer use on or off.'
+        : Object.hasOwn(patch, 'testDensity') ? 'Only the user can change the Test density.'
+        : Object.hasOwn(patch, 'agentDensity') ? 'Only the user can change the Agent density.'
+        : 'Change session settings from the Assistant panel.');
     }
     try {
       const session = await runtime.updateSession(req.params.id, req.body || {});
@@ -1612,7 +1646,10 @@ export function createAssistantApi({
   });
   router.put('/worker-guard', requireJson, (req, res) => {
     if (!workerGuard) return res.status(503).json({ ok: false, code: 'WORKER_GUARD_UNAVAILABLE', error: 'The Protect workers setting is not available on this server' });
-    if (req.get('x-synabun-desktop-grant') || req.get('x-synabun-role')) return res.status(403).json({ ok: false, code: 'UI_ONLY', error: 'Only the user can change Protect workers.' });
+    if (['x-synabun-desktop-grant', 'x-synabun-role', 'x-synabun-terminal', 'x-synabun-assistant', 'x-synabun-brain-token'].some((name) => req.get(name))) return res.status(403).json({ ok: false, code: 'UI_ONLY', error: 'Only the user can change Protect workers.' });
+    // Never from the browser agents drive, "Let the automation browser act as owner" included: a worker without a
+    // sandbox could otherwise open a page there and switch it for every later run.
+    if (fromAutomationBrowser(pageSession, req)) return res.status(403).json({ ok: false, code: 'UI_ONLY', error: 'Protect workers is changed from the owner\'s own browser or the app, never from SynaBun\'s automation browser.' });
     if (callerContext(req).kind !== 'ui') return uiOnly(req, res, 'Only the user can change Protect workers.');
     const value = req.body?.mode;
     if (typeof value !== 'string' || !workerGuard.view().modes.includes(value)) return res.status(400).json({ ok: false, code: 'INVALID_VALUE', error: `mode must be one of ${workerGuard.view().modes.join(', ')}.` });

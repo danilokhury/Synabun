@@ -1,5 +1,6 @@
 // One app-server per dispatched worker. The SDK-shaped surface keeps the native
 // worker's event/usage contract while thread/resume reopens its durable thread.
+import { MCP_WRITE_VERB } from './worker-confinement.js';
 import { spawn, execFileSync } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { stripVTControlCharacters } from 'node:util';
@@ -31,6 +32,39 @@ export function codexWorkerConfigOverrides(config) {
   visit(config, '');
   return overrides;
 }
+
+/**
+ * The whole argument list of a worker's `codex app-server`: the caller's own arguments, one `-c` per leaf override of
+ * `config`, then the subcommand. The one place it is built, so the compatibility probe (lib/cli-compat/probes.js)
+ * starts Codex with exactly what a worker is started with. Every `-c` key is a key of Codex's own configuration.
+ */
+export function codexWorkerArgs({ config = {}, configArgs = [] } = {}) {
+  const args = [...configArgs];
+  for (const override of codexWorkerConfigOverrides(config)) args.push('-c', override);
+  args.push('app-server');
+  return args;
+}
+
+/**
+ * The `mcp_servers` part of a worker's config: SynaBun's MCP server with the run's pins as its environment, the
+ * name of the variable its terminal token arrives in (never the token), and for a task run the time a tool call may
+ * take (a question waits for the user). One function for the worker (native-loop-providers.js) and the probe.
+ */
+export function codexWorkerMcpServers({ pins = {}, tokenEnv = null, task = false, questionTimeoutMs = null } = {}) {
+  return {
+    SynaBun: {
+      env: pins,
+      ...(tokenEnv ? { env_vars: [tokenEnv] } : {}),
+      ...(task ? { tool_timeout_sec: Math.ceil((questionTimeoutMs || 30 * 60_000) / 1000) + 30 } : {}),
+    },
+  };
+}
+
+/** What a worker's app-server is told in its first message (the compatibility probe sends the same). */
+export const CODEX_WORKER_INITIALIZE = Object.freeze({
+  clientInfo: Object.freeze({ name: 'synabun-worker', version: '1.0.0' }),
+  capabilities: Object.freeze({ experimentalApi: true }),
+});
 
 // How long the next turn waits for a turn this client interrupted to end at the app-server (turn/completed).
 export const CODEX_INTERRUPT_SETTLE_MS = 10_000;
@@ -93,11 +127,14 @@ function notificationTurnId(params) {
 }
 
 export class CodexWorkerAppServer {
-  constructor({ codexPathOverride, cwd, env, config = {}, configArgs = [], apiKey, signal, onProcess = () => {}, onRequest = null, permissionPolicy = 'auto', interruptSettleMs = CODEX_INTERRUPT_SETTLE_MS,
+  constructor({ readOnlyExternal = false, brokerSkills = false, allowedServers = null, codexPathOverride, cwd, env, config = {}, configArgs = [], apiKey, signal, onProcess = () => {}, onRequest = null, permissionPolicy = 'auto', interruptSettleMs = CODEX_INTERRUPT_SETTLE_MS,
     spawnImpl = spawn, platform = process.platform, execFileSyncImpl = execFileSync }) {
     this.platform = platform;
     this.execFileSync = execFileSyncImpl;
     this.onRequest = onRequest;
+    this.brokerSkills = brokerSkills;
+    this.readOnlyExternal = readOnlyExternal;
+    this.allowedServers = allowedServers;
     this.approvalPolicy = permissionPolicy === 'ask' ? 'untrusted' : 'never';
     this.requestAbort = new AbortController();
     this.incoming = new Map();
@@ -113,10 +150,11 @@ export class CodexWorkerAppServer {
     // turnId → the wait for that end; the next turn/start goes only after it (bounded by interruptSettleMs).
     this.interrupts = new Map();
     this.interruptSettleMs = Math.max(0, Number(interruptSettleMs) || 0);
-    const args = [...configArgs];
-    for (const override of codexWorkerConfigOverrides(config)) args.push('-c', override);
-    // Run identity in the command line permits conservative orphan identification.
-    args.push('-c', `synabun_worker_run=${JSON.stringify(env.SYNABUN_TERMINAL_SESSION || '')}`, 'app-server');
+    // The run's identity reaches the command line through a key Codex itself knows: the SynaBun MCP server's
+    // environment pin (mcp_servers.SynaBun.env.SYNABUN_TERMINAL_SESSION, native-loop-providers.js), which is what
+    // lib/worker-resume.js isRunCliCommand recognises a leftover app-server by. Never a key of SynaBun's own
+    // invention: Codex 0.179.0 refuses an unknown -c key and exits before its first message.
+    const args = codexWorkerArgs({ config, configArgs });
     // Codex validates -c before thread/start. A project-only MCP switch needs the
     // trusted project's transport already in scope when the process starts.
     const clean = diagnosticRedactor(env, apiKey);
@@ -193,7 +231,7 @@ export class CodexWorkerAppServer {
       }
     });
     this.ready = (async () => {
-      await this.rpc('initialize', { clientInfo: { name: 'synabun-worker', version: '1.0.0' }, capabilities: { experimentalApi: true } });
+      await this.rpc('initialize', { clientInfo: { ...CODEX_WORKER_INITIALIZE.clientInfo }, capabilities: { ...CODEX_WORKER_INITIALIZE.capabilities } });
       this.write({ method: 'initialized', params: {} });
       if (apiKey) await this.rpc('account/login/start', { type: 'apiKey', apiKey });
     })();
@@ -259,10 +297,45 @@ export class CodexWorkerAppServer {
       : options.sandboxMode === 'workspace-write' ? { type: 'workspaceWrite', writableRoots: [options.workingDirectory, ...(options.additionalDirectories || [])], networkAccess: !!options.networkAccessEnabled }
         : { type: 'dangerFullAccess' };
     const ready = this.ready.then(async () => {
+      const skills = {};
+      if (this.brokerSkills) {
+        const cwd = options.workingDirectory;
+        const { config } = await this.rpc('config/read', { cwd });
+        // config/read includes additional native layers the file inventory
+        // cannot enumerate. Never start a thread with a wider MCP selection.
+        if (this.allowedServers) {
+          if (!config || Object.entries(config.mcp_servers || {}).some(([name, row]) =>
+            name !== 'SynaBun' && row?.enabled !== false && !this.allowedServers.includes(name))) {
+            throw Object.assign(new Error('Unexpected Codex MCP server at worker launch'), { code:'MCP_SCOPE_UNENFORCED' });
+          }
+        }
+        if (this.readOnlyExternal && this.allowedServers?.length) {
+          // Enumerate in the provider (never start a host connector). Freeze a
+          // positive list on the thread so later additions are excluded too.
+          const available = new Map();
+          let cursor;
+          do {
+            const page = await this.rpc('mcpServerStatus/list', { cursor });
+            for (const row of page.data) available.set(row.name, Object.keys(row.tools || {}));
+            cursor = page.nextCursor;
+          } while (cursor);
+          for (const name of this.allowedServers) {
+            const configured = config.mcp_servers?.[name];
+            const reads = (available.get(name) || []).filter(tool => !MCP_WRITE_VERB.test(tool)
+              && (!configured?.enabled_tools || configured.enabled_tools.includes(tool))
+              && !configured?.disabled_tools?.includes(tool));
+            if (reads.length) skills['mcp_servers.' + name + '.enabled_tools'] = reads;
+            else skills['mcp_servers.' + name + '.enabled'] = false;
+          }
+        }
+        const { data } = await this.rpc('skills/list', { cwds: [cwd] });
+        skills['skills.config'] = [...(config?.skills?.config || []), ...data.flatMap(row => row.skills
+          .filter(skill => skill.path && skill.enabled !== false).map(skill => ({ path: skill.path, enabled: false })))];
+      }
       const reply = await this.rpc(id ? 'thread/resume' : 'thread/start', {
         ...(id ? { threadId: id } : {}), cwd: options.workingDirectory,
         model: options.model || null, approvalPolicy: owner.approvalPolicy, sandbox: options.sandboxMode,
-        config: { web_search: options.webSearchMode || 'disabled', sandbox_workspace_write: { network_access: !!options.networkAccessEnabled, writable_roots: options.additionalDirectories || [] } },
+        config: { ...skills, web_search: options.webSearchMode || 'disabled', sandbox_workspace_write: { network_access: !!options.networkAccessEnabled, writable_roots: options.additionalDirectories || [] } },
       });
       const actual = reply?.thread?.id;
       if (!actual || (id && actual !== id)) throw new Error('Codex did not resume the requested thread');
